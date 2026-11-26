@@ -89,9 +89,10 @@ US$19.99，10台激活额度，可重新绑定激活。
 | [bevy_ui_scroll](https://github.com/shengyusi-SYS/bevy_ui_scroll) | 滚动增强：滚轮、触摸惯性、吸附与下拉刷新 |
 | [bevy_ui_virtual_list](https://github.com/shengyusi-SYS/bevy_ui_virtual_list) | 定高虚拟列表：按可视区域复用行实体，支持自定义行内容 |
 | [bevy_ui_router](https://github.com/shengyusi-SYS/bevy_ui_router) | UI 路由：页面导航、历史返回、Keep-Alive、滚动位置恢复与过渡动画 |
+| [bevy_liquid_glass](https://github.com/shengyusi-SYS/bevy_liquid_glass_studio) | Bevy UI 液态玻璃材质，支持共享实时背景、折射、模糊和形状融合 |
 | [bevy_video](https://github.com/shengyusi-SYS/bevy_video) | 视频播放器：开发中，基于 libmpv，输出为 Bevy 纹理 |
 
-这些项目基本都由 AI 开发，前三个已用于涟音，可能依赖涟音维护的其他 fork。
+这些项目基本都由 AI 开发。滚动、虚拟列表、路由和液态玻璃组件已用于涟音，部分项目依赖涟音维护的 fork。
 
 ---
 

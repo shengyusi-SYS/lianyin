@@ -89,9 +89,10 @@ Alongside public forks of dependencies, LianYin will gradually open-source selec
 | [bevy_ui_scroll](https://github.com/shengyusi-SYS/bevy_ui_scroll) | Enhanced scrolling: mouse wheel input, touch inertia, scroll snapping, and pull-to-refresh |
 | [bevy_ui_virtual_list](https://github.com/shengyusi-SYS/bevy_ui_virtual_list) | Fixed-height virtual lists , with pooled row entities and custom row content |
 | [bevy_ui_router](https://github.com/shengyusi-SYS/bevy_ui_router) | UI routing: navigation, history, Keep-Alive, scroll restoration, and transitions |
+| [bevy_liquid_glass](https://github.com/shengyusi-SYS/bevy_liquid_glass_studio) | Liquid glass for Bevy UI with shared live backdrops, refraction, blur, and fused shapes |
 | [bevy_video](https://github.com/shengyusi-SYS/bevy_video) | Video player in development, based on libmpv with output to a Bevy texture |
 
-These projects are largely AI-developed. LianYin already uses the first three; they may depend on other forks maintained for LianYin.
+These projects are largely AI-developed. LianYin uses the scrolling, virtual list, routing, and liquid glass components. Some projects depend on forks maintained for LianYin.
 
 ---
 
