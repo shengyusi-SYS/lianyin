@@ -18,6 +18,12 @@ Instead of a rigid client-server model, LianYin completely decouples **audio sou
 
 [Watch the full demo video](https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4)
 
+<p align="center">
+  <a href="assets/fullscreen-playback.png"><img src="assets/fullscreen-playback.png" alt="LianYin fullscreen playback" width="55%"></a>
+  <a href="assets/play.jpg"><img src="assets/play.jpg" alt="LianYin playback screen" width="16%"></a>
+  <a href="assets/list.jpg"><img src="assets/list.jpg" alt="LianYin list screen" width="16%"></a>
+</p>
+
 ## Key Features
 
 ### Distributed & Multi-Device Collaboration

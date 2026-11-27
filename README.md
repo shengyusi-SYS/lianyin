@@ -19,6 +19,12 @@
 
 [观看完整演示视频](https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4)
 
+<p align="center">
+  <a href="assets/fullscreen-playback.png"><img src="assets/fullscreen-playback.png" alt="涟音全屏播放界面" width="55%"></a>
+  <a href="assets/play.jpg"><img src="assets/play.jpg" alt="涟音播放界面" width="16%"></a>
+  <a href="assets/list.jpg"><img src="assets/list.jpg" alt="涟音列表界面" width="16%"></a>
+</p>
+
 ## 核心特性
 
 ### 分布式与多设备协作
