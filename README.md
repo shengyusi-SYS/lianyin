@@ -1,107 +1,106 @@
 <p align="center">
-  <a href="https://lianyin.eztools.fun/zh-cn/">
-    <img src="assets/lianyin_brand.png" alt="涟音 LianYin" width="600">
+  <a href="https://lianyin.eztools.fun/en/">
+    <img src="assets/lianyin_brand.png" alt="LianYin" width="600">
   </a>
 </p>
 
-# 涟音 LianYin
+# LianYin
 
-中文 · [English](README.en.md) · [官方网站](https://lianyin.eztools.fun) · [下载体验](https://lianyin.eztools.fun/zh-cn/#download) · [使用手册](https://lianyin.eztools.fun/zh-cn/manual)
+English · [中文](README.zh-CN.md) · [Website](https://lianyin.eztools.fun) · [Download](https://lianyin.eztools.fun/en/#download) · [Manual](https://lianyin.eztools.fun/en/manual)
 
-**涟音**是一款分布式跨平台本地音乐播放器——每台设备既是节点，也是中心。
+**LianYin** is a distributed, cross-platform local music player where **every device acts as both a node and a hub**.
 
-不同于固定的 C/S 架构，涟音将所有设备上的“音源”、“控制”和“音频输出”彻底解耦，让它们能够自由连接、共享和同步。
-任何一台设备都可以直接拉取家里 NAS 的曲库、将音频流路由到接了音箱的树莓派，或者作为中心节点协调多台设备同步播放。
+Instead of a rigid client-server model, LianYin completely decouples **audio sources**, **playback control**, and **audio outputs** across all your devices so they can freely connect, share, and stay in sync. Any node can pull tracks directly from your home NAS, route the audio stream to a Raspberry Pi hooked up to speakers, or act as a hub coordinating synchronized playback across multiple devices.
 
-> **说明**：本仓库仅用于软件发布、Issue 反馈与技术文档分享，不包含主程序完整源码；但我们将持续开源自研的 Bevy UI 底层通用组件（见下文）。
+> **Note**: This repository is dedicated to binary releases, issue tracking, and technical documentation, and does not include the full source code of the main application. However, we are progressively open-sourcing our general-purpose Bevy UI crates built during development (see below).
 
 <p align="center">
-  <a href="https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4"><img src="assets/lianyin-video-preview.webp" alt="笔记本、平板和手机播放同一首歌" width="39.5%"></a>
-  <a href="assets/fullscreen-playback.png"><img src="assets/fullscreen-playback.png" alt="涟音全屏播放界面" width="34%"></a>
-  <a href="assets/play.jpg"><img src="assets/play.jpg" alt="涟音播放界面" width="10%"></a>
-  <a href="assets/list.jpg"><img src="assets/list.jpg" alt="涟音列表界面" width="10%"></a>
+  <a href="https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4"><img src="assets/lianyin-video-preview.webp" alt="A laptop, tablet, and phone playing the same track" width="39.5%"></a>
+  <a href="assets/fullscreen-playback.png"><img src="assets/fullscreen-playback.png" alt="LianYin fullscreen playback" width="34%"></a>
+  <a href="assets/play.jpg"><img src="assets/play.jpg" alt="LianYin playback screen" width="10%"></a>
+  <a href="assets/list.jpg"><img src="assets/list.jpg" alt="LianYin list screen" width="10%"></a>
   <br>
-  <a href="https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4">&#9654; 观看多设备同步播放</a>
+  <a href="https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4">&#9654; Watch devices play in sync</a>
 </p>
 
-## 核心特性
+## Key Features
 
-### 分布式与多设备协作
-* **多房间同步播放**：将多台设备编为一组，实现精确时钟同步，适合聚会与多房间音频系统。
-* **多分组独立播放**：让不同设备组互不干扰地播放不同内容（例如书房与客厅各自独立播歌）。
-* **跨设备自由路由**：用手机浏览并操控电脑或 NAS 上的曲库，将音频流直接投送至任意设备及其连接的音箱。
-* **好友共享一起听**：各自使用自己的设备与耳机，实时同步进度并一起听同一首歌。
+### Distributed & Multi-Device Collaboration
+- **Multi-Room Synchronized Playback**: Group multiple devices together for precise multi-room synchronization—ideal for parties and whole-home audio setups.
+- **Independent Multi-Zone Playback**: Play different music across separate device groups simultaneously without interference (e.g., independent playback in your study and living room).
+- **Cross-Device Audio Routing**: Browse and control libraries stored on your PC or NAS from your phone, and route the audio stream directly to another device or its connected speakers.
+- **Listen Together with Friends**: Listen to the exact same track in real-time sync using your own devices and headphones.
 
-### 曲库与队列管理
-* **多源曲库接入**：原生支持本地文件夹、WebDAV 以及 Navidrome。
-* **增量扫描与监听**：本地曲库支持高速扫描与文件系统变化实时监听；外部曲库支持启动自动同步或按需手动刷新。
-* **曲库分享与订阅**：支持向好友分享曲库或歌单；订阅后可获取后续更新（更新时支持比对并筛选歌曲元数据），亦可另存为本地副本自行整理。
-* **多播放队列（Multi-Queue）**：灵感源自 Musicolet，每个设备编组均拥有独立的多播放队列列表。支持可还原的字段排序、随机打乱、拖拽编排，以及跨分组复制或另存为歌单。
+### Library & Queue Management
+- **Multi-Source Libraries**: Native support for local folders, WebDAV, and Navidrome.
+- **Incremental Scanning & Watchers**: Fast scanning and real-time filesystem watching for local libraries; automatic sync on startup or on-demand manual refresh for external libraries.
+- **Library Sharing & Subscriptions**: Share libraries or playlists with friends. Subscribing allows you to receive future updates (with metadata diffing and selective updates) or save an independent local copy to organize yourself.
+- **Multi-Queue Management**: Inspired by Musicolet, each device group maintains its own independent list of playback queues. Supports reversible field sorting, shuffling, drag-and-drop reordering, copying queues across groups, and saving queues as playlists.
 
 ---
 
-## 支持平台与资源占用
+## Supported Platforms & Resource Footprint
 
-| 平台 | 架构 | GUI 桌面 / 移动端 | CLI 无头版（预览） |
+| Platform | Architecture | GUI (Desktop / Mobile) | Headless CLI (Preview) |
 | --- | --- | --- | --- |
-| **Windows** | x86_64 | EXE 安装包 | 一键脚本 / ZIP |
-| **macOS** | Apple Silicon | DMG 镜像 | 一键脚本 / tar.gz |
-| **Linux** | x86_64 | AppImage | 一键脚本 / tar.gz |
-| **Android** | arm64-v8a | APK 安装包 | — |
-| **Docker / NAS** | linux/amd64, arm64 | — | 容器镜像 / Docker Compose |
+| **Windows** | x86_64 | EXE Installer | One-line Script / ZIP |
+| **macOS** | Apple Silicon | DMG Image | One-line Script / tar.gz |
+| **Linux** | x86_64 | AppImage | One-line Script / tar.gz |
+| **Android** | arm64-v8a | APK Package | — |
+| **Docker / NAS** | linux/amd64, arm64 | — | Container Image / Docker Compose |
 
-* **快速部署指南**：[GUI 安装](https://lianyin.eztools.fun/zh-cn/manual?edition=gui#install) · [CLI 安装](https://lianyin.eztools.fun/zh-cn/manual?edition=cli#install) · [Docker 部署](https://lianyin.eztools.fun/zh-cn/manual?edition=cli#docker)
-* **资源占用参考**：在 Windows 平台上，GUI 版常驻工作集内存约为 **400–600 MB**，无头 CLI 版仅约 **45 MB**。
-
----
-
-## 体验、购买与激活
-
-涟音目前处于 **Early Access（抢先体验）** 阶段：
-* **基础功能永久免费**：所有本地播放、单机曲库与队列管理功能完全免费，**无需注册或登录**。
-* **多设备互联试用**：新用户登录后可手动开启 **14 天多设备互联试用**，最多激活 3 台设备。
-
-### 商业授权（买断制）
-**多设备互联功能**采用一次性买断制，一次购买全平台通用，当前提供 **[支持者版（Supporter Edition）](https://lianyin.eztools.fun/zh-cn/#early-access)**：
-* **授权规格**：**US$19.99 起**，最多激活 **10 台设备**（支持在设备间自由解绑与重新绑定），覆盖 **0.x 和 1.x** 的多设备互联功能。
-
-| 购买渠道 | 当前价格 | 备注 |
-| --- | --- | --- |
-| [itch.io](https://shengyusi-sys.itch.io/lianyin-founder) | **US$19.99 起** | 标准建议价 US$24.99 |
-| Steam | — | 即将上线 |
+- **Quick Deployment Guides**: [GUI Installation](https://lianyin.eztools.fun/en/manual?edition=gui#install) · [CLI Installation](https://lianyin.eztools.fun/en/manual?edition=cli#install) · [Docker Deployment](https://lianyin.eztools.fun/en/manual?edition=cli#docker)
+- **Resource Footprint**: On Windows, the resident working set memory is approximately **400–600 MB** for the GUI edition, and only **~45 MB** for the headless CLI edition.
 
 ---
 
-## 技术栈概览
+## Try, Buy & Activate
 
-涟音核心完全使用 **Rust** 编写，打破常规地采用 **Bevy 游戏引擎** 作为跨平台 GUI 框架，并针对非游戏场景定制了按需事件驱动渲染管线以控制功耗。
+LianYin is currently in **Early Access**:
+- **Core Features Free Forever**: All local playback, single-device library, and queue management features are completely free—**no account or login required**.
+- **Multi-Device Trial**: New users can sign in and manually activate a **14-day free trial** of multi-device interconnection features across up to 3 devices.
 
-| 技术模块 | 核心选型 | 用途说明 |
+### Commercial License (One-Time Purchase)
+**Multi-device interconnection features** are licensed via a one-time purchase valid across all supported platforms. Currently available as the **[Supporter Edition](https://lianyin.eztools.fun/en/#early-access)**:
+- **License Terms**: The Supporter Edition starts at **US$19.99** and covers all **0.x and 1.x** multi-device features. Activate up to **10 devices** and reassign slots as needed.
+
+| Storefront | Current Price | Notes |
 | --- | --- | --- |
-| **跨平台 UI** | Bevy UI / ECS | 统一渲染与交互架构，定制按需唤醒帧率控制与虚拟列表 |
-| **P2P 网络** | Iroh / QUIC | 节点自动发现、NAT 穿透、端到端加密双向通信 |
-| **音频管线** | Rodio / Symphonia / CPAL | 多格式无损解码与跨平台低延迟音频输出 |
-| **时钟同步** | Sendspin | 多设备精确同步 |
+| [itch.io](https://shengyusi-sys.itch.io/lianyin-founder) | **From US$19.99** | Early Access pricing (Standard MSRP: US$24.99) |
+| Steam | — | Coming soon |
 
 ---
 
-## 开源生态组件
+## Tech Stack Overview
 
-除了公开维护的第三方依赖 Fork 外，我们将涟音开发中沉淀出的内部通用工具逐步开源，为同样探索 Bevy UI 开发的社区成员提供参考：
+LianYin's core is written entirely in **Rust**, taking an unconventional approach by using the **Bevy game engine** as a cross-platform GUI framework, paired with a custom event-driven render loop to minimize power consumption in non-game workloads.
 
-| 开源项目 | 简介 | 状态 |
+| Component | Core Tech | Role & Implementation |
 | --- | --- | --- |
-| [bevy_ui_scroll](https://github.com/shengyusi-SYS/bevy_ui_scroll) | **滚动增强**：支持鼠标滚轮、触摸惯性、边界吸附与下拉刷新 | 已用于涟音 |
-| [bevy_ui_virtual_list](https://github.com/shengyusi-SYS/bevy_ui_virtual_list) | **定高虚拟列表**：按可视区域动态复用行实体，支持自定义行渲染 | 已用于涟音 |
-| [bevy_ui_router](https://github.com/shengyusi-SYS/bevy_ui_router) | **UI 路由框架**：支持页面导航栈、历史返回、Keep-Alive、滚动位置恢复与过渡动画 | 已用于涟音 |
-| [bevy_liquid_glass](https://github.com/shengyusi-SYS/bevy_liquid_glass_studio) | **液态玻璃材质**：基于 Bevy UI 实现共享实时背景、折射、高斯模糊与形状融合 | 已用于涟音 |
-| [bevy_video](https://github.com/shengyusi-SYS/bevy_video) | **视频播放器组件**：基于 `libmpv` 解码并直接输出为 Bevy 纹理 | 开发中 |
+| **Cross-Platform UI** | Bevy UI / ECS | Unified rendering and interaction architecture with custom on-demand frame pacing and virtualized lists |
+| **P2P Networking** | Iroh / QUIC | Automatic node discovery, NAT traversal, and E2E encrypted bidirectional streams |
+| **Audio Pipeline** | Rodio / Symphonia / CPAL | Multi-format lossless decoding and cross-platform low-latency audio output |
+| **Clock Sync** | Sendspin | Precision multi-device playback synchronization |
 
-> **开发说明**：上述组件主要由 AI 辅助编写完成，部分底层依赖基于涟音维护的 Bevy Fork。
+---
+
+## Open-Source Ecosystem Crates
+
+In addition to publicly maintained forks of upstream dependencies, we are progressively open-sourcing general-purpose internal tools built for LianYin to help other developers working with Bevy UI:
+
+| Repository | Description | Status |
+| --- | --- | --- |
+| [bevy_ui_scroll](https://github.com/shengyusi-SYS/bevy_ui_scroll) | **Enhanced Scrolling**: Mouse wheel, touch inertia, snapping, and pull-to-refresh | Used in LianYin |
+| [bevy_ui_virtual_list](https://github.com/shengyusi-SYS/bevy_ui_virtual_list) | **Fixed-Height Virtual List**: Viewport-based row entity recycling with customizable row content | Used in LianYin |
+| [bevy_ui_router](https://github.com/shengyusi-SYS/bevy_ui_router) | **UI Router**: Navigation stack, history back, keep-alive, scroll position restoration, and transitions | Used in LianYin |
+| [bevy_liquid_glass](https://github.com/shengyusi-SYS/bevy_liquid_glass_studio) | **Liquid Glass Material**: Bevy UI material supporting shared real-time backgrounds, refraction, blur, and fused shapes | Used in LianYin |
+| [bevy_video](https://github.com/shengyusi-SYS/bevy_video) | **Video Player Component**: `libmpv`-backed video decoding rendered directly to Bevy textures | In Development |
+
+> **Development Note**: These crates were primarily written with AI assistance, and several rely on our custom Bevy forks maintained for LianYin.
 
 ---
 
 <p align="center">
-  <a href="mailto:contact@lianyin.eztools.fun">联系与反馈</a> ·
-  <a href="https://lianyin.eztools.fun/zh-cn/legal">使用条款与隐私政策</a>
+  <a href="mailto:contact@lianyin.eztools.fun">Contact & Feedback</a> ·
+  <a href="https://lianyin.eztools.fun/en/legal">Terms & Privacy</a>
 </p>
