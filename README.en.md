@@ -4,96 +4,96 @@
   </a>
 </p>
 
-# LianYin · 涟音
+# LianYin
 
-[中文](README.md) · English · [Website](https://lianyin.eztools.fun)
+[中文](README.md) · English · [Website](https://lianyin.eztools.fun) · [Download](https://lianyin.eztools.fun/en/#download) · [Manual](https://lianyin.eztools.fun/en/manual)
 
-LianYin is a distributed, cross-platform local music player that lets your devices work together.
+**LianYin** is a distributed, cross-platform local music player where **every device acts as both a node and a hub**.
 
-This repository hosts releases and technical write-ups, not the full source code.
+Instead of a rigid client-server model, LianYin completely decouples **audio sources**, **playback control**, and **audio outputs** across all your devices so they can freely connect, share, and stay in sync. Any node can pull tracks directly from your home NAS, route the audio stream to a Raspberry Pi hooked up to speakers, or act as a hub coordinating synchronized playback across multiple devices.
 
-## Supported platforms
+> **Note**: This repository is dedicated to binary releases, issue tracking, and technical documentation, and does not include the full source code of the main application. However, we are progressively open-sourcing our general-purpose Bevy UI crates built during development (see below).
 
-| Platform | Architecture | GUI | CLI · Preview |
-| --- | --- | --- | --- |
-| Windows | x86_64 | EXE installer | Quick install / ZIP |
-| macOS | Apple silicon | DMG | Quick install / tar.gz |
-| Linux | x86_64 | AppImage | Quick install / tar.gz |
-| Android | arm64-v8a | APK | — |
-| Docker / NAS | Linux amd64, arm64 | — | Container image / Compose |
+![LianYin Multi-Device Playback Demo](assets/lianyin-demo.avif)
 
-[GUI installation](https://lianyin.eztools.fun/en/manual?edition=gui#install) · [CLI installation](https://lianyin.eztools.fun/en/manual?edition=cli#install) · [Docker setup](https://lianyin.eztools.fun/en/manual?edition=cli#docker)
+## Key Features
 
-On Windows, typical working-set memory usage is 200–400 MB for the GUI and about 45 MB for the CLI.
+### Distributed & Multi-Device Collaboration
+- **Multi-Room Synchronized Playback**: Group multiple devices together for precise multi-room synchronization—ideal for parties and whole-home audio setups.
+- **Independent Multi-Zone Playback**: Play different music across separate device groups simultaneously without interference (e.g., independent playback in your study and living room).
+- **Cross-Device Audio Routing**: Browse and control libraries stored on your PC or NAS from your phone, and route the audio stream directly to another device or its connected speakers.
+- **Listen Together with Friends**: Listen to the exact same track in real-time sync using your own devices and headphones.
 
-## Features
-
-- **Synchronized playback**: group devices for precisely synchronized playback at gatherings or across rooms.
-- **Separate playback groups**: play different music in different groups, such as the study and living room.
-- **Shared playback**: listen to the same song together, each using your own device and headphones.
-- **Cross-device playback**: use your phone to choose music from your computer or an external library and play it on another device or its connected speakers.
-
-<br>
-
-- **Library sources**: local folders, WebDAV, Navidrome, and [musicfs](https://github.com/shengyusi-SYS/musicfs).
-- **Library updates**: use quick scans and file-change monitoring for local folders, update external libraries at startup, or manually update a selected library.
-- **Sharing and favorites**: share libraries and playlists. Follow them for updates, compare and choose track information when it changes, or save a copy to organize yourself.
-
-<br>
-
-- **Multiple playback queues**: each device group has its own list of queues, inspired by Musicolet.
-- **Flexible queue editing**: sort by fields or shuffle, restore the original order, and rearrange tracks by dragging. Copy queues to other groups or save them as playlists.
-
-The CLI currently provides library management and sharing, primarily for NAS and similar environments. Other capabilities are planned.
-
-## Download and use
-
-[Download LianYin](https://lianyin.eztools.fun/en/#download) · [User manual](https://lianyin.eztools.fun/en/manual)
-
-LianYin is currently in Early Access.
-
-Local playback is free and requires no sign-in.
-
-Create an account and sign in to try **multi-device features** free for 14 days on up to 3 devices.
-
-## Purchase and activation
-
-The **[Supporter Edition](https://lianyin.eztools.fun/en/#early-access)** is the only paid edition. It unlocks **multi-device features** with a one-time purchase.
-
-US$19.99 covers up to 10 activated devices. You can reassign slots when switching devices.
-
-One purchase covers all supported platforms.
-
-| Channel | Price | Notes |
-| --- | --- | --- |
-| [itch.io](https://shengyusi-sys.itch.io/lianyin-founder) | From US$19.99 | Suggested price: US$24.99 |
-| Steam | — | Coming soon |
-
-## Technology
-
-LianYin is developed primarily in Rust, using the Bevy game engine as its cross-platform GUI framework.
-
-| Technology | Role |
-| --- | --- |
-| Bevy UI / ECS | Cross-platform GUI foundation |
-| Iroh / QUIC | Direct P2P connections, end-to-end encryption, and NAT traversal |
-| Rodio / Symphonia / CPAL | Audio playback |
-| Sendspin | Precise multi-device synchronization |
-
-## Open-source components
-
-Alongside public forks of dependencies, LianYin will gradually open-source selected internal tools to help developers with similar needs.
-
-| Project | Description |
-| --- | --- |
-| [bevy_ui_scroll](https://github.com/shengyusi-SYS/bevy_ui_scroll) | Enhanced scrolling: mouse wheel input, touch inertia, scroll snapping, and pull-to-refresh |
-| [bevy_ui_virtual_list](https://github.com/shengyusi-SYS/bevy_ui_virtual_list) | Fixed-height virtual lists , with pooled row entities and custom row content |
-| [bevy_ui_router](https://github.com/shengyusi-SYS/bevy_ui_router) | UI routing: navigation, history, Keep-Alive, scroll restoration, and transitions |
-| [bevy_liquid_glass](https://github.com/shengyusi-SYS/bevy_liquid_glass_studio) | Liquid glass for Bevy UI with shared live backdrops, refraction, blur, and fused shapes |
-| [bevy_video](https://github.com/shengyusi-SYS/bevy_video) | Video player in development, based on libmpv with output to a Bevy texture |
-
-These projects are largely AI-developed. LianYin uses the scrolling, virtual list, routing, and liquid glass components. Some projects depend on forks maintained for LianYin.
+### Library & Queue Management
+- **Multi-Source Libraries**: Native support for local folders, WebDAV, and Navidrome.
+- **Incremental Scanning & Watchers**: Fast scanning and real-time filesystem watching for local libraries; automatic sync on startup or on-demand manual refresh for external libraries.
+- **Library Sharing & Subscriptions**: Share libraries or playlists with friends. Subscribing allows you to receive future updates (with metadata diffing and selective updates) or save an independent local copy to organize yourself.
+- **Multi-Queue Management**: Inspired by Musicolet, each device group maintains its own independent list of playback queues. Supports reversible field sorting, shuffling, drag-and-drop reordering, copying queues across groups, and saving queues as playlists.
 
 ---
 
-[Contact and feedback](mailto:contact@lianyin.eztools.fun) · [Terms and privacy](https://lianyin.eztools.fun/en/legal)
+## Supported Platforms & Resource Footprint
+
+| Platform | Architecture | GUI (Desktop / Mobile) | Headless CLI (Preview) |
+| --- | --- | --- | --- |
+| **Windows** | x86_64 | EXE Installer | One-line Script / ZIP |
+| **macOS** | Apple Silicon | DMG Image | One-line Script / tar.gz |
+| **Linux** | x86_64 | AppImage | One-line Script / tar.gz |
+| **Android** | arm64-v8a | APK Package | — |
+| **Docker / NAS** | linux/amd64, arm64 | — | Container Image / Docker Compose |
+
+- **Quick Deployment Guides**: [GUI Installation](https://lianyin.eztools.fun/en/manual?edition=gui#install) · [CLI Installation](https://lianyin.eztools.fun/en/manual?edition=cli#install) · [Docker Deployment](https://lianyin.eztools.fun/en/manual?edition=cli#docker)
+- **Resource Footprint**: On Windows, the resident working set memory is approximately **400–600 MB** for the GUI edition, and only **~45 MB** for the headless CLI edition.
+
+---
+
+## Try, Buy & Activate
+
+LianYin is currently in **Early Access**:
+- **Core Features Free Forever**: All local playback, single-device library, and queue management features are completely free—**no account or login required**.
+- **Multi-Device Trial**: New users can sign in and manually activate a **14-day free trial** of multi-device interconnection features across up to 3 devices.
+
+### Commercial License (One-Time Purchase)
+**Multi-device interconnection features** are licensed via a one-time purchase valid across all supported platforms. Currently available as the **[Supporter Edition](https://lianyin.eztools.fun/en/#early-access)**:
+- **License Terms**: The Supporter Edition starts at **US$19.99** and covers all **0.x and 1.x** multi-device features. Activate up to **10 devices** and reassign slots as needed.
+
+| Storefront | Current Price | Notes |
+| --- | --- | --- |
+| [itch.io](https://shengyusi-sys.itch.io/lianyin-founder) | **From US$19.99** | Early Access pricing (Standard MSRP: US$24.99) |
+| Steam | — | Coming soon |
+
+---
+
+## Tech Stack Overview
+
+LianYin's core is written entirely in **Rust**, taking an unconventional approach by using the **Bevy game engine** as a cross-platform GUI framework, paired with a custom event-driven render loop to minimize power consumption in non-game workloads.
+
+| Component | Core Tech | Role & Implementation |
+| --- | --- | --- |
+| **Cross-Platform UI** | Bevy UI / ECS | Unified rendering and interaction architecture with custom on-demand frame pacing and virtualized lists |
+| **P2P Networking** | Iroh / QUIC | Automatic node discovery, NAT traversal, and E2E encrypted bidirectional streams |
+| **Audio Pipeline** | Rodio / Symphonia / CPAL | Multi-format lossless decoding and cross-platform low-latency audio output |
+| **Clock Sync** | Sendspin | Precision multi-device playback synchronization |
+
+---
+
+## Open-Source Ecosystem Crates
+
+In addition to publicly maintained forks of upstream dependencies, we are progressively open-sourcing general-purpose internal tools built for LianYin to help other developers working with Bevy UI:
+
+| Repository | Description | Status |
+| --- | --- | --- |
+| [bevy_ui_scroll](https://github.com/shengyusi-SYS/bevy_ui_scroll) | **Enhanced Scrolling**: Mouse wheel, touch inertia, snapping, and pull-to-refresh | Used in LianYin |
+| [bevy_ui_virtual_list](https://github.com/shengyusi-SYS/bevy_ui_virtual_list) | **Fixed-Height Virtual List**: Viewport-based row entity recycling with customizable row content | Used in LianYin |
+| [bevy_ui_router](https://github.com/shengyusi-SYS/bevy_ui_router) | **UI Router**: Navigation stack, history back, keep-alive, scroll position restoration, and transitions | Used in LianYin |
+| [bevy_liquid_glass](https://github.com/shengyusi-SYS/bevy_liquid_glass_studio) | **Liquid Glass Material**: Bevy UI material supporting shared real-time backgrounds, refraction, blur, and fused shapes | Used in LianYin |
+| [bevy_video](https://github.com/shengyusi-SYS/bevy_video) | **Video Player Component**: `libmpv`-backed video decoding rendered directly to Bevy textures | In Development |
+
+> **Development Note**: These crates were primarily written with AI assistance, and several rely on our custom Bevy forks maintained for LianYin.
+
+---
+
+<p align="center">
+  <a href="mailto:contact@lianyin.eztools.fun">Contact & Feedback</a> ·
+  <a href="https://lianyin.eztools.fun/en/legal">Terms & Privacy</a>
+</p>

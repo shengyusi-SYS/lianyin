@@ -6,94 +6,95 @@
 
 # 涟音 LianYin
 
-中文 · [English](README.en.md) · [官网](https://lianyin.eztools.fun)
+中文 · [English](README.en.md) · [官方网站](https://lianyin.eztools.fun) · [下载体验](https://lianyin.eztools.fun/zh-cn/#download) · [使用手册](https://lianyin.eztools.fun/zh-cn/manual)
 
-涟音是一款支持多设备协作的分布式跨平台本地音乐播放器。
+**涟音**是一款分布式跨平台本地音乐播放器——每台设备既是节点，也是中心。
 
-本仓库仅做发布与技术分享，不包括完整源码。
+不同于固定的 C/S 架构，涟音将所有设备上的“音源”、“控制”和“音频输出”彻底解耦，让它们能够自由连接、共享和同步。
+任何一台设备都可以直接拉取家里 NAS 的曲库、将音频流路由到接了音箱的树莓派，或者作为中心节点协调多台设备同步播放。
 
-## 支持平台
+> **说明**：本仓库仅用于软件发布、Issue 反馈与技术文档分享，不包含主程序完整源码；但我们将持续开源自研的 Bevy UI 底层通用组件（见下文）。
 
-| 平台 | 架构 | GUI | CLI · 预览版 |
-| --- | --- | --- | --- |
-| Windows | x86_64 | EXE 安装包 | 一键安装 / ZIP |
-| macOS | Apple 芯片 | DMG | 一键安装 / tar.gz |
-| Linux | x86_64 | AppImage | 一键安装 / tar.gz |
-| Android | arm64-v8a | APK | — |
-| Docker / NAS | Linux amd64、arm64 | — | 容器镜像 / Compose |
+![涟音多设备播放演示](assets/lianyin-demo.avif)
 
-[GUI 安装](https://lianyin.eztools.fun/zh-cn/manual?edition=gui#install) · [CLI 安装](https://lianyin.eztools.fun/zh-cn/manual?edition=cli#install) · [Docker 部署](https://lianyin.eztools.fun/zh-cn/manual?edition=cli#docker)
+## 核心特性
 
-内存占用：以windows版为例，gui版常驻工作集内存约200M~400M，cli版约45M。
+### 分布式与多设备协作
+* **多房间同步播放**：将多台设备编为一组，实现精确时钟同步，适合聚会与多房间音频系统。
+* **多分组独立播放**：让不同设备组互不干扰地播放不同内容（例如书房与客厅各自独立播歌）。
+* **跨设备自由路由**：用手机浏览并操控电脑或 NAS 上的曲库，将音频流直接投送至任意设备及其连接的音箱。
+* **好友共享一起听**：各自使用自己的设备与耳机，实时同步进度并一起听同一首歌。
 
-## 功能
-
-- **同步播放**：将多台设备编成一组，精确同步播放，适合聚会和多房间同步。
-- **分组播放**：让不同设备组播放不同的音乐，例如书房和客厅各听各的。
-- **共享播放**：各自使用自己的设备和耳机，一起听同一首歌。
-- **跨设备播放**：用手机选择电脑或外部音乐库中的音乐，在另一台设备或它连接的音箱上播放。
-
-<br>
-
-- **音乐库来源**：本地文件夹、WebDAV、 Navidrome、[musicfs](https://github.com/shengyusi-SYS/musicfs)。
-- **曲库更新**：本地曲库支持快速扫描和文件变化监听，外部曲库可在启动时更新；也可手动更新指定音乐库。
-- **共享与收藏**：分享曲库和歌单。收藏后可获取更新，更新时可比较并选择歌曲信息；也可保存一份自行整理。
-
-<br>
-
-- **多播放队列**：每个编组都有自己的播放队列列表，灵感来自musicolet。
-- **易编辑的队列**：提供可还原的字段排序、随机排序，以及拖拽编辑，也能将队列复制到其它分组或保存为歌单
-
-CLI 版当前提供曲库管理和共享，主要面向 NAS 等环境，其他能力待接入。
-
-## 下载与使用
-
-[下载涟音](https://lianyin.eztools.fun/zh-cn/#download) · [使用手册](https://lianyin.eztools.fun/zh-cn/manual)
-
-目前处于 Early Access（抢先体验）阶段。
-
-本地播放免费，无需登录。
-
-注册登录后，可试用 14 天多 **多设备互联功能** ，最多激活 3 台设备。
-
-## 购买与激活
-
-涟音的 **多设备互联功能** 采用一次性买断，当前仅提供 **[支持者版](https://lianyin.eztools.fun/zh-cn/#early-access)** 一种。
-
-US$19.99，10台激活额度，可重新绑定激活。
-
-一次购买，额度全平台通用。
-
-| 渠道 | 价格 | 备注 |
-| --- | --- | --- |
-| [itch.io](https://shengyusi-sys.itch.io/lianyin-founder) | US$19.99 起 | 建议价 US$24.99 |
-| Steam | — | 即将上线 |
-
-## 技术概览
-
-涟音主要使用 Rust 开发，将 Bevy 游戏引擎作为跨平台GUI框架。
-
-| 技术 | 用途 |
-| --- | --- |
-| Bevy UI / ECS | 跨平台 GUI 基础 |
-| Iroh / QUIC | P2P 直连，端到端加密，NAT 穿透 |
-| Rodio / Symphonia / CPAL | 音频播放 |
-| Sendspin | 多设备精确同步 |
-
-## 部分开源
-
-除了公开 fork 的依赖外，涟音会逐步开源一部分内部工具，目的是为有相同需求的开发者提供便利和参考：
-
-| 项目 | 简介 |
-| --- | --- |
-| [bevy_ui_scroll](https://github.com/shengyusi-SYS/bevy_ui_scroll) | 滚动增强：滚轮、触摸惯性、吸附与下拉刷新 |
-| [bevy_ui_virtual_list](https://github.com/shengyusi-SYS/bevy_ui_virtual_list) | 定高虚拟列表：按可视区域复用行实体，支持自定义行内容 |
-| [bevy_ui_router](https://github.com/shengyusi-SYS/bevy_ui_router) | UI 路由：页面导航、历史返回、Keep-Alive、滚动位置恢复与过渡动画 |
-| [bevy_liquid_glass](https://github.com/shengyusi-SYS/bevy_liquid_glass_studio) | Bevy UI 液态玻璃材质，支持共享实时背景、折射、模糊和形状融合 |
-| [bevy_video](https://github.com/shengyusi-SYS/bevy_video) | 视频播放器：开发中，基于 libmpv，输出为 Bevy 纹理 |
-
-这些项目基本都由 AI 开发。滚动、虚拟列表、路由和液态玻璃组件已用于涟音，部分项目依赖涟音维护的 fork。
+### 曲库与队列管理
+* **多源曲库接入**：原生支持本地文件夹、WebDAV 以及 Navidrome。
+* **增量扫描与监听**：本地曲库支持高速扫描与文件系统变化实时监听；外部曲库支持启动自动同步或按需手动刷新。
+* **曲库分享与订阅**：支持向好友分享曲库或歌单；订阅后可获取后续更新（更新时支持比对并筛选歌曲元数据），亦可另存为本地副本自行整理。
+* **多播放队列（Multi-Queue）**：灵感源自 Musicolet，每个设备编组均拥有独立的多播放队列列表。支持可还原的字段排序、随机打乱、拖拽编排，以及跨分组复制或另存为歌单。
 
 ---
 
-[联系与反馈](mailto:contact@lianyin.eztools.fun) · [条款与隐私](https://lianyin.eztools.fun/zh-cn/legal)
+## 支持平台与资源占用
+
+| 平台 | 架构 | GUI 桌面 / 移动端 | CLI 无头版（预览） |
+| --- | --- | --- | --- |
+| **Windows** | x86_64 | EXE 安装包 | 一键脚本 / ZIP |
+| **macOS** | Apple Silicon | DMG 镜像 | 一键脚本 / tar.gz |
+| **Linux** | x86_64 | AppImage | 一键脚本 / tar.gz |
+| **Android** | arm64-v8a | APK 安装包 | — |
+| **Docker / NAS** | linux/amd64, arm64 | — | 容器镜像 / Docker Compose |
+
+* **快速部署指南**：[GUI 安装](https://lianyin.eztools.fun/zh-cn/manual?edition=gui#install) · [CLI 安装](https://lianyin.eztools.fun/zh-cn/manual?edition=cli#install) · [Docker 部署](https://lianyin.eztools.fun/zh-cn/manual?edition=cli#docker)
+* **资源占用参考**：在 Windows 平台上，GUI 版常驻工作集内存约为 **400–600 MB**，无头 CLI 版仅约 **45 MB**。
+
+---
+
+## 体验、购买与激活
+
+涟音目前处于 **Early Access（抢先体验）** 阶段：
+* **基础功能永久免费**：所有本地播放、单机曲库与队列管理功能完全免费，**无需注册或登录**。
+* **多设备互联试用**：新用户登录后可手动开启 **14 天多设备互联试用**，最多激活 3 台设备。
+
+### 商业授权（买断制）
+**多设备互联功能**采用一次性买断制，一次购买全平台通用，当前提供 **[支持者版（Supporter Edition）](https://lianyin.eztools.fun/zh-cn/#early-access)**：
+* **授权规格**：**US$19.99 起**，最多激活 **10 台设备**（支持在设备间自由解绑与重新绑定），覆盖 **0.x 和 1.x** 的多设备互联功能。
+
+| 购买渠道 | 当前价格 | 备注 |
+| --- | --- | --- |
+| [itch.io](https://shengyusi-sys.itch.io/lianyin-founder) | **US$19.99 起** | 标准建议价 US$24.99 |
+| Steam | — | 即将上线 |
+
+---
+
+## 技术栈概览
+
+涟音核心完全使用 **Rust** 编写，打破常规地采用 **Bevy 游戏引擎** 作为跨平台 GUI 框架，并针对非游戏场景定制了按需事件驱动渲染管线以控制功耗。
+
+| 技术模块 | 核心选型 | 用途说明 |
+| --- | --- | --- |
+| **跨平台 UI** | Bevy UI / ECS | 统一渲染与交互架构，定制按需唤醒帧率控制与虚拟列表 |
+| **P2P 网络** | Iroh / QUIC | 节点自动发现、NAT 穿透、端到端加密双向通信 |
+| **音频管线** | Rodio / Symphonia / CPAL | 多格式无损解码与跨平台低延迟音频输出 |
+| **时钟同步** | Sendspin | 多设备精确同步 |
+
+---
+
+## 开源生态组件
+
+除了公开维护的第三方依赖 Fork 外，我们将涟音开发中沉淀出的内部通用工具逐步开源，为同样探索 Bevy UI 开发的社区成员提供参考：
+
+| 开源项目 | 简介 | 状态 |
+| --- | --- | --- |
+| [bevy_ui_scroll](https://github.com/shengyusi-SYS/bevy_ui_scroll) | **滚动增强**：支持鼠标滚轮、触摸惯性、边界吸附与下拉刷新 | 已用于涟音 |
+| [bevy_ui_virtual_list](https://github.com/shengyusi-SYS/bevy_ui_virtual_list) | **定高虚拟列表**：按可视区域动态复用行实体，支持自定义行渲染 | 已用于涟音 |
+| [bevy_ui_router](https://github.com/shengyusi-SYS/bevy_ui_router) | **UI 路由框架**：支持页面导航栈、历史返回、Keep-Alive、滚动位置恢复与过渡动画 | 已用于涟音 |
+| [bevy_liquid_glass](https://github.com/shengyusi-SYS/bevy_liquid_glass_studio) | **液态玻璃材质**：基于 Bevy UI 实现共享实时背景、折射、高斯模糊与形状融合 | 已用于涟音 |
+| [bevy_video](https://github.com/shengyusi-SYS/bevy_video) | **视频播放器组件**：基于 `libmpv` 解码并直接输出为 Bevy 纹理 | 开发中 |
+
+> **开发说明**：上述组件主要由 AI 辅助编写完成，部分底层依赖基于涟音维护的 Bevy Fork。
+
+---
+
+<p align="center">
+  <a href="mailto:contact@lianyin.eztools.fun">联系与反馈</a> ·
+  <a href="https://lianyin.eztools.fun/zh-cn/legal">使用条款与隐私政策</a>
+</p>
