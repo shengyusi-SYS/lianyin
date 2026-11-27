@@ -14,7 +14,9 @@ Instead of a rigid client-server model, LianYin completely decouples **audio sou
 
 > **Note**: This repository is dedicated to binary releases, issue tracking, and technical documentation, and does not include the full source code of the main application. However, we are progressively open-sourcing our general-purpose Bevy UI crates built during development (see below).
 
-![LianYin Multi-Device Playback Demo](assets/lianyin-demo.avif)
+[![LianYin Multi-Device Playback Demo](assets/lianyin-demo.avif)](https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4)
+
+[Watch the full demo video](https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4)
 
 ## Key Features
 

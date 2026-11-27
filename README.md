@@ -15,7 +15,9 @@
 
 > **说明**：本仓库仅用于软件发布、Issue 反馈与技术文档分享，不包含主程序完整源码；但我们将持续开源自研的 Bevy UI 底层通用组件（见下文）。
 
-![涟音多设备播放演示](assets/lianyin-demo.avif)
+[![涟音多设备播放演示](assets/lianyin-demo.avif)](https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4)
+
+[观看完整演示视频](https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4)
 
 ## 核心特性
 
