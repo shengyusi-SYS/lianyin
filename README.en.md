@@ -14,14 +14,13 @@ Instead of a rigid client-server model, LianYin completely decouples **audio sou
 
 > **Note**: This repository is dedicated to binary releases, issue tracking, and technical documentation, and does not include the full source code of the main application. However, we are progressively open-sourcing our general-purpose Bevy UI crates built during development (see below).
 
-[![LianYin Multi-Device Playback Demo](assets/lianyin-demo.avif)](https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4)
-
-[Watch the full demo video](https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4)
-
 <p align="center">
-  <a href="assets/fullscreen-playback.png"><img src="assets/fullscreen-playback.png" alt="LianYin fullscreen playback" width="55%"></a>
-  <a href="assets/play.jpg"><img src="assets/play.jpg" alt="LianYin playback screen" width="16%"></a>
-  <a href="assets/list.jpg"><img src="assets/list.jpg" alt="LianYin list screen" width="16%"></a>
+  <a href="https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4"><img src="assets/lianyin-video-preview.webp" alt="A laptop, tablet, and phone playing the same track" width="39.5%"></a>
+  <a href="assets/fullscreen-playback.png"><img src="assets/fullscreen-playback.png" alt="LianYin fullscreen playback" width="34%"></a>
+  <a href="assets/play.jpg"><img src="assets/play.jpg" alt="LianYin playback screen" width="10%"></a>
+  <a href="assets/list.jpg"><img src="assets/list.jpg" alt="LianYin list screen" width="10%"></a>
+  <br>
+  <a href="https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4">&#9654; Watch devices play in sync</a>
 </p>
 
 ## Key Features
