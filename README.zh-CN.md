@@ -16,10 +16,10 @@
 > **说明**：本仓库仅用于软件发布、Issue 反馈与技术文档分享，不包含主程序完整源码；但我们将持续开源自研的 Bevy UI 底层通用组件（见下文）。
 
 <p align="center">
-  <a href="https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4"><img src="assets/lianyin-video-preview.webp" alt="笔记本、平板和手机播放同一首歌" width="39.5%"></a>
-  <a href="assets/fullscreen-playback.png"><img src="assets/fullscreen-playback.png" alt="涟音全屏播放界面" width="34%"></a>
-  <a href="assets/play.jpg"><img src="assets/play.jpg" alt="涟音播放界面" width="10%"></a>
-  <a href="assets/list.jpg"><img src="assets/list.jpg" alt="涟音列表界面" width="10%"></a>
+  <a href="https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4"><img src="assets/lianyin-video-preview.webp" alt="笔记本、平板和手机播放同一首歌" width="17.5%"></a>
+  <a href="assets/fullscreen-playback.png"><img src="assets/fullscreen-playback.png" alt="涟音全屏播放界面" width="48%"></a>
+  <a href="assets/play.jpg"><img src="assets/play.jpg" alt="涟音播放界面" width="14%"></a>
+  <a href="assets/list.jpg"><img src="assets/list.jpg" alt="涟音列表界面" width="14%"></a>
   <br>
   <a href="https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4">&#9654; 观看多设备同步播放</a>
 </p>
