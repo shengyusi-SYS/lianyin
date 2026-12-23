@@ -1,0 +1,614 @@
+{
+  "width": 1200,
+  "height": 800,
+  "presets": [
+    {
+      "name": "sample-1",
+      "theme": "light",
+      "cover": {
+        "x": 40,
+        "y": 170.5,
+        "width": 408,
+        "height": 408,
+        "top": 170.5,
+        "right": 448,
+        "bottom": 578.5,
+        "left": 40
+      },
+      "title": "飞蛾与传说",
+      "artist": "空房间",
+      "lyric": "飞蛾撞向灯罩的晚上",
+      "nextLyric": "我为它留了一扇窗",
+      "texts": [
+        {
+          "text": "飞蛾与传说",
+          "rect": {
+            "x": 510.390625,
+            "y": 244.28125,
+            "width": 354,
+            "height": 76.453125,
+            "top": 244.28125,
+            "right": 864.390625,
+            "bottom": 320.734375,
+            "left": 510.390625
+          },
+          "font": "500 70.8px / 76.464px \"Noto Serif CJK SC\", \"Songti SC\", \"Source Han Serif SC\", \"Times New Roman\", serif",
+          "letterSpacing": 0,
+          "size": 70.8,
+          "serif": true,
+          "color": [
+            0.12941176470588237,
+            0.10196078431372549,
+            0.09411764705882353
+          ]
+        },
+        {
+          "text": "空房间",
+          "rect": {
+            "x": 510.390625,
+            "y": 336.734375,
+            "width": 51.515625,
+            "height": 23.96875,
+            "top": 336.734375,
+            "right": 561.90625,
+            "bottom": 360.703125,
+            "left": 510.390625
+          },
+          "font": "17px / 23.97px \"Lianyin UI\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Hiragino Sans GB\", \"Helvetica Neue\", Arial, sans-serif",
+          "letterSpacing": 0.17,
+          "size": 17,
+          "serif": true,
+          "color": [
+            0.27058823529411763,
+            0.2235294117647059,
+            0.21176470588235294
+          ]
+        },
+        {
+          "text": "Moths & Legends · FLAC · 48 kHz",
+          "rect": {
+            "x": 510.390625,
+            "y": 368.703125,
+            "width": 193.859375,
+            "height": 18,
+            "top": 368.703125,
+            "right": 704.25,
+            "bottom": 386.703125,
+            "left": 510.390625
+          },
+          "font": "12px / 18px \"Lianyin UI\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Hiragino Sans GB\", \"Helvetica Neue\", Arial, sans-serif",
+          "letterSpacing": 0,
+          "size": 12,
+          "serif": true,
+          "color": [
+            0.12941176470588237,
+            0.10196078431372549,
+            0.09411764705882353
+          ]
+        },
+        {
+          "text": "飞蛾撞向灯罩的晚上",
+          "rect": {
+            "x": 528.390625,
+            "y": 441.703125,
+            "width": 512,
+            "height": 34.03125,
+            "top": 441.703125,
+            "right": 1040.390625,
+            "bottom": 475.734375,
+            "left": 528.390625
+          },
+          "font": "500 23px / 34.04px \"Noto Serif CJK SC\", \"Songti SC\", \"Source Han Serif SC\", \"Times New Roman\", serif",
+          "letterSpacing": 0,
+          "size": 23,
+          "serif": true,
+          "color": [
+            0.12941176470588237,
+            0.10196078431372549,
+            0.09411764705882353
+          ]
+        },
+        {
+          "text": "我为它留了一扇窗",
+          "rect": {
+            "x": 528.390625,
+            "y": 478.734375,
+            "width": 512,
+            "height": 21.921875,
+            "top": 478.734375,
+            "right": 1040.390625,
+            "bottom": 500.65625,
+            "left": 528.390625
+          },
+          "font": "17px / 21.93px \"Noto Serif CJK SC\", \"Songti SC\", \"Source Han Serif SC\", \"Times New Roman\", serif",
+          "letterSpacing": 0,
+          "size": 17,
+          "serif": true,
+          "color": [
+            0.12941176470588237,
+            0.10196078431372549,
+            0.09411764705882353
+          ]
+        }
+      ],
+      "palette": {
+        "base": [
+          0.9333333333333333,
+          0.9215686274509803,
+          0.9137254901960784
+        ],
+        "accent": [
+          0.7137254901960784,
+          0.2823529411764706,
+          0.1450980392156863
+        ],
+        "second": [
+          0.592156862745098,
+          0.8588235294117647,
+          0.403921568627451
+        ],
+        "ink": [
+          0.12156862745098039,
+          0.09803921568627451,
+          0.08627450980392157
+        ]
+      }
+    },
+    {
+      "name": "sample-1",
+      "theme": "dark",
+      "cover": {
+        "x": 40,
+        "y": 170.5,
+        "width": 408,
+        "height": 408,
+        "top": 170.5,
+        "right": 448,
+        "bottom": 578.5,
+        "left": 40
+      },
+      "title": "飞蛾与传说",
+      "artist": "空房间",
+      "lyric": "飞蛾撞向灯罩的晚上",
+      "nextLyric": "我为它留了一扇窗",
+      "texts": [
+        {
+          "text": "飞蛾与传说",
+          "rect": {
+            "x": 510.390625,
+            "y": 244.28125,
+            "width": 354,
+            "height": 76.453125,
+            "top": 244.28125,
+            "right": 864.390625,
+            "bottom": 320.734375,
+            "left": 510.390625
+          },
+          "font": "500 70.8px / 76.464px \"Noto Serif CJK SC\", \"Songti SC\", \"Source Han Serif SC\", \"Times New Roman\", serif",
+          "letterSpacing": 0,
+          "size": 70.8,
+          "serif": true,
+          "color": [
+            0.9372549019607843,
+            0.9254901960784314,
+            0.9215686274509803
+          ]
+        },
+        {
+          "text": "空房间",
+          "rect": {
+            "x": 510.390625,
+            "y": 336.734375,
+            "width": 51.515625,
+            "height": 23.96875,
+            "top": 336.734375,
+            "right": 561.90625,
+            "bottom": 360.703125,
+            "left": 510.390625
+          },
+          "font": "17px / 23.97px \"Lianyin UI\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Hiragino Sans GB\", \"Helvetica Neue\", Arial, sans-serif",
+          "letterSpacing": 0.17,
+          "size": 17,
+          "serif": true,
+          "color": [
+            0.8196078431372549,
+            0.792156862745098,
+            0.7803921568627451
+          ]
+        },
+        {
+          "text": "Moths & Legends · FLAC · 48 kHz",
+          "rect": {
+            "x": 510.390625,
+            "y": 368.703125,
+            "width": 193.859375,
+            "height": 18,
+            "top": 368.703125,
+            "right": 704.25,
+            "bottom": 386.703125,
+            "left": 510.390625
+          },
+          "font": "12px / 18px \"Lianyin UI\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Hiragino Sans GB\", \"Helvetica Neue\", Arial, sans-serif",
+          "letterSpacing": 0,
+          "size": 12,
+          "serif": true,
+          "color": [
+            0.9333333333333333,
+            0.9254901960784314,
+            0.9254901960784314
+          ]
+        },
+        {
+          "text": "飞蛾撞向灯罩的晚上",
+          "rect": {
+            "x": 528.390625,
+            "y": 441.703125,
+            "width": 512,
+            "height": 34.03125,
+            "top": 441.703125,
+            "right": 1040.390625,
+            "bottom": 475.734375,
+            "left": 528.390625
+          },
+          "font": "500 23px / 34.04px \"Noto Serif CJK SC\", \"Songti SC\", \"Source Han Serif SC\", \"Times New Roman\", serif",
+          "letterSpacing": 0,
+          "size": 23,
+          "serif": true,
+          "color": [
+            0.9372549019607843,
+            0.9254901960784314,
+            0.9215686274509803
+          ]
+        },
+        {
+          "text": "我为它留了一扇窗",
+          "rect": {
+            "x": 528.390625,
+            "y": 478.734375,
+            "width": 512,
+            "height": 21.921875,
+            "top": 478.734375,
+            "right": 1040.390625,
+            "bottom": 500.65625,
+            "left": 528.390625
+          },
+          "font": "17px / 21.93px \"Noto Serif CJK SC\", \"Songti SC\", \"Source Han Serif SC\", \"Times New Roman\", serif",
+          "letterSpacing": 0,
+          "size": 17,
+          "serif": true,
+          "color": [
+            0.9333333333333333,
+            0.9254901960784314,
+            0.9254901960784314
+          ]
+        }
+      ],
+      "palette": {
+        "base": [
+          0.08235294117647059,
+          0.06666666666666667,
+          0.06274509803921569
+        ],
+        "accent": [
+          0.8901960784313725,
+          0.5725490196078431,
+          0.4745098039215686
+        ],
+        "second": [
+          0.592156862745098,
+          0.8588235294117647,
+          0.403921568627451
+        ],
+        "ink": [
+          0.9372549019607843,
+          0.9254901960784314,
+          0.9215686274509803
+        ]
+      }
+    },
+    {
+      "name": "sample-2",
+      "theme": "light",
+      "cover": {
+        "x": 40,
+        "y": 170.5,
+        "width": 408,
+        "height": 408,
+        "top": 170.5,
+        "right": 448,
+        "bottom": 578.5,
+        "left": 40
+      },
+      "title": "苹果礼拜天",
+      "artist": "陈早",
+      "lyric": "苹果滚下楼梯的声音",
+      "nextLyric": "像谁在数错过的星期天",
+      "texts": [
+        {
+          "text": "苹果礼拜天",
+          "rect": {
+            "x": 510.390625,
+            "y": 244.28125,
+            "width": 354,
+            "height": 76.453125,
+            "top": 244.28125,
+            "right": 864.390625,
+            "bottom": 320.734375,
+            "left": 510.390625
+          },
+          "font": "500 70.8px / 76.464px \"Noto Serif CJK SC\", \"Songti SC\", \"Source Han Serif SC\", \"Times New Roman\", serif",
+          "letterSpacing": 0,
+          "size": 70.8,
+          "serif": true,
+          "color": [
+            0.12941176470588237,
+            0.09411764705882353,
+            0.09411764705882353
+          ]
+        },
+        {
+          "text": "陈早",
+          "rect": {
+            "x": 510.390625,
+            "y": 336.734375,
+            "width": 34.34375,
+            "height": 23.96875,
+            "top": 336.734375,
+            "right": 544.734375,
+            "bottom": 360.703125,
+            "left": 510.390625
+          },
+          "font": "17px / 23.97px \"Lianyin UI\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Hiragino Sans GB\", \"Helvetica Neue\", Arial, sans-serif",
+          "letterSpacing": 0.17,
+          "size": 17,
+          "serif": true,
+          "color": [
+            0.27058823529411763,
+            0.21176470588235294,
+            0.21176470588235294
+          ]
+        },
+        {
+          "text": "红色房间 · 24-bit / 96 kHz",
+          "rect": {
+            "x": 510.390625,
+            "y": 368.703125,
+            "width": 145.25,
+            "height": 18,
+            "top": 368.703125,
+            "right": 655.640625,
+            "bottom": 386.703125,
+            "left": 510.390625
+          },
+          "font": "12px / 18px \"Lianyin UI\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Hiragino Sans GB\", \"Helvetica Neue\", Arial, sans-serif",
+          "letterSpacing": 0,
+          "size": 12,
+          "serif": true,
+          "color": [
+            0.12941176470588237,
+            0.09411764705882353,
+            0.09411764705882353
+          ]
+        },
+        {
+          "text": "苹果滚下楼梯的声音",
+          "rect": {
+            "x": 528.390625,
+            "y": 441.703125,
+            "width": 512,
+            "height": 34.03125,
+            "top": 441.703125,
+            "right": 1040.390625,
+            "bottom": 475.734375,
+            "left": 528.390625
+          },
+          "font": "500 23px / 34.04px \"Noto Serif CJK SC\", \"Songti SC\", \"Source Han Serif SC\", \"Times New Roman\", serif",
+          "letterSpacing": 0,
+          "size": 23,
+          "serif": true,
+          "color": [
+            0.12941176470588237,
+            0.09411764705882353,
+            0.09411764705882353
+          ]
+        },
+        {
+          "text": "像谁在数错过的星期天",
+          "rect": {
+            "x": 528.390625,
+            "y": 478.734375,
+            "width": 512,
+            "height": 21.921875,
+            "top": 478.734375,
+            "right": 1040.390625,
+            "bottom": 500.65625,
+            "left": 528.390625
+          },
+          "font": "17px / 21.93px \"Noto Serif CJK SC\", \"Songti SC\", \"Source Han Serif SC\", \"Times New Roman\", serif",
+          "letterSpacing": 0,
+          "size": 17,
+          "serif": true,
+          "color": [
+            0.12941176470588237,
+            0.09411764705882353,
+            0.09411764705882353
+          ]
+        }
+      ],
+      "palette": {
+        "base": [
+          0.9333333333333333,
+          0.9137254901960784,
+          0.9137254901960784
+        ],
+        "accent": [
+          0.6862745098039216,
+          0.1411764705882353,
+          0.14901960784313725
+        ],
+        "second": [
+          0.18823529411764706,
+          0.6627450980392157,
+          0.8235294117647058
+        ],
+        "ink": [
+          0.12156862745098039,
+          0.08627450980392157,
+          0.09019607843137255
+        ]
+      }
+    },
+    {
+      "name": "sample-2",
+      "theme": "dark",
+      "cover": {
+        "x": 40,
+        "y": 170.5,
+        "width": 408,
+        "height": 408,
+        "top": 170.5,
+        "right": 448,
+        "bottom": 578.5,
+        "left": 40
+      },
+      "title": "苹果礼拜天",
+      "artist": "陈早",
+      "lyric": "苹果滚下楼梯的声音",
+      "nextLyric": "像谁在数错过的星期天",
+      "texts": [
+        {
+          "text": "苹果礼拜天",
+          "rect": {
+            "x": 510.390625,
+            "y": 244.28125,
+            "width": 354,
+            "height": 76.453125,
+            "top": 244.28125,
+            "right": 864.390625,
+            "bottom": 320.734375,
+            "left": 510.390625
+          },
+          "font": "500 70.8px / 76.464px \"Noto Serif CJK SC\", \"Songti SC\", \"Source Han Serif SC\", \"Times New Roman\", serif",
+          "letterSpacing": 0,
+          "size": 70.8,
+          "serif": true,
+          "color": [
+            0.9372549019607843,
+            0.9215686274509803,
+            0.9215686274509803
+          ]
+        },
+        {
+          "text": "陈早",
+          "rect": {
+            "x": 510.390625,
+            "y": 336.734375,
+            "width": 34.34375,
+            "height": 23.96875,
+            "top": 336.734375,
+            "right": 544.734375,
+            "bottom": 360.703125,
+            "left": 510.390625
+          },
+          "font": "17px / 23.97px \"Lianyin UI\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Hiragino Sans GB\", \"Helvetica Neue\", Arial, sans-serif",
+          "letterSpacing": 0.17,
+          "size": 17,
+          "serif": true,
+          "color": [
+            0.8196078431372549,
+            0.7803921568627451,
+            0.7843137254901961
+          ]
+        },
+        {
+          "text": "红色房间 · 24-bit / 96 kHz",
+          "rect": {
+            "x": 510.390625,
+            "y": 368.703125,
+            "width": 145.25,
+            "height": 18,
+            "top": 368.703125,
+            "right": 655.640625,
+            "bottom": 386.703125,
+            "left": 510.390625
+          },
+          "font": "12px / 18px \"Lianyin UI\", \"Noto Sans CJK SC\", \"PingFang SC\", \"Hiragino Sans GB\", \"Helvetica Neue\", Arial, sans-serif",
+          "letterSpacing": 0,
+          "size": 12,
+          "serif": true,
+          "color": [
+            0.9333333333333333,
+            0.9254901960784314,
+            0.9254901960784314
+          ]
+        },
+        {
+          "text": "苹果滚下楼梯的声音",
+          "rect": {
+            "x": 528.390625,
+            "y": 441.703125,
+            "width": 512,
+            "height": 34.03125,
+            "top": 441.703125,
+            "right": 1040.390625,
+            "bottom": 475.734375,
+            "left": 528.390625
+          },
+          "font": "500 23px / 34.04px \"Noto Serif CJK SC\", \"Songti SC\", \"Source Han Serif SC\", \"Times New Roman\", serif",
+          "letterSpacing": 0,
+          "size": 23,
+          "serif": true,
+          "color": [
+            0.9372549019607843,
+            0.9215686274509803,
+            0.9215686274509803
+          ]
+        },
+        {
+          "text": "像谁在数错过的星期天",
+          "rect": {
+            "x": 528.390625,
+            "y": 478.734375,
+            "width": 512,
+            "height": 21.921875,
+            "top": 478.734375,
+            "right": 1040.390625,
+            "bottom": 500.65625,
+            "left": 528.390625
+          },
+          "font": "17px / 21.93px \"Noto Serif CJK SC\", \"Songti SC\", \"Source Han Serif SC\", \"Times New Roman\", serif",
+          "letterSpacing": 0,
+          "size": 17,
+          "serif": true,
+          "color": [
+            0.9333333333333333,
+            0.9254901960784314,
+            0.9254901960784314
+          ]
+        }
+      ],
+      "palette": {
+        "base": [
+          0.08235294117647059,
+          0.06274509803921569,
+          0.06274509803921569
+        ],
+        "accent": [
+          0.8666666666666667,
+          0.3568627450980392,
+          0.36470588235294116
+        ],
+        "second": [
+          0.18823529411764706,
+          0.6627450980392157,
+          0.8235294117647058
+        ],
+        "ink": [
+          0.9372549019607843,
+          0.9215686274509803,
+          0.9215686274509803
+        ]
+      }
+    }
+  ]
+}

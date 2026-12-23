@@ -1,0 +1,362 @@
+[package]
+name = "lianyin-backend"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[lib]
+crate-type = ["rlib"]
+
+[[bin]]
+name = "lianyin-backend"
+path = "src/main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "sync-gate0-probe"
+path = "src/bin/sync_gate0_probe.rs"
+required-features = ["sync-gate0-probe"]
+
+[features]
+local-preview = ["lianyin-share/local-preview"]
+default = ["sync-kernel", "local-preview"]
+desktop-audio-routing = ["lianyin-share/desktop-audio-routing"]
+spatial-audio = ["dep:audionimbus"]
+benchmarks = ["dep:criterion"]
+sync-kernel = []
+sync-gate0-probe = ["sync-kernel", "lianyin-playback-audio/test-support"]
+
+[dependencies.lianyin-local-ipc]
+workspace = true
+
+[dependencies.lianyin-logging]
+workspace = true
+
+[dependencies.lianyin-share]
+workspace = true
+
+[dependencies.lianyin-media]
+workspace = true
+
+[dependencies.lianyin-playback-audio]
+workspace = true
+
+[dependencies.lianyin-device-name]
+workspace = true
+
+[dependencies.tokio]
+workspace = true
+
+[dependencies.tokio-util]
+workspace = true
+features = ["io", "rt"]
+
+[dependencies.blocking]
+workspace = true
+
+[dependencies.anyhow]
+workspace = true
+
+[dependencies.crossbeam-channel]
+workspace = true
+
+[dependencies.crossbeam-queue]
+workspace = true
+
+[dependencies.libc]
+workspace = true
+
+[dependencies.serde]
+workspace = true
+
+[dependencies.serde_json]
+workspace = true
+
+[dependencies.serde_urlencoded]
+workspace = true
+
+[dependencies.sha2]
+workspace = true
+
+[dependencies.blake3]
+workspace = true
+
+[dependencies.md5]
+workspace = true
+
+[dependencies.base64]
+workspace = true
+
+[dependencies.subtle]
+workspace = true
+
+[dependencies.reqwest]
+workspace = true
+
+[dependencies.quick-xml]
+workspace = true
+
+[dependencies.url]
+workspace = true
+
+[dependencies.percent-encoding]
+workspace = true
+
+[dependencies.fslock-guard]
+workspace = true
+
+[dependencies.interprocess]
+workspace = true
+
+[dependencies.uuid]
+workspace = true
+
+[dependencies.rusqlite]
+workspace = true
+
+[dependencies.rusqlite_migration]
+workspace = true
+
+[dependencies.directories]
+workspace = true
+
+[dependencies.symphonia]
+workspace = true
+
+[dependencies.bitflags]
+workspace = true
+
+[dependencies.iroh]
+workspace = true
+
+[dependencies.iroh-h3-client]
+workspace = true
+
+[dependencies.tracing]
+workspace = true
+
+[dependencies.axum]
+workspace = true
+
+[dependencies.http]
+workspace = true
+
+[dependencies.async-trait]
+workspace = true
+
+[dependencies.colored]
+workspace = true
+
+[dependencies.clap]
+workspace = true
+
+[dependencies.futures-util]
+workspace = true
+
+[dependencies.chrono]
+workspace = true
+
+[dependencies.dunce]
+workspace = true
+
+[dependencies.rand]
+workspace = true
+
+[dependencies.rangemap]
+workspace = true
+
+[dependencies.walkdir]
+workspace = true
+
+[dependencies.thiserror]
+workspace = true
+
+[dependencies.dirs]
+workspace = true
+
+[dependencies.cpal]
+workspace = true
+
+[dependencies.sendspin]
+workspace = true
+
+[dependencies.parking_lot]
+workspace = true
+
+[dependencies.moka]
+workspace = true
+
+[dependencies.ractor]
+workspace = true
+
+[dependencies.statig]
+workspace = true
+
+[dependencies.audionimbus]
+workspace = true
+optional = true
+
+[dependencies.m3u]
+workspace = true
+
+[dependencies.configparser]
+workspace = true
+
+[dependencies.tempfile]
+workspace = true
+
+[dependencies.byteorder]
+workspace = true
+
+[dependencies.bytemuck]
+workspace = true
+
+[dependencies.unicode-normalization]
+workspace = true
+
+[dependencies.unicode-script]
+workspace = true
+
+[dependencies.pinyin]
+workspace = true
+
+[dependencies.wana_kana]
+workspace = true
+
+[dependencies.deunicode]
+workspace = true
+
+[dependencies.scopeguard]
+workspace = true
+
+[dependencies.http-body-util]
+workspace = true
+
+[dependencies.http-body]
+workspace = true
+
+[dependencies.async-stream]
+workspace = true
+
+[dependencies.sync_wrapper]
+version = "1"
+features = ["futures"]
+
+[dependencies.postcard]
+workspace = true
+
+[dependencies.bytes]
+workspace = true
+
+[dependencies.dashmap]
+workspace = true
+
+[dependencies.criterion]
+workspace = true
+optional = true
+
+[target."cfg(any(target_os = \"linux\", target_os = \"windows\", target_os = \"macos\", target_os = \"android\", target_os = \"ios\"))".dependencies.gstreamer]
+workspace = true
+
+[target."cfg(any(target_os = \"linux\", target_os = \"windows\", target_os = \"macos\", target_os = \"android\", target_os = \"ios\"))".dependencies.gstreamer-app]
+workspace = true
+
+[target."cfg(any(target_os = \"linux\", target_os = \"windows\", target_os = \"macos\", target_os = \"android\", target_os = \"ios\"))".dependencies.gstreamer-audio]
+workspace = true
+
+[target."cfg(any(target_os = \"linux\", target_os = \"windows\", target_os = \"macos\", target_os = \"android\", target_os = \"ios\"))".dependencies.notify]
+workspace = true
+
+[target."cfg(target_os = \"windows\")".dependencies.windows-sys]
+workspace = true
+features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"]
+
+[target."cfg(target_os = \"windows\")".dependencies.windows-registry]
+workspace = true
+
+[target."cfg(target_os = \"windows\")".dependencies.windows]
+workspace = true
+features = ["Win32_Foundation", "Win32_Security_Authentication_Identity", "Win32_System_Services", "Win32_System_WindowsProgramming"]
+
+[target."cfg(target_os = \"macos\")".dependencies.notify]
+workspace = true
+features = ["macos_fsevent"]
+
+[target."cfg(target_os = \"macos\")".dependencies.plist]
+workspace = true
+
+[target."cfg(target_os = \"ios\")".dependencies]
+webpki-root-certs = "1"
+
+[target."cfg(target_os = \"ios\")".dependencies.async-dnssd]
+workspace = true
+
+[target."cfg(target_os = \"ios\")".dependencies.dispatch2]
+workspace = true
+
+[target."cfg(target_os = \"ios\")".dependencies.gio-sys]
+version = "0.22"
+features = ["v2_60"]
+
+[target."cfg(target_os = \"ios\")".dependencies.objc2]
+workspace = true
+
+[target."cfg(target_os = \"ios\")".dependencies.objc2-foundation]
+workspace = true
+features = ["NSObject", "NSURL", "NSError", "NSDictionary"]
+
+[target."cfg(target_os = \"ios\")".dependencies.objc2-ui-kit]
+workspace = true
+features = ["UIApplication", "UIWindow", "block2"]
+
+[target."cfg(target_os = \"android\")".dependencies.jni]
+workspace = true
+
+[target."cfg(target_os = \"android\")".dependencies.ndk-context]
+workspace = true
+
+[target."cfg(unix)".dev-dependencies.plist]
+workspace = true
+
+[dev-dependencies]
+trybuild = "1"
+
+[dev-dependencies.lianyin-playback-audio]
+workspace = true
+features = ["test-support"]
+
+[dev-dependencies.toml]
+workspace = true
+
+[dev-dependencies.tokio]
+workspace = true
+features = ["test-util"]
+
+[dev-dependencies.tracing-subscriber]
+workspace = true
+
+[dev-dependencies.sendspin]
+workspace = true
+features = ["test-support"]
+
+[dev-dependencies.serial_test]
+workspace = true
+
+[dev-dependencies.proptest]
+workspace = true
+
+[[test]]
+name = "capacity_api"
+path = "tests/capacity_api.rs"
+required-features = ["sync-kernel"]
+
+[[bench]]
+name = "search_multilang"
+harness = false
+required-features = ["benchmarks"]
+
+[[bench]]
+name = "remote_music_localization"
+harness = false
+required-features = ["benchmarks"]

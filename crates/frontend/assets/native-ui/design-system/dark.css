@@ -1,0 +1,23 @@
+@import "components.css";
+:root {
+  --ly-font-body: 15px;
+  --ly-font-title: 24px;
+  --ly-control-height: 36px;
+  --ly-control-touch-height: 44px;
+  --ly-radius-control: 8px;
+  --ly-radius-panel: 12px;
+  --ly-space: 20px;
+  --ly-radius-dialog: 14px;
+  --ly-paper: #19191b;
+  --ly-surface: #232325;
+  --ly-ink: #eeeef0;
+  --ly-muted: #b2b2ba;
+  --ly-accent: #d3d3db;
+  --ly-on-accent: #202022;
+  --ly-border: #5f5f66;
+  --ly-danger: #ffb0b3;
+  --ly-input: rgb(from var(--ly-border) r g b / 30%);
+  --ly-input-hover: rgb(from var(--ly-border) r g b / 50%);
+  --ly-panel: #2c2c2f;
+}
+:root{--ly-cmp-soft-hover:oklch(51.1011% .0106487 286.001)}

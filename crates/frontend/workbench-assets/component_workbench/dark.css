@@ -1,0 +1,3 @@
+@import "../../assets/native-ui/design-system/dark.css";
+@import "base.css";
+:root { --paper:var(--ly-paper); --ink:var(--ly-ink); --muted:var(--ly-muted); --surface:var(--ly-surface); --border:var(--ly-border); --input:rgb(from var(--ly-border) r g b / 30%); --input-hover:rgb(from var(--ly-border) r g b / 50%); --accent:var(--ly-accent);  --accent-text:var(--ly-ink); --on-accent:var(--ly-on-accent); --soft:var(--ly-border); --track:var(--ly-surface); }

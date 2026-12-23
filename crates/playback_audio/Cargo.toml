@@ -1,0 +1,50 @@
+[package]
+name = "lianyin-playback-audio"
+version = "0.1.0"
+publish = false
+license = "GPL-3.0-only"
+
+[package.edition]
+workspace = true
+
+[features]
+test-support = []
+
+[dependencies.anyhow]
+workspace = true
+
+[dependencies.audioadapter-buffers]
+workspace = true
+
+[dependencies.bytemuck]
+workspace = true
+
+[dependencies.bytes]
+workspace = true
+
+[dependencies.firewheel-core]
+workspace = true
+
+[dependencies.firewheel-graph]
+workspace = true
+
+[dependencies.lianyin-audio-types]
+workspace = true
+
+[dependencies.opus-rs]
+workspace = true
+
+[dependencies.postcard]
+workspace = true
+
+[dependencies.rubato]
+workspace = true
+
+[dependencies.sendspin]
+workspace = true
+
+[dependencies.serde]
+workspace = true
+
+[dependencies.symphonia-core]
+workspace = true

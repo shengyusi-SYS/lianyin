@@ -1,0 +1,69 @@
+[package]
+name = "lianyin-logging"
+version = "0.1.0"
+license = "GPL-3.0-only"
+
+[package.edition]
+workspace = true
+
+[features]
+default = []
+tracy = ["dep:tracing-tracy", "tracing-tracy/default"]
+perf-trace = ["dep:tracing-tracy", "tracing-tracy/enable", "tracing-tracy/ondemand"]
+
+[dependencies.anyhow]
+workspace = true
+
+[dependencies.chrono]
+workspace = true
+
+[dependencies.crossbeam-channel]
+workspace = true
+
+[dependencies.log]
+workspace = true
+
+[dependencies.parking_lot]
+workspace = true
+
+[dependencies.serde]
+workspace = true
+
+[dependencies.serde_json]
+workspace = true
+
+[dependencies.tempfile]
+workspace = true
+
+[dependencies.thiserror]
+workspace = true
+
+[dependencies.time]
+workspace = true
+features = ["macros"]
+
+[dependencies.tracing]
+workspace = true
+
+[dependencies.tracing-log]
+workspace = true
+
+[dependencies.tracing-subscriber]
+workspace = true
+features = ["tracing-log"]
+
+[dependencies.tracing-tracy]
+workspace = true
+optional = true
+
+[dependencies.uuid]
+workspace = true
+
+[dependencies.zip]
+workspace = true
+
+[target."cfg(target_os = \"android\")".dependencies.android_log-sys]
+workspace = true
+
+[target."cfg(target_os = \"ios\")".dependencies.tracing-oslog]
+workspace = true

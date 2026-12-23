@@ -1,0 +1,25 @@
+.audio-overlay { min-width:0px; max-width:480px; height:36px; align-items:center; padding:0px 13px; border-radius:999px; background-color:rgb(from var(--ly-ink) r g b / 7%); }
+.audio-overlay.compact { height:30px; flex-shrink:0; padding:0px 10px; }
+.audio-overlay.can-stop { padding-right:0px; }
+.overlay-symbol { display:flex; flex-shrink:0; width:16px; height:16px; margin-right:6px; color:var(--ly-accent); }
+.audio-overlay.compact .overlay-symbol { color:var(--ly-ink); }
+.audio-overlay .overlay-symbol.pause, .audio-overlay.paused .overlay-symbol.wave, .overlay-only .overlay-name { display:none; }
+.audio-overlay.paused .overlay-symbol.pause { display:flex; color:var(--ly-muted); }
+.overlay-state { display:flex; flex-shrink:0; font-size:13px; line-height:1.4; font-weight:500; color:var(--ly-ink); }
+.audio-overlay.compact .overlay-state { font-size:12px; }
+.overlay-name { display:flex; min-width:0px; overflow:clip; margin-left:9px; padding-left:9px; border-left-width:1px; border-color:rgb(from var(--ly-ink) r g b / 20%); align-items:center; color:var(--ly-ink); font-size:13px; }
+.audio-overlay > .button.icon-button { display:none; width:44px; height:44px; min-width:44px; flex-shrink:0; padding:0px; border-radius:999px; }
+.audio-overlay.can-stop > .button.icon-button { display:flex; }
+.audio-overlay.compact > .button.icon-button { width:36px; height:36px; min-width:36px; }
+.overlay-stop-disc { width:26px; height:26px; flex-shrink:0; align-items:center; justify-content:center; border-radius:999px; background-color:var(--ly-ink); }
+.overlay-stop-mark { width:9px; height:9px; border-radius:2px; background-color:var(--ly-paper); }
+.audio-overlay.compact .overlay-stop-disc { width:22px; height:22px; }
+.audio-overlay.compact .overlay-stop-mark { width:8px; height:8px; }
+.audio-overlay > .button.icon-button:hover { background-color:transparent; }
+.audio-overlay > .button:hover .overlay-stop-disc { background-color:var(--ly-accent); }
+.audio-overlay > .button:disabled .overlay-stop-disc { background-color:var(--ly-muted); }
+@media (max-width:379px) {
+  .audio-overlay.compact { padding:0px 7px; }
+  .audio-overlay.compact .overlay-symbol { margin-right:0px; color:var(--ly-accent); }
+  .audio-overlay.compact .overlay-state { display:none; }
+}

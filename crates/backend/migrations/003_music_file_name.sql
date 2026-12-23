@@ -1,0 +1,1 @@
+ALTER TABLE music ADD COLUMN file_name TEXT NOT NULL DEFAULT '';

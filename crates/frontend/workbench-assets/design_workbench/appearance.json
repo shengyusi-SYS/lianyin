@@ -1,0 +1,8 @@
+{
+  "glowStrength": 0.26,
+  "waveStrength": 0.7,
+  "waveSpeed": 0.45,
+  "coverTransitionSeconds": 0.5,
+  "environmentTransitionSeconds": 1.25,
+  "motionFadeSeconds": 0.7
+}

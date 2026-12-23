@@ -1,0 +1,164 @@
+/* Share the dock's cover color on the listening card only. */
+.ly-ordinary .ordinary-home-content { row-gap: 20px; }
+.home-listening {
+  --ly-cover-wash: transparent;
+  width: 100%; flex-shrink: 0; align-items: center; column-gap: 24px;
+  padding: 3vw; border-radius: 20px; background-color: var(--ly-surface);
+  background-image: linear-gradient(to right, var(--ly-cover-wash), rgb(from var(--ly-cover-wash) r g b / 0%) 85%);
+}
+.home-current { min-width: 0px; flex: 2 1 0px; align-items: center; column-gap: 3vw; }
+.ly-ordinary .home-current .button.home-record {
+  width: 42%; max-width: 224px; height: auto; aspect-ratio: 1.18; min-height: 0px;
+  padding: 0px; flex-shrink: 0; border-radius: 12px; justify-content: flex-start;
+  background-color: transparent;
+}
+.home-record .home-disc {
+  position: absolute; right: 0px; height: 94%; aspect-ratio: 1; border-radius: 999px;
+  background-color: #26262a; border: 4px #1b1b1d;
+}
+.home-artwork { align-items: center; justify-content: center; flex-shrink: 0; background-color: var(--ly-panel); }
+.home-record .home-artwork { height: 100%; aspect-ratio: 1; border-radius: 12px; }
+.home-artwork > * { width: 48%; height: 48%; }
+.home-listening-copy { align-items: stretch; gap: 0px; min-width: 0px; flex: 1 1 0px; flex-direction: column; }
+.home-listening-meta { flex: 0 1 auto; min-width: 0px; flex-direction: column; }
+.home-zone { align-items: center; column-gap: 6px; overflow: clip; }
+.home-zone .button-icon { width: 16px; height: 16px; color: var(--ly-muted); }
+.home-zone-name, .home-byline, .home-entry-artist, .home-entry-time {
+  min-width: 0px; overflow: clip; font-size: 12px; color: var(--ly-muted);
+}
+.home-title-box, .home-byline-box { min-width: 0px; overflow: clip; flex-direction: column; }
+.home-title-box { margin: 6px 0px 4px; max-height: 52px; }
+.home-title { font-weight: 700; font-size: 21px; line-height: 1.23; color: var(--ly-ink); }
+.home-byline-box { max-height: 34px; }
+.home-byline { line-height: 17px; }
+.home-listening-actions { flex-shrink: 1; align-items: center; gap: 6px; margin-top: 12px; }
+.ly-ordinary .home-listening-actions .button { border-radius: 24px; }
+.home-listening-actions .button.home-play .button-icon { display: flex; }
+.ly-ordinary .home-listening-actions .button.home-play { min-height: 42px; padding: 0px 20px; }
+.home-listening-actions .home-heart { width: 20px; height: 20px; position: absolute; color: var(--ly-ink); }
+.home-listening-actions .home-heart.liked { color: var(--ly-accent); }
+.home-preview {
+  flex-direction: column; min-width: 0px; flex: 1 1 0px; gap: 2px;
+  padding-left: 2.6vw; border-left-width: 1px; border-color: var(--ly-line);
+}
+.ly-ordinary .home-preview .button {
+  width: 100%; min-width: 0px; padding: 4px 8px; gap: 12px; justify-content: flex-start;
+}
+.home-preview .button.home-preview-entry { display: flex; height: 46px; }
+.home-entry-copy { min-width: 0px; flex: 1 1 0px; overflow: clip; flex-direction: column; gap: 2px; }
+.home-queue-name { font-size: 15px; font-weight: 600; color: var(--ly-ink); }
+.home-preview .home-artwork { width: 38px; height: 38px; border-radius: 6px; }
+.home-entry-title { font-size: 14px; font-weight: 550; color: var(--ly-ink); overflow: clip; }
+.home-entry-time { flex-shrink: 0; }
+.home-start { width: 100%; align-items: center; justify-content: space-between; gap: 8px; }
+.home-ready-title { font-size: 18px; font-weight: 600; color: var(--ly-ink); }
+.home-welcome { width: 100%; gap: 16px; align-items: center; flex-direction: column; }
+.home-welcome-title { font-size: 22px; font-weight: 600; color: var(--ly-ink); }
+.home-welcome-buttons { width: 100%; gap: 8px; flex-wrap: wrap; justify-content: center; }
+.ly-ordinary .home-section-heading .button {
+  padding: 0px 4px; min-height: 36px; height: auto; column-gap: 6px; flex-shrink: 0;
+}
+.ly-ordinary .home-section-heading .button:first-child { padding-left: 0px; }
+.ly-ordinary .home-section-heading .button-label { font-size: 13px; color: var(--ly-muted); }
+.home-section-heading .button-icon { width: 16px; height: 16px; color: var(--ly-muted); }
+.ordinary-home-collections { row-gap: 20px; column-gap: 24px; flex-direction: row; }
+.home-collection { flex: 1 1 0px; width: auto; min-width: 0px; }
+.ly-ordinary .ordinary-home-album-header .button { min-height: 36px; }
+.ordinary-home-collection-heading { font-size: 18px; line-height: 1.4; -bevy-line-break: no-wrap; }
+.ly-ordinary .ordinary-home-collections .button {
+  border-width: 0px; background-color: transparent;
+}
+.ly-ordinary .button.home-collection-row {
+  width: 100%; min-width: 0px; height: auto; min-height: 54px; padding: 8px 12px;
+  align-items: center; justify-content: flex-start; gap: 12px; border-radius: 8px;
+}
+.ly-ordinary .button.home-collection-row:hover { background-color: var(--ly-panel); }
+.ordinary-home-collection-divider {
+  position: absolute; bottom: 0px; left: 56px; right: 12px; height: 1px; background-color: var(--ly-line);
+}
+.ordinary-home-collections .ordinary-home-media-cover { width: 32px; height: 32px; flex-shrink: 0; align-items: center; justify-content: center; background-color: var(--ly-panel); border-radius: 6px; }
+.ordinary-home-collections .ordinary-home-media-cover > * { width: 16px; height: 16px; }
+.home-collection-name { font-size: 14px; font-weight: 550; color: var(--ly-ink); -bevy-line-break: no-wrap; }
+.home-collection-count { font-size: 12px; color: var(--ly-muted); -bevy-line-break: no-wrap; }
+.home-collection-count { flex-shrink: 0; }
+.ly-ordinary .ordinary-home-album-rail { display: flex; grid-template-columns: auto; column-gap: 16px; row-gap: 0px; }
+.ordinary-home-album-cover { width: 100%; border-radius: 12px; }
+.home-album-name { font-size: 14px; }
+.ly-ordinary .button.ordinary-home-album-tile {
+  flex-basis: 0px; flex-grow: 1; min-width: 0px; width: auto; max-width: 100%;
+  flex-direction: column; align-items: stretch; justify-content: flex-start;
+  height: auto; min-height: 0px; padding: 0px 0px 2px; gap: 8px; border-width: 0px;
+}
+@media (max-width: 631px) {
+  .ly-ordinary .ordinary-home-album-header .button,
+  .ly-ordinary .ordinary-home-collections .home-section-heading .button { min-height: 44px; }
+  .ordinary-home-collections { flex-direction: column; }
+  .home-collection { flex: 0 0 auto; width: 100%; }
+}
+@media (max-width: 735px) {
+  .home-album-name { font-size: 13px; }
+  .ly-ordinary .ordinary-home-album-rail { column-gap: 10px; }
+  .ly-ordinary .button.ordinary-home-album-tile { flex-basis: auto; flex-grow: 0; width: 39%; min-width: 120px; max-width: 160px; }
+}
+@media (max-width: 480px) and (max-height: 600px) {
+  .ly-ordinary .button.ordinary-home-album-tile { width: 32%; min-width: 102px; max-width: 132px; }
+}
+@media (min-width: 768px) {
+  .home-listening { padding: 32px; }
+  .home-current { column-gap: 32px; }
+  .ly-ordinary .home-current .button.home-record { width: 46%; max-width: 260px; }
+  .home-title-box { max-height: 99px; }
+  .home-title { font-size: 40px; }
+  .home-byline-box { max-height: 42px; }
+  .home-byline { font-size: 15px; line-height: 21px; }
+  .home-zone-name { font-size: 14px; }
+  .home-listening-actions { margin-top: 24px; }
+}
+@media (min-width: 768px) and (max-height: 879px) {
+  .ly-ordinary .ordinary-home-content { row-gap: 12px; }
+  .home-listening { padding: 18px 24px; }
+  .ly-ordinary .home-current .button.home-record { width: 42%; max-width: 26vh; }
+  .home-listening-actions { margin-top: 16px; }
+}
+@media (min-width: 768px) and (max-height: 779px) {
+  .ly-ordinary .ordinary-home-content { row-gap: 8px; }
+  .home-listening { padding: 12px 24px; }
+  .home-title-box { max-height: 79px; }
+  .home-title { font-size: 32px; }
+  .ly-ordinary .home-current .button.home-record { width: 40%; max-width: 23vh; }
+  .home-listening-actions { margin-top: 8px; }
+  .home-preview .button.home-preview-entry:nth-child(n+4) { display: none; }
+}
+@media (min-width: 660px) and (max-height: 640px) {
+  .home-listening { padding: 10px 16px; column-gap: 16px; }
+  .home-current { column-gap: 18px; flex-grow: 1; }
+  .ly-ordinary .home-current .button.home-record { width: 104px; max-width: 104px; }
+  .home-listening-copy { flex-direction: row; align-items: center; gap: 12px; }
+  .home-listening-meta { flex: 1 1 0px; }
+  .home-title-box { max-height: 54px; margin: 0px; }
+  .home-title { font-size: 22px; }
+  .home-listening-actions { margin-top: 0px; flex-shrink: 0; }
+  .home-preview { flex: 0 0 22%; min-width: 136px; padding-left: 12px; }
+  .home-preview .button.home-preview-entry { display: none; }
+}
+@media (max-width: 471px) {
+  .home-listening { padding: 16px 14px; }
+  .home-current { column-gap: 14px; }
+  .ly-ordinary .home-current .button.home-record { width: 39%; }
+  .home-listening-actions { margin-top: 8px; gap: 2px; }
+  .ly-ordinary .home-listening-actions .button.home-play { min-height: 44px; padding: 0px 12px; }
+}
+@media (max-width: 351px) {
+  .ly-ordinary .home-listening-actions .button.home-play { padding: 0px 10px; }
+  .home-listening-actions .button.home-play .button-icon { display: none; }
+}
+
+@media (min-width: 660px) and (max-height: 500px) {
+  .ly-ordinary .ordinary-home-album-rail {
+    display: grid; grid-template-columns: repeat(3, minmax(0px, 1fr)); gap: 6px 12px;
+  }
+  .ly-ordinary .button.ordinary-home-album-tile {
+    width: auto; min-width: 0px; max-width: 100%; flex-direction: row; align-items: center; padding: 4px;
+  }
+  .ordinary-home-album-cover { width: 48px; border-radius: 6px; }
+}

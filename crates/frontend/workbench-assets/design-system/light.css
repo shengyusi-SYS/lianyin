@@ -1,0 +1,23 @@
+@import "../../assets/native-ui/design-system/components.css";
+:root {
+  --ly-font-body: 15px;
+  --ly-font-title: 24px;
+  --ly-control-height: 36px;
+  --ly-control-touch-height: 44px;
+  --ly-radius-control: 8px;
+  --ly-radius-panel: 12px;
+  --ly-space: 20px;
+  --ly-radius-dialog: 14px;
+  --ly-paper: #f7f7f8;
+  --ly-surface: #ffffff;
+  --ly-ink: #232326;
+  --ly-muted: #5e5e66;
+  --ly-accent: #333338;
+  --ly-on-accent: #ffffff;
+  --ly-border: #ccccd1;
+  --ly-danger: #a22132;
+  --ly-input: transparent;
+  --ly-input-hover: transparent;
+  --ly-panel: #f0f0f2;
+}
+:root{--ly-cmp-soft-hover:oklch(81.7227% .00680102 286.24)}

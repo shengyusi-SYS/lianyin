@@ -1,0 +1,22 @@
+{
+  "update_kind": "DirtyMarked",
+  "content_type": "Library",
+  "local_musiclist_id": null,
+  "origin_endpoint_id": "fixture-peer",
+  "origin_id": "remote-library",
+  "favorite": null,
+  "sync_meta": {
+    "subscription_state": "Subscribed",
+    "content_sync_state": "Dirty",
+    "availability_state": "Reachable",
+    "source_state": "Available",
+    "access_state": "Allowed",
+    "last_seen_revision_id": null,
+    "last_sync_error": null,
+    "last_sync_attempt_at": null,
+    "last_successful_sync_at": null,
+    "next_auto_sync_after": null,
+    "last_track_resolution": null
+  },
+  "track_resolution": null
+}

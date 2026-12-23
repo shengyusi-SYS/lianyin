@@ -1,0 +1,75 @@
+[package]
+name = "lianyin-media"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies.lianyin-share]
+workspace = true
+
+[dependencies.walkdir]
+workspace = true
+
+[dependencies.anyhow]
+workspace = true
+
+[dependencies.symphonia]
+workspace = true
+
+[dependencies.uuid]
+workspace = true
+
+[dependencies.md5]
+workspace = true
+
+[dependencies.ttml_processor]
+workspace = true
+
+[dependencies.id3]
+workspace = true
+
+[dependencies.roxmltree]
+workspace = true
+
+[dependencies.serde_json]
+workspace = true
+
+[dependencies.blake3]
+workspace = true
+
+[dependencies.thiserror]
+workspace = true
+
+[dependencies.tracing]
+workspace = true
+
+[dependencies.cpal]
+workspace = true
+
+[dependencies.image]
+workspace = true
+features = ["jpeg", "png", "webp", "rayon"]
+
+[target."cfg(target_os = \"windows\")".dependencies.windows]
+workspace = true
+features = ["Win32_System_Com", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints"]
+
+[target."cfg(target_os = \"android\")".dependencies.jni]
+workspace = true
+
+[target."cfg(target_os = \"ios\")".dependencies.objc2]
+workspace = true
+
+[target."cfg(target_os = \"ios\")".dependencies.objc2-avf-audio]
+workspace = true
+features = ["AVAudioSession"]
+
+[target."cfg(target_os = \"ios\")".dependencies.objc2-foundation]
+workspace = true
+features = ["NSNotification", "NSDictionary", "NSValue", "block2"]
+
+[target."cfg(target_os = \"ios\")".dependencies.block2]
+workspace = true
+
+[dev-dependencies.tempfile]
+workspace = true

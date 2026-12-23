@@ -1,0 +1,53 @@
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+rustflags = [
+    "-Zshare-generics=n", # This needs to be off if you use dynamic linking on Windows.
+    "-Zthreads=0",
+    # "-C",
+    # "link-arg=strmiids.lib",
+    # "-C",
+    # "link-arg=ole32.lib",
+    # "-C",
+    # "link-arg=oleaut32.lib",
+    # "-C",
+    # "link-arg=quartz.lib",
+    # "-C",
+    # "link-arg=mfuuid.lib",
+    # "-C",
+    # "link-arg=/errorlimit:0",
+    "-C",
+    "target-feature=+crt-static",
+]
+
+# Android 目标 - 不启用 dynamic_linking
+[target.aarch64-linux-android]
+rustflags = []
+
+[target.armv7-linux-androideabi]
+rustflags = []
+
+[target.x86_64-linux-android]
+rustflags = []
+
+[target.i686-linux-android]
+rustflags = []
+
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = [
+    "-C",
+    "link-arg=--ld-path=mold",
+    # Nightly: 共享单态化泛型代码，减少重复编译
+    "-Zshare-generics=y",
+    # Nightly: 启用并行前端（解析/类型检查/借用检查并行化）
+    "-Zthreads=0",
+]
+
+# Allow the Apple Silicon packager to rewrite Mach-O library paths.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-arg=-Wl,-headerpad_max_install_names"]
+
+
+# Nightly: 启用 cranelift codegen backend
+[unstable]
+codegen-backend = true

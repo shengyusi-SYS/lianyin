@@ -1,0 +1,144 @@
+/* Native-owned extensions to the imported shared controls. All consumers use
+   these classes; page layouts and business state stay outside this skin. */
+.button-icon { width:16px; height:16px; flex-shrink:0; }
+.ly-action-menu-panel.compact {
+  min-width:144px; max-width:250px; padding:4px;
+  outline-color:rgb(from var(--ly-ink) r g b / 12%);
+  box-shadow:0px 12px 36px -12px rgb(0 12 18 / 36%);
+}
+.ly-action-menu-panel.compact .menu-item {
+  height:auto; min-height:36px; padding:4px 8px; gap:8px; border-radius:8px; flex-shrink:0;
+}
+.ordinary-menu-separator { height:1px; flex-shrink:0; margin:4px 8px; background-color:rgb(from var(--ly-ink) r g b / 10%); }
+.ly-action-menu-panel.compact .button-label { font-size:14px; line-height:20px; font-weight:400; }
+.ly-action-menu-panel.compact .menu-item:hover:not(:disabled),
+.ly-action-menu-panel.compact .menu-item:focus-visible:not(:active):not(:disabled) { background-color:rgb(from var(--ly-ink) r g b / 5%); }
+.ly-action-menu-panel.compact .menu-item.button-danger:hover:not(:disabled),
+.ly-action-menu-panel.compact .menu-item.button-danger:focus-visible:not(:disabled) { background-color:rgb(from var(--ly-danger) r g b / 10%); }
+.ly-action-menu-panel.compact .menu-item.button-danger:active:not(:disabled) { background-color:rgb(from var(--ly-danger) r g b / 20%); }
+@media (max-width: 767px) {
+  .ly-action-menu-panel.compact .menu-item { min-height:44px; }
+}
+.ly-switch { width:38px; height:24px; min-width:38px; flex-shrink:0; padding:3px; justify-content:flex-start; border-radius:12px; background-color:rgb(from var(--ly-ink) r g b / 18%); align-items:center; outline-width:0px; }
+.ly-switch-thumb { width:18px; height:18px; border-radius:9px; background-color:var(--ly-surface); }
+.ly-switch:checked { background-color:var(--ly-accent); justify-content:flex-end; }
+.ly-switch:checked .ly-switch-thumb { background-color:var(--ly-on-accent); }
+.ly-switch:focus-visible, .ly-segment:focus-visible, .ly-tab:focus-visible { outline-width:2px; outline-offset:2px; outline-color:var(--ly-accent); }
+.ly-switch:disabled { background-color:rgb(from var(--ly-ink) r g b / 8%); }
+.ly-segmented { width:100%; flex-direction:row; padding:3px; gap:3px; border-radius:10px; background-color:rgb(from var(--ly-ink) r g b / 5%); }
+.ly-segment { background-color:transparent; box-shadow:0px 0px 0px 0px transparent; flex-grow:1; flex-basis:0px; min-width:0px; min-height:36px; align-items:center; justify-content:center; padding:4px 8px; border-radius:7px; color:var(--ly-muted); }
+.ly-segment:hover { background-color:rgb(from var(--ly-ink) r g b / 4%); color:var(--ly-ink); }
+.ly-segment:checked { background-color:var(--ly-surface); color:var(--ly-ink); box-shadow:0px 1px 3px 0px rgb(0 0 0 / 9%); }
+.ly-segment:disabled, .ly-tab:disabled { color:rgb(from var(--ly-ink) r g b / 30%); }
+.ly-tabs { flex-direction:row; width:100%; gap:16px; flex-shrink:0; border-bottom:1px solid var(--ly-border); }
+.ly-tab { min-height:44px; padding:8px 4px; align-items:center; justify-content:center; border-bottom:2px solid transparent; background-color:transparent; color:var(--ly-muted); }
+.ly-tab:hover { color:var(--ly-ink); }
+.ly-tab:checked { color:var(--ly-accent); border-bottom-color:var(--ly-accent); }
+.ly-slider-control { min-height:44px; height:44px; flex-shrink:0; }
+.ly-slider-control .ly-slider-track { top:20px; background-color:rgb(from var(--ly-ink) r g b / 13%); }
+.ly-slider-control .ly-slider-thumb { display:flex; top:16px; }
+.ly-slider-control:disabled .slider-fill { background-color:rgb(from var(--ly-accent) r g b / 25%); }
+.ly-slider-control:disabled .ly-slider-thumb { background-color:var(--ly-surface); border-color:var(--ly-border); }
+.ly-popover { width:360px; max-width:95vw; max-height:80vh; min-height:0px; flex-direction:column; }
+.ly-popover-body { width:100%; min-height:0px; flex-direction:column; padding:16px; gap:12px; border-radius:16px; background-color:var(--ly-surface); color:var(--ly-ink); box-shadow:0px 12px 36px -12px rgb(0 0 0 / 30%); }
+.ly-dialog-shell { min-height:0px; width:100%; flex-direction:column; }
+.ly-dialog-header { width:100%; min-height:44px; flex-shrink:0; align-items:center; justify-content:space-between; }
+.ly-dialog-title, .ly-dialog-description { min-width:0px; max-width:100%; -bevy-line-break:word-or-character; }
+.ly-dialog-header > .ly-dialog-title { flex:1 1 0px; }
+.ly-dialog-body { width:100%; min-height:0px; flex-grow:1; flex-direction:column; gap:12px; }
+.ly-dialog-footer { width:100%; flex-shrink:0; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:8px; }
+.ly-standard-dialog-input {
+  --ly-editor-padding-y:12.2px;
+  padding:var(--ly-editor-padding-y) 12px; background-color:var(--ly-input); color:var(--ly-ink); border-width:0px;
+  outline-width:0px; outline-offset:2px; outline-color:var(--ly-accent);
+}
+.ly-standard-dialog-input:not(.is-multiline) { min-height:44px; }
+.ly-standard-dialog-input.is-multiline { --ly-editor-padding-y:10px; }
+.ly-standard-dialog-input:focus { outline-width:2px; }
+.ly-standard-dialog-input .ly-editor-placeholder { top:var(--ly-editor-padding-y); color:var(--ly-muted); }
+.button:disabled { color:rgb(from var(--ly-ink) r g b / 30%); background-color:rgb(from var(--ly-ink) r g b / 4%); }
+.ly-select-value, .ly-select-bounded {
+  width:auto; min-height:var(--ly-control-height); padding:0px 12px;
+  border-width:0px; border-radius:var(--ly-radius-control); background-color:var(--ly-input);
+  outline-width:0px; outline-color:var(--ly-accent); outline-offset:2px;
+}
+.ly-select-value:hover:not(:disabled), .ly-select-bounded:hover:not(:disabled) { background-color:var(--ly-input-hover); }
+.ly-select-value:focus-visible:not(:disabled), .ly-select-bounded:focus-visible:not(:disabled) {
+  outline-color:var(--ly-accent); outline-offset:2px; outline-width:2px;
+}
+.ly-select-menu { min-width:100%; }
+.ly-select-menu, .ly-select-bounded-menu {
+  border-width:0px; outline-width:0px; border-radius:var(--ly-radius-panel);
+  background-color:var(--ly-surface); box-shadow:0px 12px 32px -12px rgb(0 0 0 / 36%);
+}
+.ly-select-option {
+  background-color:transparent; height:auto; min-height:var(--ly-control-height); padding:6px 10px;
+  border-radius:6px; outline-width:0px; outline-offset:-2px; outline-color:var(--ly-accent);
+}
+.ly-select-option:not(.is-selected):hover:not(:disabled) { background-color:var(--ly-input-hover); }
+.ly-select-option.is-selected { background-color:rgb(from var(--ly-accent) r g b / 16%); }
+.ly-select-option:focus-visible { outline-width:2px; }
+.button.ghost:disabled { background-color:transparent; }
+
+/* Flair restores explicit values when a pseudo-state ends. */
+.ly-switch, .ly-segment, .ly-tab { outline-width:0px; outline-offset:0px; outline-color:var(--ly-accent); }
+
+.ly-tab.ly-tab-pill {
+  padding: 7px 11px; gap: 4px; flex-shrink: 0; border-width: 0px; border-radius: 8px;
+  font-size: 13px; font-weight: 500;
+}
+.ly-tab.ly-tab-pill:hover,
+.ly-tab.ly-tab-pill:checked { background-color: var(--ly-panel); color: var(--ly-ink); }
+.ly-tab.ly-tab-line { flex-shrink: 0; gap: 6px; font-size: 14px; }
+
+.button.touch-target { min-width: 44px; min-height: 44px; }
+
+.ly-shell-glass { --player-unit:1px; padding:8px 12px; flex-direction:column; }
+.player-field-group { width:100%; flex-direction:column; row-gap:calc(8 * var(--player-unit)); flex-shrink:0; }
+.player-field-label { font-size:calc(13 * var(--player-unit)); line-height:1.538462; }
+.player-field-value { font-size:calc(12 * var(--player-unit)); line-height:1.500000; color:var(--ly-muted); }
+.player .player-disclosure-toggle, .ly-shell-glass .player-disclosure-toggle { width:100%; justify-content:flex-start; column-gap:8px; padding:8px 0px; }
+.player-disclosure-toggle .player-field-value { margin-left:auto; flex-shrink:0; }
+.player-disclosure-chevron { width:16px; height:16px; flex-shrink:0; }
+
+/* Shared task choices. Measure the actual grid for keyboard navigation. */
+.ly-choice-grid {
+  display: grid; grid-template-columns: minmax(0px, 1fr); width: 100%; min-width: 0px; gap: 2px; flex-shrink: 0;
+}
+.ly-choice-grid > .ly-choice-heading, .ly-choice-grid > :only-child { grid-column: 1 / -1; }
+.ly-choice-heading { margin: 0px 10px 4px; color: var(--ly-muted); font-size: 13px; font-weight: 500; line-height: 1.43; }
+.ly-ordinary .button.ly-choice {
+  width: 100%; min-width: 0px; height: auto; min-height: 61px; padding: 9px 10px; gap: 12px;
+  border-width: 0px; justify-content: flex-start; align-items: center;
+}
+.ly-choice-icon {
+  width: 36px; height: 36px; flex-shrink: 0; align-items: center; justify-content: center;
+  border-radius: 8px; background-color: var(--ly-panel); color: var(--ly-ink);
+}
+.ly-ordinary .ly-choice-icon .button-icon { width: 19px; height: 19px; }
+.ly-choice-copy { flex: 1 1 0px; min-width: 0px; flex-direction: column; gap: 2px; }
+.ly-choice-title { font-size: 15px; line-height: 20px; font-weight: 550; color: var(--ly-ink); }
+.ly-choice-detail { font-size: 13px; line-height: 1.5; color: var(--ly-muted); }
+.ly-choice:disabled .ly-choice-title, .ly-choice:disabled .ly-choice-icon,
+.ly-ordinary .button.ly-choice > .button-icon { color: var(--ly-muted); }
+.ly-ordinary .ly-standard-dialog.ly-choice-list { width: 480px; }
+.ly-ordinary .ly-choice-list .ly-standard-dialog-body { padding: 6px 14px 16px; gap: 16px; }
+.ly-ordinary .ly-choice-list .ly-standard-dialog-body > * { flex-shrink: 0; }
+@media (max-width: 767px) {
+  .ly-ordinary .ly-choice-list .ly-standard-dialog-body { padding-left: 8px; padding-right: 8px; }
+  .ly-ordinary .button.ly-choice { gap: 10px; }
+}
+@media (min-width: 568px) and (max-height: 460px) {
+  .ly-ordinary .ly-standard-dialog.ly-choice-list { width: 608px; }
+  .ly-ordinary .ly-choice-list .ly-standard-dialog-header { padding-top: 12px; padding-bottom: 0px; }
+  .ly-ordinary .ly-choice-list .ly-standard-dialog-body { gap: 12px; padding-top: 4px; padding-bottom: 12px; }
+  .ly-choice-grid { grid-template-columns: repeat(2, minmax(0px, 1fr)); column-gap: 8px; }
+  .ly-ordinary .button.ly-choice { gap: 8px; min-height: 56px; padding-top: 6px; padding-bottom: 6px; }
+}
+@media (min-width: 568px) and (max-height: 340px) {
+  .ly-ordinary .ly-choice-list .ly-standard-dialog-header { padding-top: 8px; }
+  .ly-ordinary .ly-choice-list .ly-standard-dialog-body { gap: 8px; padding-bottom: 8px; }
+  .ly-choice-heading { margin-bottom: 0px; }
+  .ly-ordinary .button.ly-choice { min-height: 46px; padding-top: 3px; padding-bottom: 3px; }
+  .ly-choice-copy { gap: 0px; }
+}

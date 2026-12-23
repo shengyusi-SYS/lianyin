@@ -1,0 +1,10 @@
+[package]
+name = "lianyin-player-scene"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+
+[dependencies.bevy]
+workspace = true
+features = ["bevy_pbr", "bevy_sprite_render", "bevy_curve"]

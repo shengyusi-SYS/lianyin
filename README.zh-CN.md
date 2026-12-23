@@ -8,18 +8,31 @@
 
 中文 · [English](README.md) · [官方网站](https://lianyin.eztools.fun) · [下载体验](https://lianyin.eztools.fun/zh-cn/#download) · [使用手册](https://lianyin.eztools.fun/zh-cn/manual)
 
+**单机版源码** · [构建指南](BUILDING.md) · [UI 开发指南](UI.md) · [GPL-3.0-only](LICENSE)
+
+单机版可管理和播放本机、挂载目录、WebDAV 和 Navidrome 中的音乐，可通过桌面界面或命令行操作。
+
+从 v0.10.0 起，每次正式发版时，我们都会在本仓库的 `main` 分支更新一次单机版源码快照。日常开发在私有仓库进行。你可以直接克隆本仓库，也可以按版本标签查看源码和比较改动。
+
+[Releases](https://github.com/shengyusi-SYS/lianyin/releases) 中的 **Source code** 归档对应该版本的单机版源码。官方完整版请下载安装包，公开源码无法构建其中的多设备功能。
+
+欢迎通过 [Issues](https://github.com/shengyusi-SYS/lianyin/issues) 反馈问题和建议，目前不接收 PR。
+
+## 官方完整版
+
+以下多设备功能和购买说明适用于官方完整版。完整版由独立的私有源码构建，适用[完整版条款](https://lianyin.eztools.fun/zh-cn/legal#terms)。本仓库的产品介绍与根目录 `assets/` 中的宣传图片不在单机版源码许可范围内。
+
 **涟音**是一款分布式跨平台本地音乐播放器——每台设备既是节点，也是中心。
 
 不同于固定的 C/S 架构，涟音将所有设备上的“音源”、“控制”和“音频输出”彻底解耦，让它们能够自由连接、共享和同步。
 任何一台设备都可以直接拉取家里 NAS 的曲库、将音频流路由到接了音箱的树莓派，或者作为中心节点协调多台设备同步播放。
 
-> **说明**：本仓库仅用于软件发布、Issue 反馈与技术文档分享，不包含主程序完整源码；但我们将持续开源自研的 Bevy UI 底层通用组件（见下文）。
 
 <p align="center">
   <a href="https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4"><img src="assets/lianyin-video-preview.webp" alt="笔记本、平板和手机播放同一首歌" width="17.5%"></a>
-  <a href="assets/fullscreen-playback.png"><img src="assets/fullscreen-playback.png" alt="涟音全屏播放界面" width="48%"></a>
-  <a href="assets/play.jpg"><img src="assets/play.jpg" alt="涟音播放界面" width="14%"></a>
-  <a href="assets/list.jpg"><img src="assets/list.jpg" alt="涟音列表界面" width="14%"></a>
+  <a href="assets/playback-landscape-dark.png"><img src="assets/playback-landscape-dark.png" alt="深色横屏播放页" width="48%" align="top"></a>
+  <a href="assets/playback-portrait-dark.png"><img src="assets/playback-portrait-dark.png" alt="深色竖屏播放页" width="14%" align="top"></a>
+  <a href="assets/queue-mobile.png"><img src="assets/queue-mobile.png" alt="手机播放队列" width="14%" align="top"></a>
   <br>
   <a href="https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4">&#9654; 观看多设备同步播放</a>
 </p>
@@ -61,7 +74,7 @@
 * **基础功能永久免费**：所有本地播放、单机曲库与队列管理功能完全免费，**无需注册或登录**。
 * **多设备互联试用**：新用户登录后可手动开启 **14 天多设备互联试用**，最多激活 3 台设备。
 
-### 商业授权（买断制）
+### 多设备互联（买断制）
 **多设备互联功能**采用一次性买断制，一次购买全平台通用，当前提供 **[支持者版（Supporter Edition）](https://lianyin.eztools.fun/zh-cn/#early-access)**：
 * **授权规格**：**US$19.99 起**，最多激活 **10 台设备**（支持在设备间自由解绑与重新绑定），覆盖 **0.x 和 1.x** 的多设备互联功能。
 

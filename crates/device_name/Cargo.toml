@@ -1,0 +1,16 @@
+[package]
+name = "lianyin-device-name"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies]
+
+[target."cfg(not(target_os = \"android\"))".dependencies.whoami]
+workspace = true
+
+[target."cfg(target_os = \"android\")".dependencies.jni]
+workspace = true
+
+[target."cfg(target_os = \"android\")".dependencies.tracing]
+workspace = true

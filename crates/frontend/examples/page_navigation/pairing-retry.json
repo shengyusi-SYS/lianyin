@@ -1,0 +1,49 @@
+{
+  "tracks": [
+    {
+      "title": "合成曲目",
+      "artist": "合成艺人",
+      "album": "合成专辑",
+      "duration": 180,
+      "thumbnail": "../../workbench-assets/design-system/assets/cover.webp"
+    }
+  ],
+  "font_family": "Noto Sans SC",
+  "queues": [{"name": "合成队列", "tracks": [0]}, {"name": "备用队列", "tracks": [0]}],
+  "initial_track": 0,
+  "search_indices": [],
+  "local_region": "默认区域",
+  "position_ms": 0,
+  "volume": 0.4,
+  "connection": {
+    "local_id": "f2d1b507a87f1c15b561652df30d35ef6624dcfd0854bab9f2c2977aadf108d0",
+    "local_name": "本机合成桌面",
+    "peers": [
+      {
+        "id": "66cd608b928b88e50e0efeaa33faf1c43cefe07294b0b87e9fe0aba6a3cf7633",
+        "name": "平板",
+        "kind": "mobile",
+        "groups": ["unknown"],
+        "online": true,
+        "permissions": []
+      }
+    ],
+    "regions": [
+      {
+        "id": "local",
+        "name": "默认区域",
+        "hostId": null,
+        "reachable": true,
+        "sync": false,
+        "outputs": [],
+        "preview": {"trackIndex": 0, "playing": false, "progress": 0, "volume": 0.4},
+        "capabilities": null
+      }
+    ],
+    "outputs": [],
+    "claim_peer": "66cd608b928b88e50e0efeaa33faf1c43cefe07294b0b87e9fe0aba6a3cf7633",
+    "pending_join_peer": "66cd608b928b88e50e0efeaa33faf1c43cefe07294b0b87e9fe0aba6a3cf7633",
+    "claim_name": "平板",
+    "claim_output": "__default__"
+  }
+}

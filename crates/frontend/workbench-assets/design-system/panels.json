@@ -1,0 +1,30 @@
+[
+  {
+    "id": "audio",
+    "title": "播放偏好",
+    "description": "用标准组件调整播放偏好。此面板仅使用演示数据。",
+    "choice": "播放模式",
+    "options": [
+      "均衡",
+      "清晰",
+      "柔和"
+    ],
+    "slider": "默认音量",
+    "value": 60,
+    "action": "应用设置"
+  },
+  {
+    "id": "appearance",
+    "title": "界面偏好",
+    "description": "同一套组件组合第二个面板，无需新增控件样式。",
+    "choice": "主题模式",
+    "options": [
+      "跟随系统",
+      "浅色",
+      "深色"
+    ],
+    "slider": "界面强调",
+    "value": 40,
+    "action": "保存外观"
+  }
+]

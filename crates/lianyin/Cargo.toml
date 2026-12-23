@@ -1,0 +1,79 @@
+[package]
+name = "lianyin"
+version = "0.10.0"
+edition = "2024"
+default-run = "lianyin"
+license = "GPL-3.0-only"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "lianyin"
+path = "src/main.rs"
+bench = false
+
+[features]
+local-preview = ["lianyin-backend/local-preview"]
+default = ["bevy/dynamic_linking", "local-preview"]
+android = ["bevy/android-game-activity"]
+ios-fixture = []
+tracy = ["bevy/debug", "bevy/trace_tracy", "dep:tracy-client", "lianyin-logging/tracy"]
+spatial-audio = ["lianyin-backend/spatial-audio"]
+ui-debug = ["lianyin-frontend/ui-debug"]
+perf-probe = ["lianyin-frontend/perf-probe"]
+perf-uncapped = ["perf-probe", "lianyin-frontend/perf-uncapped"]
+perf-power = ["perf-probe", "lianyin-frontend/perf-power"]
+perf-trace = ["perf-probe", "bevy/debug", "bevy/trace", "lianyin-logging/perf-trace"]
+gles = ["lianyin-frontend/gles"]
+
+[build-dependencies]
+winres = "=0.1.12"
+
+[target."cfg(target_os = \"windows\")".dependencies.windows]
+workspace = true
+features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_Shell"]
+
+[target."cfg(not(any(target_os = \"android\", target_os = \"ios\")))".dependencies.rfd]
+workspace = true
+
+[target."cfg(target_os = \"android\")".dependencies.jni]
+workspace = true
+
+[target."cfg(target_os = \"ios\")".dependencies.objc2-foundation]
+workspace = true
+features = ["NSPathUtilities", "NSString"]
+
+[dependencies.lianyin-logging]
+workspace = true
+
+[dependencies.lianyin-frontend]
+workspace = true
+
+[dependencies.lianyin-backend]
+workspace = true
+
+[dependencies.lianyin-share]
+workspace = true
+
+[dependencies.lianyin-device-name]
+workspace = true
+
+[dependencies.bevy]
+workspace = true
+
+[dependencies.anyhow]
+workspace = true
+
+[dependencies.crossbeam-channel]
+workspace = true
+
+[dependencies.tokio]
+workspace = true
+
+[dependencies.tracy-client]
+workspace = true
+optional = true

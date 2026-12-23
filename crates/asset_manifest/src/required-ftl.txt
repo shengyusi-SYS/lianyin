@@ -1,0 +1,7 @@
+common.ftl
+settings.ftl
+library.ftl
+musiclist.ftl
+player.ftl
+dialog.ftl
+setup.ftl

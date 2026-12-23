@@ -1,0 +1,64 @@
+.player .player-queue-panel { left:0px; top:0px; right:auto; bottom:auto; width:400px; max-width:400px; height:80vh; max-height:640px; padding:0px; background-color:var(--ly-surface); border-radius:16px; box-shadow:0px 12px 36px -12px rgb(0 0 0 / 30%); }
+.player-queue-panel .ly-popover-body { flex-direction:column; min-height:0px; flex-grow:1; padding:0px; gap:0px; border-width:0px; border-radius:0px; background-color:transparent; box-shadow:0px 0px 0px 0px transparent; }
+.queue-container { flex-direction:column; flex-grow:1; min-height:0px; width:100%; }
+.queue-toolbar { width:100%; flex-direction:row; align-items:center; flex-shrink:0; }
+.player-queue-panel .queue-toolbar { padding:8px; gap:6px; height:60px; }
+.queue-filter { flex:0 1 432px; min-width:0px; height:100%; border-radius:999px; align-items:center; }
+.queue-filter.is-alone { flex:1 1 0px; }
+.queue-filter .ly-standard-dialog-input {
+  --ly-editor-padding-y: 11px;
+  min-width:0px; width:100%; height:100%; padding:var(--ly-editor-padding-y) 42px var(--ly-editor-padding-y) 14px;
+  border-radius:999px; font-size:16px; outline-offset:1px; outline-color:var(--ly-accent);
+}
+.ly-ordinary .queue-filter .ly-standard-dialog-input { background-color:transparent; }
+.queue-filter .ly-standard-dialog-input .ly-editor-placeholder { left:14px; right:40px; }
+.queue-toolbar .queue-filter .button.icon-button { position:absolute; right:4px; height:36px; width:36px; }
+.queue-toolbar .queue-filter .button.icon-button > .button-icon { width:16px; height:16px; color:var(--ly-muted); }
+.queue-toolbar .button.icon-button,.queue-toolbar .queue-action-menu { aspect-ratio:1; width:auto; min-width:0px; height:100%; flex-shrink:0; border-radius:999px; }
+.queue-toolbar .queue-selector { flex:0 1 256px; min-width:0px; height:100%; margin-right:auto; gap:6px; padding:0px 12px; border-radius:999px; }
+.queue-selector-label { flex:1 1 0px; min-width:0px; overflow:clip; font-size:16px; }
+.queue-toolbar .button.queue-selector { background-color:transparent; padding:0px 18px; gap:8px; }
+.queue-toolbar .queue-selector-label > * { font-size:16px; font-weight:600; color:var(--ly-ink); }
+.queue-toolbar .button.queue-selector > .queue-arrow { width:16px; height:16px; color:var(--ly-muted); }
+.queue-toolbar .queue-more .select > * { width:20px; height:20px; color:var(--ly-ink); }
+.queue-toolbar .button.queue-selector:hover:not(:disabled) { background-color:rgb(from var(--ly-ink) r g b / 5%); }
+.queue-action-menu .select { width:100%; height:100%; justify-content:center; padding:0px; border-width:0px; border-radius:999px; background-color:transparent; }
+.queue-action-menu .menu { min-width:180px; }
+.queue-feedback { flex-grow:1; flex-basis:0px; min-height:0px; width:100%; padding:24px; align-items:center; justify-content:center; color:var(--ly-muted); font-size:13px; text-align:center; }
+.queue-feedback.is-retained { flex-grow:0; flex-basis:auto; padding:8px 16px; gap:8px; flex-shrink:0; }
+.queue-list { position:relative; flex-grow:1; min-height:0px; overflow-y:scroll; overflow-x:hidden; padding:0px 8px 8px; }
+.queue-list-content { position:relative; width:100%; flex-shrink:0; }
+.queue-drop-indicator { position:absolute; left:4px; right:4px; height:2px; background-color:var(--ly-accent); }
+
+.queue-toolbar .button.queue-selector > .queue-zone-label { max-width:36%; overflow:clip; }
+.queue-toolbar .queue-zone-label > * { color:var(--ly-muted); font-size:13px; }
+
+@media (max-width: 767px) {
+  .queue-toolbar .button.queue-selector { padding:0px 12px; }
+}
+@media (max-width: 355px) {
+  .queue-toolbar .button.queue-selector { padding:0px 10px; gap:4px; }
+}
+
+.player-queue-panel .ordinary-music-cover { width:32px; height:32px; margin-right:8px; }
+.player-queue-panel .ordinary-music-grip { width:36px; min-width:36px; height:44px; margin-right:4px; }
+.player-queue-panel .ordinary-music-actions { padding-left:2px; }
+/* On the opaque panel the toolbar has a uniform backdrop. Keep the shell's
+   elevation without sampling the moving scene behind the panel. */
+.player-queue-panel .queue-toolbar > .button:not(:last-child),
+.player-queue-panel .queue-toolbar > .queue-filter,
+.player-queue-panel .queue-toolbar > .queue-more {
+  box-shadow:0px 5px 18px -6px rgb(0 0 0 / 12%), 0px 1px 3px rgb(0 0 0 / 3.5%);
+}
+.player-queue-panel .queue-toolbar > .button:not(:last-child):not(:hover):not(:active),
+.player-queue-panel .queue-toolbar > .queue-filter, .player-queue-panel .queue-toolbar > .queue-more {
+  background-color:var(--ly-surface);
+}
+.player-queue-panel .ordinary-music-row-content { padding:0px 0px 0px 4px; }
+.player-queue-panel .ordinary-music-cover, .player-queue-panel .ordinary-catalog-track-glyph { border-radius:10px; }
+.player-queue-panel .ordinary-catalog-track.is-playing .ordinary-music-title { color:var(--ly-track-accent); }
+.player-queue-panel .ordinary-catalog-track .ordinary-music-source,
+.player-queue-panel .ordinary-catalog-track .ordinary-music-duration,
+.player-queue-panel .queue-live-glyph > * { color:var(--ly-track-muted); }
+.player-queue-panel .ordinary-catalog-track.is-playing:hover { background-color:var(--ly-input-hover); }
+.player-queue-panel .ordinary-catalog-track:active { background-color:var(--ly-cmp-soft-hover); }

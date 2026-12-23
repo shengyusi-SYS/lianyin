@@ -1,0 +1,11 @@
+error[E0603]: module `music_player` is private
+ --> tests/ui/capacity_snapshots_private.rs:1:22
+  |
+1 | use lianyin_backend::music_player::sendspin_adapter::capacity::{
+  |                      ^^^^^^^^^^^^ private module     -------- module `capacity` is not publicly re-exported
+  |
+note: the module `music_player` is defined here
+ --> src/lib.rs
+  |
+  | mod music_player;
+  | ^^^^^^^^^^^^^^^^

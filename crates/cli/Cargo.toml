@@ -1,0 +1,109 @@
+[package]
+name = "lianyin-cli"
+version = "0.1.0"
+license = "GPL-3.0-only"
+
+[package.edition]
+workspace = true
+
+[[bin]]
+name = "lianyinctl"
+path = "src/main.rs"
+
+[features]
+local-preview = ["lianyin-share/local-preview"]
+desktop-audio-routing = []
+default = ["local-preview"]
+
+[dependencies.reqwest]
+workspace = true
+features = ["json"]
+
+[dependencies.tokio-util]
+workspace = true
+features = ["io"]
+
+[dependencies.tempfile]
+workspace = true
+
+[dependencies.lianyin-logging]
+workspace = true
+
+[dependencies.lianyin-local-ipc]
+workspace = true
+
+[dependencies.lianyin-share]
+workspace = true
+
+[dependencies.anyhow]
+workspace = true
+
+[dependencies.base64]
+workspace = true
+
+[dependencies.clap]
+workspace = true
+
+[dependencies.clap_complete]
+workspace = true
+
+[dependencies.dirs]
+workspace = true
+
+[dependencies.dunce]
+workspace = true
+
+[dependencies.futures-util]
+workspace = true
+
+[dependencies.libc]
+workspace = true
+
+[dependencies.rpassword]
+workspace = true
+
+[dependencies.rustyline]
+workspace = true
+
+[dependencies.serde]
+workspace = true
+
+[dependencies.serde_json]
+workspace = true
+
+[dependencies.shell-words]
+workspace = true
+
+[dependencies.sysinfo]
+version = "0.38.4"
+default-features = false
+features = ["system"]
+
+[dependencies.sys-locale]
+workspace = true
+
+[dependencies.thiserror]
+workspace = true
+
+[dependencies.tokio]
+workspace = true
+
+[dependencies.uuid]
+workspace = true
+
+[target."cfg(target_os = \"windows\")".dependencies.windows]
+workspace = true
+features = ["Win32_Foundation", "Win32_Security_Authentication_Identity", "Win32_System_RemoteDesktop", "Win32_UI_Shell"]
+
+[target."cfg(target_os = \"macos\")".dependencies.plist]
+workspace = true
+
+[dev-dependencies.iroh]
+workspace = true
+
+[dev-dependencies.toml]
+workspace = true
+
+[dev-dependencies.tokio]
+workspace = true
+features = ["test-util"]

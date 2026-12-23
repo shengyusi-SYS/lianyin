@@ -1,0 +1,593 @@
+[workspace]
+members = ["crates/app_version", "crates/asset_manifest", "crates/audio_types", "crates/backend", "crates/cli", "crates/device_name", "crates/frontend", "crates/lianyin", "crates/local_ipc", "crates/logging", "crates/media", "crates/playback_audio", "crates/player_scene", "crates/project_paths", "crates/scene_workbench", "crates/share", "crates/ui_widget"]
+exclude = ["vendor/android-activity-0.6.1", "vendor/iroh-1.7.0", "vendor/noq-proto-1.7.0", "vendor/cpal-0.18.0", "vendor/souvlaki-0.8.3"]
+resolver = "2"
+default-members = ["crates/backend", "crates/cli", "crates/lianyin"]
+
+[workspace.package]
+edition = "2024"
+
+[workspace.metadata]
+
+[workspace.dependencies]
+shell-words = "1.1"
+async-dnssd = "0.5.1"
+dispatch2 = "0.3.1"
+objc2 = "0.6.4"
+block2 = "0.6"
+log = "0.4"
+tracing-log = "0.2"
+android_log-sys = "0.3"
+tracing-oslog = "0.3"
+tracing = "0.1.44"
+serial_test = "3"
+tempfile = "3"
+tracing-appender = "0.2"
+anyhow = "1.0.102"
+thiserror = "2.0.18"
+parking_lot = "0.12.5"
+accesskit = "0.24"
+fontique = "0.11"
+blocking = "1.6.2"
+futures-util = "0.3.32"
+statig = "=0.4.1"
+async-trait = "0.1.89"
+http = "1.4.0"
+rusqlite_migration = "2.5"
+iroh-gossip = "0.101.0"
+crossbeam-channel = "0.5"
+crossbeam-queue = "0.3"
+libc = "0.2"
+serde_json = "1.0.149"
+serde_urlencoded = "0.7.1"
+semver = "1"
+sha2 = "0.10.9"
+base64 = "0.22.1"
+subtle = "2.6.1"
+socket2 = "0.6.3"
+url = "2.5.8"
+quick-xml = "0.41.0"
+ttml_processor = "0.4.0"
+roxmltree = "0.21.1"
+percent-encoding = "2.3.2"
+m3u = "1.0.0"
+configparser = "3.3.0"
+dunce = "1.0.5"
+fslock-guard = "0.1"
+path-slash = "0.2.1"
+flate2 = "1.1"
+toml = "0.8"
+walkdir = "2.5.0"
+directories = "6.0.0"
+dirs = "6.0.0"
+plist = "1.9"
+symphonia-core = "=0.5.5"
+qrcodegen = "1.8.0"
+audionimbus = "0.13.0"
+byteorder = "1.5"
+http-body-util = "0.1.0-rc.3"
+http-body = "1"
+async-stream = "0.3"
+bytes = "1"
+dashmap = "6"
+colored = "3.1.1"
+rpassword = "7.4"
+rand = "0.9"
+rangemap = "1.9.0"
+md5 = "0.8.0"
+blake3 = "1.8"
+whoami = "2.1.1"
+rfd = "0.17.2"
+jni = "0.22.4"
+ndk-context = "0.1.1"
+tray-icon = "0.22"
+gtk = "0.18"
+souvlaki = "0.8.3"
+raw-window-handle = "0.6"
+windows-registry = "0.6.1"
+tracy-client = "0.19"
+fluent-bundle = "0.16"
+fluent-syntax = "0.12"
+unic-langid = "0.9"
+icu_locale = "2.2.0"
+sys-locale = "0.3"
+unicode-normalization = "0.1"
+unicode-script = "0.5"
+wana_kana = "4"
+deunicode = "1.6"
+scopeguard = "1"
+
+[workspace.dependencies.lianyin-local-ipc]
+path = "crates/local_ipc"
+
+[workspace.dependencies.rustyline]
+version = "19"
+default-features = false
+
+[workspace.dependencies.clap_complete]
+version = "4"
+features = ["unstable-dynamic"]
+
+[workspace.dependencies.lianyin-player-scene]
+path = "crates/player_scene"
+
+[workspace.dependencies.lianyin-scene-workbench]
+path = "crates/scene_workbench"
+
+[workspace.dependencies.objc2-uniform-type-identifiers]
+version = "0.3.2"
+default-features = false
+features = ["std", "UTType", "UTCoreTypes"]
+
+[workspace.dependencies.objc2-media-player]
+version = "0.3.2"
+default-features = false
+features = ["std", "MPMediaEntity", "MPMediaItem", "MPNowPlayingInfoCenter", "MPRemoteCommand", "MPRemoteCommandCenter", "MPRemoteCommandEvent", "objc2-core-foundation", "block2"]
+
+[workspace.dependencies.objc2-ui-kit]
+version = "0.3.2"
+default-features = false
+features = ["std", "objc2-core-foundation", "UIResponder", "UIView", "UIGeometry", "UIKeyboardLayoutGuide", "UILayoutGuide", "UITrackingLayoutGuide"]
+
+[workspace.dependencies.objc2-authentication-services]
+version = "0.3.2"
+default-features = false
+features = ["std", "ASWebAuthenticationSession", "block2"]
+
+[workspace.dependencies.objc2-foundation]
+version = "0.3.2"
+default-features = false
+features = ["std", "NSString", "NSPathUtilities"]
+
+[workspace.dependencies.objc2-avf-audio]
+version = "0.3.2"
+default-features = false
+features = ["std", "AVAudioSession", "AVAudioSessionTypes"]
+
+[workspace.dependencies.objc2-av-foundation]
+version = "0.3.2"
+default-features = false
+features = ["std", "AVAnimation", "AVCaptureDevice", "AVCaptureInput", "AVCaptureMetadataOutput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureVideoPreviewLayer", "AVMediaFormat", "AVMetadataObject", "block2", "dispatch2", "objc2-quartz-core"]
+
+[workspace.dependencies.bevy_ui_router]
+git = "https://github.com/shengyusi-SYS/bevy_ui_router.git"
+branch = "codex/bevy-incremental-ui"
+default-features = false
+features = ["bsn"]
+
+[workspace.dependencies.bevy_framepace]
+version = "=0.23.0"
+default-features = false
+
+[workspace.dependencies.lianyin-asset-manifest]
+path = "crates/asset_manifest"
+
+[workspace.dependencies.lianyin-project-paths]
+path = "crates/project_paths"
+
+[workspace.dependencies.lianyin-logging]
+path = "crates/logging"
+
+[workspace.dependencies.lianyin-frontend]
+path = "crates/frontend"
+
+[workspace.dependencies.lianyin-backend]
+path = "crates/backend"
+
+[workspace.dependencies.lianyin-media]
+path = "crates/media"
+
+[workspace.dependencies.lianyin-app-version]
+path = "crates/app_version"
+
+[workspace.dependencies.lianyin-audio-types]
+path = "crates/audio_types"
+
+[workspace.dependencies.lianyin-playback-audio]
+path = "crates/playback_audio"
+
+[workspace.dependencies.lianyin-share]
+path = "crates/share"
+
+[workspace.dependencies.lianyin-device-name]
+path = "crates/device_name"
+
+[workspace.dependencies.ui_widget]
+path = "crates/ui_widget"
+
+[workspace.dependencies.bevy_ui_virtual_list]
+git = "https://github.com/shengyusi-SYS/bevy_ui_virtual_list.git"
+branch = "main"
+
+[workspace.dependencies.bevy_ui_scroll]
+git = "https://github.com/shengyusi-SYS/bevy_ui_scroll.git"
+rev = "d6fb367d8b4412e89c9d345cfcef2b9053db0695"
+
+[workspace.dependencies.tracing-tracy]
+version = "0.12.0"
+default-features = false
+
+[workspace.dependencies.proptest]
+version = "1.11.0"
+default-features = false
+features = ["std"]
+
+[workspace.dependencies.tracing-subscriber]
+version = "0.3.23"
+features = ["fmt", "env-filter", "time"]
+
+[workspace.dependencies.time]
+version = "0.3"
+features = ["formatting", "local-offset"]
+
+[workspace.dependencies.moka]
+version = "0.12.16"
+default-features = false
+features = ["sync", "future"]
+
+[workspace.dependencies.smol_str]
+version = "0.2"
+default-features = false
+
+[workspace.dependencies.bevy]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+version = "0.20.1"
+default-features = false
+features = ["ui", "bevy_state", "bevy_ui_widgets", "system_clipboard", "complex_script_segmentation", "system_font_discovery", "webp"]
+
+[workspace.dependencies.bevy_winit]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+package = "bevy_winit"
+version = "0.20.1"
+
+[workspace.dependencies.bevy_render]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+version = "0.20.1"
+default-features = false
+
+[workspace.dependencies.bevy_resvg]
+git = "https://github.com/shengyusi-SYS/bevy_svg_ui.git"
+rev = "e9e3ecf717854bfb923be612f07050840368f5aa"
+version = "3.0.1"
+
+[workspace.dependencies.bevy_flair]
+git = "https://github.com/shengyusi-SYS/bevy_flair.git"
+rev = "d26a52aec1ed8b1ebfe7882c48ea19b2754a433a"
+
+[workspace.dependencies.bevy_liquid_glass]
+git = "https://github.com/shengyusi-SYS/bevy_liquid_glass_studio.git"
+rev = "e0b5177414d6b5c60e3d795b1beac811eebc067b"
+
+[workspace.dependencies.material-colors]
+version = "=0.5.0"
+features = ["quantize"]
+
+[workspace.dependencies.tokio]
+version = "1.48"
+features = ["full"]
+
+[workspace.dependencies.tokio-util]
+version = "0.7.18"
+features = ["codec"]
+
+[workspace.dependencies.ractor]
+version = "0.15.12"
+default-features = true
+features = ["async-trait"]
+
+[workspace.dependencies.axum]
+version = "0.8.7"
+features = ["macros"]
+
+[workspace.dependencies.rusqlite]
+version = "0.39"
+features = ["bundled", "functions", "serde_json"]
+
+[workspace.dependencies.iroh]
+version = "=1.7.0"
+
+[workspace.dependencies.noq-proto]
+version = "=1.7.0"
+default-features = false
+
+[workspace.dependencies.iroh-h3-client]
+git = "https://github.com/shengyusi-SYS/iroh-h3.git"
+rev = "c2c7a13ee5576675dc8e4748bdb5479be0b29d11"
+package = "iroh-h3-client"
+features = ["json"]
+
+[workspace.dependencies.uuid]
+version = "1.22.0"
+features = ["v4", "v7", "serde"]
+
+[workspace.dependencies.serde]
+version = "1.0.228"
+features = ["derive"]
+
+[workspace.dependencies.zeroize]
+version = "1.9.0"
+features = ["derive"]
+
+[workspace.dependencies.id3]
+version = "1.17"
+default-features = false
+
+[workspace.dependencies.tinystr]
+version = "0.8.3"
+features = ["serde"]
+
+[workspace.dependencies.parley]
+version = "0.11.1"
+default-features = false
+features = ["std"]
+
+[workspace.dependencies.webbrowser]
+version = "1.0.5"
+features = ["hardened"]
+
+[workspace.dependencies.reqwest]
+version = "0.12.28"
+default-features = false
+features = ["stream", "socks", "rustls-tls", "charset", "http2", "system-proxy"]
+
+[workspace.dependencies.interprocess]
+version = "2"
+features = ["tokio"]
+
+[workspace.dependencies.notify]
+version = "8.2.0"
+default-features = false
+
+[workspace.dependencies.zip]
+version = "4"
+default-features = false
+features = ["deflate"]
+
+[workspace.dependencies.symphonia]
+version = "=0.5.5"
+features = ["all"]
+
+[workspace.dependencies.image]
+version = "0.25.10"
+default-features = false
+
+[workspace.dependencies.cpal]
+version = "=0.18.0"
+features = ["pulseaudio", "realtime"]
+
+[workspace.dependencies.rubato]
+version = "=5.0.1"
+default-features = false
+
+[workspace.dependencies.gstreamer]
+version = "0.25"
+features = ["v1_22"]
+
+[workspace.dependencies.gstreamer-app]
+version = "0.25"
+features = ["v1_22"]
+
+[workspace.dependencies.gstreamer-audio]
+version = "0.25"
+features = ["v1_22"]
+
+[workspace.dependencies.audioadapter-buffers]
+version = "=5.1.0"
+default-features = false
+
+[workspace.dependencies.firewheel-core]
+version = "=0.15.0"
+default-features = false
+features = ["std"]
+
+[workspace.dependencies.firewheel-graph]
+version = "=0.15.0"
+default-features = false
+features = ["std"]
+
+[workspace.dependencies.sendspin]
+git = "https://github.com/shengyusi-SYS/sendspin-rs.git"
+rev = "1b5b0d20edbf3a481c30db25b4ba53c46e0d9324"
+
+[workspace.dependencies.opus-rs]
+git = "https://github.com/restsend/opus-rs"
+rev = "91f7e8651f6a758b8a2e892b8641b6b2f53a220c"
+
+[workspace.dependencies.bytemuck]
+version = "1"
+features = ["derive"]
+
+[workspace.dependencies.postcard]
+version = "1.1.3"
+default-features = false
+features = ["use-std"]
+
+[workspace.dependencies.chrono]
+version = "0.4.44"
+features = ["serde"]
+
+[workspace.dependencies.clap]
+version = "4"
+features = ["derive"]
+
+[workspace.dependencies.bitflags]
+version = "2.11.0"
+features = ["serde"]
+
+[workspace.dependencies.windows]
+version = "0.62.2"
+features = ["Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints"]
+
+[workspace.dependencies.windows-sys]
+version = "0.61"
+features = ["Win32_System_Performance"]
+
+[workspace.dependencies.pinyin]
+version = "0.11"
+default-features = false
+features = ["plain", "heteronym"]
+
+[workspace.dependencies.criterion]
+version = "0.5"
+default-features = false
+features = ["html_reports"]
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+incremental = true
+lto = false
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.debugging]
+inherits = "dev"
+opt-level = 0
+debug = "full"
+
+[profile.debugging.package."*"]
+opt-level = 0
+debug = "full"
+
+[profile.dev-fast]
+inherits = "dev"
+opt-level = 1
+codegen-backend = "cranelift"
+
+[profile.dev-fast.package."*"]
+opt-level = 3
+codegen-backend = "llvm"
+
+[patch.crates-io.proc-macro-error2]
+git = "https://github.com/GnomedDev/proc-macro-error-2.git"
+rev = "53ff94b61c678593158db1a3d50269c6f0de0db7"
+
+[patch.crates-io.android-activity]
+path = "vendor/android-activity-0.6.1"
+
+[patch.crates-io.winit]
+git = "https://github.com/shengyusi-SYS/winit.git"
+rev = "311076a581b0b282203f08b11f90bfcbc017d8f0"
+
+[patch.crates-io.souvlaki]
+path = "vendor/souvlaki-0.8.3"
+
+[patch.crates-io.bevy]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.iroh]
+path = "vendor/iroh-1.7.0"
+
+[patch.crates-io.noq-proto]
+path = "vendor/noq-proto-1.7.0"
+
+[patch.crates-io.bevy_app]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_ecs]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_diagnostic]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_log]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_render]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_reflect]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_time]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_platform]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_window]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_winit]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.cpal]
+path = "vendor/cpal-0.18.0"
+
+[patch.crates-io.bevy_asset]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_camera]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_color]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_input_focus]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_input]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_picking]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_scene]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_ui]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_curve]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_image]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_math]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_text]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_ui_widgets]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch.crates-io.bevy_utils]
+git = "https://github.com/shengyusi-SYS/bevy.git"
+branch = "dev-lianyin"
+
+[patch."https://github.com/shengyusi-SYS/cpal.git".cpal]
+path = "vendor/cpal-0.18.0"
+
+[patch."https://github.com/rust-mobile/android-activity.git".android-activity]
+path = "vendor/android-activity-0.6.1"

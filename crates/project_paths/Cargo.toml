@@ -1,0 +1,11 @@
+[package]
+name = "lianyin-project-paths"
+version = "0.1.0"
+publish = false
+license = "GPL-3.0-only"
+
+[package.edition]
+workspace = true
+
+[dev-dependencies.tempfile]
+workspace = true

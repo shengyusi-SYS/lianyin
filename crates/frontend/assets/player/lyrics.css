@@ -1,0 +1,36 @@
+/* Native lyrics presentation. Cursor/layout projections update only classes and
+   inline font-size/weight; the player scope supplies the semantic palette. */
+.lyrics-primary, .lyrics-translation, .lyrics-plain, .lyrics-status { text-align:left; max-width:100%; }
+.lyrics-primary { line-height:1.5; }
+.lyrics-translation { line-height:1.4; }
+.lyrics-primary.lyrics-active { color:var(--ly-ink); }
+.lyrics-translation.lyrics-active { color:var(--ly-muted); }
+.lyrics-primary.lyrics-near { color:var(--ly-muted); }
+.lyrics-translation.lyrics-near { color:rgb(from var(--ly-ink) r g b / 48%); }
+.lyrics-soft { color:rgb(from var(--ly-ink) r g b / 36%); }
+.lyrics-muted { color:rgb(from var(--ly-ink) r g b / 22%); }
+.lyrics-plain { color:var(--ly-muted); line-height:1.5; }
+.lyrics-status { margin:12px 0px; color:var(--ly-muted); font-size:calc(14 * var(--player-unit)); line-height:1.5; }
+.player .lyrics-action { align-self:flex-start; padding:0px 12px; min-height:36px; border-radius:8px; }
+.lyrics-action:hover { color:var(--ly-accent); }
+.lyrics-action:focus-visible { outline-color:var(--ly-accent); }
+.player .button.ghost.player-lyrics-action { min-width:44px; min-height:44px; color:var(--ly-muted); }
+.player .button.ghost.player-lyrics-action:hover { color:var(--ly-ink); background-color:rgb(from var(--ly-ink) r g b / 8%); }
+.player .button.ghost.player-lyrics-action:active { background-color:rgb(from var(--ly-ink) r g b / 14%); }
+.player .player-lyrics-action .button-icon { width:calc(20 * var(--player-unit)); height:calc(20 * var(--player-unit)); flex-shrink:0; }
+.player-lyrics-action .ly-select-menu { width:152px; max-height:280px; color:var(--ly-ink); }
+.player-lyrics-action .ly-select-option.is-selected { color:var(--ly-accent); }
+
+.lyrics-line { border-radius:calc(6 * var(--player-unit)); align-items:flex-start; background-color:transparent; position:relative; padding:calc(10 * var(--player-unit)) 0px calc(10 * var(--player-unit)) calc(24 * var(--player-unit)); }
+.lyrics-line.lyrics-active { padding-left:calc(28 * var(--player-unit)); }
+.lyrics-indicator { display:none; position:absolute; left:0px; top:50%; margin-top:calc(-16 * var(--player-unit)); width:calc(2 * var(--player-unit)); height:calc(32 * var(--player-unit)); background-color:var(--ly-accent); }
+.lyrics-line.lyrics-active .lyrics-indicator { display:flex; }
+
+.player .lyrics-action .button-label { font-size:13px; line-height:1.4; }
+
+.player-lyrics-content.is-browsing .lyrics-line .lyrics-primary { color:rgb(from var(--ly-ink) r g b / 80%); }
+.player-lyrics-content.is-browsing .lyrics-line .lyrics-translation { color:var(--ly-muted); }
+.player-lyrics-content.is-browsing .lyrics-line.lyrics-active .lyrics-primary { color:var(--ly-accent); }
+.player-lyrics-content.is-seekable .lyrics-line:hover { background-color:rgb(from var(--ly-ink) r g b / 5%); }
+.player-lyrics-content.is-seekable .lyrics-line:active { background-color:rgb(from var(--ly-ink) r g b / 9%); }
+.lyrics-line:focus-visible { outline-width:2px; outline-offset:-2px; outline-color:var(--ly-accent); }

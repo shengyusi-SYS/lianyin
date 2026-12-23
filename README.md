@@ -8,17 +8,30 @@
 
 English · [中文](README.zh-CN.md) · [Website](https://lianyin.eztools.fun) · [Download](https://lianyin.eztools.fun/en/#download) · [Manual](https://lianyin.eztools.fun/en/manual)
 
+**Single-device source** · [Build instructions](BUILDING.md) · [UI development](UI.md) · [GPL-3.0-only](LICENSE)
+
+Manage and play music from local folders, mounted drives, WebDAV and Navidrome using the desktop app or CLI.
+
+Starting with v0.10.0, we update the single-device source on `main` with one snapshot per official release. Day-to-day development takes place in a private repository. Clone this repository to build locally, or browse and compare versions using Git tags.
+
+The **Source code** archives on [Releases](https://github.com/shengyusi-SYS/lianyin/releases) contain the single-device source for that tag. Download an official full-edition package for multi-device features. Their implementation is not included in the public source.
+
+Please share bug reports and suggestions through [Issues](https://github.com/shengyusi-SYS/lianyin/issues). We are not accepting pull requests at this time.
+
+## Official full edition
+
+The multi-device features and purchase options below apply to the official full edition, built from private sources under [separate terms](https://lianyin.eztools.fun/en/legal#terms). The product descriptions and promotional images in the top-level `assets/` directory are outside the single-device source license.
+
 **LianYin** is a distributed, cross-platform local music player where **every device acts as both a node and a hub**.
 
 Instead of a rigid client-server model, LianYin completely decouples **audio sources**, **playback control**, and **audio outputs** across all your devices so they can freely connect, share, and stay in sync. Any node can pull tracks directly from your home NAS, route the audio stream to a Raspberry Pi hooked up to speakers, or act as a hub coordinating synchronized playback across multiple devices.
 
-> **Note**: This repository is dedicated to binary releases, issue tracking, and technical documentation, and does not include the full source code of the main application. However, we are progressively open-sourcing our general-purpose Bevy UI crates built during development (see below).
 
 <p align="center">
   <a href="https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4"><img src="assets/lianyin-video-preview.webp" alt="A laptop, tablet, and phone playing the same track" width="17.5%"></a>
-  <a href="assets/fullscreen-playback.png"><img src="assets/fullscreen-playback.png" alt="LianYin fullscreen playback" width="48%"></a>
-  <a href="assets/play.jpg"><img src="assets/play.jpg" alt="LianYin playback screen" width="14%"></a>
-  <a href="assets/list.jpg"><img src="assets/list.jpg" alt="LianYin list screen" width="14%"></a>
+  <a href="assets/playback-landscape-dark.png"><img src="assets/playback-landscape-dark.png" alt="Dark landscape playback" width="48%" align="top"></a>
+  <a href="assets/playback-portrait-dark.png"><img src="assets/playback-portrait-dark.png" alt="Dark portrait playback" width="14%" align="top"></a>
+  <a href="assets/queue-mobile.png"><img src="assets/queue-mobile.png" alt="Mobile queue" width="14%" align="top"></a>
   <br>
   <a href="https://downloads.lianyin.eztools.fun/lianyin-releases/media/lianyin.mp4">&#9654; Watch devices play in sync</a>
 </p>
@@ -60,7 +73,7 @@ LianYin is currently in **Early Access**:
 - **Core Features Free Forever**: All local playback, single-device library, and queue management features are completely free—**no account or login required**.
 - **Multi-Device Trial**: New users can sign in and manually activate a **14-day free trial** of multi-device interconnection features across up to 3 devices.
 
-### Commercial License (One-Time Purchase)
+### Multi-Device Features (One-Time Purchase)
 **Multi-device interconnection features** are licensed via a one-time purchase valid across all supported platforms. Currently available as the **[Supporter Edition](https://lianyin.eztools.fun/en/#early-access)**:
 - **License Terms**: The Supporter Edition starts at **US$19.99** and covers all **0.x and 1.x** multi-device features. Activate up to **10 devices** and reassign slots as needed.
 

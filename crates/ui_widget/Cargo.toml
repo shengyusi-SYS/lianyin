@@ -1,0 +1,31 @@
+[package]
+name = "ui_widget"
+version = "0.1.0"
+edition = "2024"
+description = "LianYin UI widget library, based on bevy_feathers ThemeToken pattern"
+license = "GPL-3.0-only"
+
+[features]
+design-system = ["dep:bevy_flair"]
+
+[dependencies.bevy_ui_virtual_list]
+workspace = true
+
+[dependencies.bevy_ui_scroll]
+workspace = true
+
+[dependencies.bevy]
+workspace = true
+
+[dependencies.bevy_resvg]
+workspace = true
+
+[dependencies.smol_str]
+workspace = true
+
+[dependencies.accesskit]
+workspace = true
+
+[dependencies.bevy_flair]
+workspace = true
+optional = true

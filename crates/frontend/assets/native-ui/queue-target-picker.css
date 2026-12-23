@@ -1,0 +1,151 @@
+.ly-ordinary .ly-standard-dialog.ordinary-queue-target-dialog {
+  width: 680px;
+  height: auto;
+  max-height: 100%;
+  outline-width: 0px;
+}
+@media (min-height: 752px) {
+  .ly-ordinary .ly-standard-dialog.ordinary-queue-target-dialog { max-height: 720px; }
+}
+.ly-ordinary .ly-standard-dialog-header.ordinary-queue-target-header {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding-bottom: 0px;
+}
+.ly-ordinary .ly-standard-dialog-header.ordinary-queue-target-header > :last-child { margin: 0px; }
+.ly-ordinary .ordinary-queue-insert-position {
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  flex-shrink: 0;
+}
+.ly-ordinary .ordinary-queue-position-caption { color: var(--ly-muted); font-size: 13px; }
+.ly-ordinary .ordinary-queue-position-radio {
+  min-height: 44px;
+  padding: 0px;
+  align-items: center;
+  gap: 8px;
+  border-radius: 4px;
+  outline-width: 0px;
+  outline-offset: 2px;
+  outline-color: var(--ly-accent);
+}
+.ly-ordinary .ordinary-queue-position-radio:focus-visible { outline-width: 2px; }
+.ly-ordinary .ordinary-queue-position-label { color: var(--ly-ink); font-size: 14px; }
+.ly-ordinary .ordinary-queue-position-outline {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--ly-muted);
+  border-radius: 6.5px;
+}
+.ly-ordinary .ordinary-queue-position-dot { width: 6px; height: 6px; border-radius: 3px; background-color: transparent; }
+.ly-ordinary .ordinary-queue-position-radio:checked .ordinary-queue-position-outline { border-color: var(--ly-accent); }
+.ly-ordinary .ordinary-queue-position-radio:checked .ordinary-queue-position-dot { background-color: var(--ly-accent); }
+.ly-ordinary .ordinary-queue-position-radio:disabled .ordinary-queue-position-label { color: var(--ly-muted); }
+.ly-ordinary .ly-standard-dialog-body.ordinary-queue-target-body { padding-right: 34px; }
+.ly-ordinary .ordinary-queue-target-grid {
+  display: grid;
+  width: 100%;
+  min-height: 0px;
+  flex-shrink: 0;
+  grid-template-columns: repeat(2, minmax(0px, 1fr));
+  align-items: start;
+  gap: 12px;
+  padding-bottom: 2px;
+}
+.ly-ordinary .ordinary-queue-target-zone {
+  min-width: 0px;
+  padding: 8px;
+  flex-direction: column;
+  background-color: var(--ly-panel);
+  border-radius: 8px;
+}
+.ly-ordinary .ordinary-queue-target-zone-title {
+  padding: 4px 8px 6px;
+  color: var(--ly-ink);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18.56px;
+}
+.ly-ordinary .ordinary-queue-target-choices { flex-direction: column; gap: 2px; }
+.ly-ordinary .button.ordinary-queue-target-choice {
+  width: 100%;
+  min-width: 0px;
+  min-height: 44px;
+  height: auto;
+  padding: 8px 16px;
+  border-width: 0px;
+  justify-content: flex-start;
+  text-align: left;
+}
+.ly-ordinary .ordinary-queue-target-choice .button-label { min-width: 0px; flex-grow: 1; flex-shrink: 1; }
+.ly-ordinary .ordinary-queue-target-choice.is-selected { background-color: var(--ly-accent-soft); }
+.ly-ordinary .ordinary-queue-target-summary { min-width: 0px; flex-grow: 1; flex-shrink: 1; color: var(--ly-muted); font-size: 13px; line-height: 18.56px; }
+.ly-ordinary .ordinary-queue-target-footer { justify-content: space-between; }
+.ly-ordinary .ordinary-queue-target-actions { align-items: center; gap: 8px; flex-shrink: 0; }
+.ly-ordinary .ordinary-queue-target-empty { padding: 10px 0px; color: var(--ly-muted); font-size: 14px; }
+
+@media (max-width: 767px) {
+  .ly-ordinary .ly-standard-dialog-header.ordinary-queue-target-header { gap: 6px; }
+  .ly-ordinary .ly-standard-dialog-body.ordinary-queue-target-body { padding-right: 28px; }
+}
+@media (max-width: 599px) {
+  .ly-ordinary .ordinary-queue-target-grid { grid-template-columns: minmax(0px, 1fr); }
+}
+
+/* Cross-zone playback shares the queue picker controls and ordinary dialog. */
+.ly-ordinary .ly-standard-dialog.transfer-dialog { width: 480px; }
+.ly-ordinary .transfer-dialog .ly-standard-dialog-body { gap: 4px; }
+.transfer-dialog .ly-dialog-body > * { flex-shrink: 0; }
+.transfer-source { width: 100%; min-height: 44px; align-items: center; gap: 12px; margin-bottom: 10px; }
+.transfer-art { width: 44px; height: 44px; flex-shrink: 0; overflow: hidden; align-items: center; justify-content: center; background-color: var(--ly-panel); border-radius: var(--ly-radius-control); }
+.transfer-art .button-icon { width: 18px; height: 18px; color: var(--ly-muted); }
+.transfer-info { flex: 1 1 0px; min-width: 0px; flex-direction: row; align-items: center; gap: 12px; }
+.transfer-copy { flex: 1 1 0px; min-width: 0px; flex-direction: column; gap: 2px; overflow: hidden; }
+.transfer-title, .transfer-detail { max-width: 100%; overflow: hidden; color: var(--ly-ink); font-size: 15px; font-weight: 600; line-height: 21px; }
+.transfer-detail, .transfer-hint { color: var(--ly-muted); font-size: 13px; font-weight: 400; line-height: 18px; }
+.transfer-info > .transfer-detail { flex-shrink: 0; }
+.ly-ordinary .transfer-dialog .button.ordinary-queue-target-choice { padding: 8px 12px; gap: 8px; }
+.transfer-dialog .ly-choice-copy { gap: 0px; }
+.transfer-dialog .ly-choice-title { font-size: 14px; line-height: 20px; font-weight: 500; }
+.transfer-dialog .ly-choice-detail { font-size: 12px; line-height: 18px; }
+.transfer-dialog .is-selected .ly-choice-title, .transfer-dialog .is-selected .button-icon { color: var(--ly-accent); }
+.transfer-dialog .button:disabled .ly-choice-title { color: var(--ly-muted); }
+.transfer-dialog .ordinary-queue-target-choice .button-icon { width: 16px; height: 16px; flex-shrink: 0; }
+.transfer-fold { width: 100%; min-width: 0px; flex-direction: column; }
+.ly-ordinary .button.transfer-toggle { width: 100%; min-height: 36px; height: auto; padding: 8px 16px; gap: 8px; justify-content: space-between; border-width: 0px; }
+.transfer-dialog .transfer-toggle .button-label, .transfer-toggle .button-icon { color: var(--ly-muted); font-size: 13px; flex-shrink: 0; }
+.transfer-dialog .transfer-toggle .button-icon { width: 16px; height: 16px; }
+.transfer-summary { min-width: 0px; flex: 1 1 0px; text-align: right; color: var(--ly-ink); font-size: 13px; line-height: 18px; -bevy-line-break: word-or-character; }
+.transfer-hint { margin-left: auto; }
+.transfer-picker, .transfer-picker > * { width: 100%; min-width: 0px; }
+.ly-ordinary .transfer-dialog .ly-standard-dialog-footer { flex-wrap: wrap; justify-content: flex-end; }
+.ly-ordinary .transfer-dialog .ordinary-queue-target-summary { flex: 1 1 150px; max-height: 38px; overflow: hidden; -bevy-line-break: word-or-character; }
+.ly-ordinary .transfer-dialog .ordinary-queue-target-summary.transfer-error { color: var(--ly-danger); }
+.ly-ordinary .transfer-dialog .ordinary-queue-target-actions { max-width: 100%; flex-shrink: 1; }
+.ly-ordinary .transfer-dialog .ordinary-queue-target-actions > .button:last-child { min-width: 92px; flex-shrink: 1; overflow: hidden; }
+.ly-ordinary .transfer-dialog .ordinary-queue-target-actions > .button:last-child .button-label { min-width: 0px; overflow: hidden; -bevy-line-break: no-wrap; }
+@media (max-width: 767px) {
+  .ly-ordinary .transfer-dialog .ordinary-queue-target-actions .button,
+  .ly-ordinary .transfer-dialog .button.transfer-toggle { min-height: 44px; }
+  .ly-ordinary .transfer-dialog .ordinary-queue-target-actions .button { padding: 0px 16px; }
+}
+@media (max-width: 479px) {
+  .transfer-source { gap: 10px; }
+  .transfer-info { flex-direction: column; align-items: stretch; gap: 2px; }
+  .transfer-copy { flex: 0 0 auto; }
+  .ly-ordinary .transfer-dialog .ly-standard-dialog-footer { padding-top: 12px; padding-bottom: 12px; }
+  .ly-ordinary .transfer-dialog .ordinary-queue-insert-position { gap: 2px; }
+  .ly-ordinary .transfer-dialog .ordinary-queue-position-radio { gap: 5px; padding: 0px 5px; }
+}
+@media (max-width: 369px) {
+  .transfer-hint { font-size: 12px; }
+}
+@media (max-height: 459px) {
+  .ly-ordinary .transfer-dialog .ly-standard-dialog-header { padding-top: 10px; padding-bottom: 0px; }
+  .ly-ordinary .transfer-dialog .ly-standard-dialog-footer { padding-top: 8px; padding-bottom: 8px; }
+}

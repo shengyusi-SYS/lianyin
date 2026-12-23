@@ -1,0 +1,71 @@
+[package]
+name = "lianyin-scene-workbench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "lianyin-scene-workbench"
+required-features = ["dev"]
+
+[features]
+dev = ["dep:lianyin-player-scene", "dep:bevy", "dep:bevy_flair", "dep:bevy_liquid_glass", "dep:bevy_resvg", "dep:bevy_winit", "dep:ui_widget", "dep:serde", "dep:serde_json", "dep:anyhow", "dep:image"]
+gles = ["dev", "dep:bevy_render"]
+profile = ["dev", "dep:bevy_framepace"]
+
+[dependencies.lianyin-player-scene]
+workspace = true
+optional = true
+
+[dependencies.bevy]
+workspace = true
+optional = true
+features = ["bevy_remote", "serialize", "png", "jpeg", "file_watcher", "default_font", "bevy_pbr", "bevy_sprite_render", "bevy_curve"]
+
+[dependencies.bevy_flair]
+workspace = true
+optional = true
+
+[dependencies.bevy_liquid_glass]
+workspace = true
+optional = true
+
+[dependencies.bevy_resvg]
+workspace = true
+optional = true
+
+[dependencies.bevy_winit]
+workspace = true
+optional = true
+
+[dependencies.bevy_framepace]
+workspace = true
+optional = true
+
+[dependencies.ui_widget]
+workspace = true
+optional = true
+features = ["design-system"]
+
+[dependencies.serde]
+workspace = true
+optional = true
+
+[dependencies.serde_json]
+workspace = true
+optional = true
+
+[dependencies.anyhow]
+workspace = true
+optional = true
+
+[dependencies.image]
+workspace = true
+optional = true
+features = ["png"]
+
+[target."cfg(target_os = \"linux\")".dependencies.bevy_render]
+workspace = true
+optional = true
+features = ["gles"]

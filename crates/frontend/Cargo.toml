@@ -1,0 +1,281 @@
+[package]
+name = "lianyin-frontend"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[features]
+gles = ["dep:bevy_render", "lianyin-scene-workbench?/gles"]
+ui-debug = ["bevy/bevy_remote", "bevy/debug", "bevy/serialize", "bevy/png"]
+ui-style-probe = ["ui-debug", "bevy/file_watcher", "bevy/default_font"]
+palette-probe = []
+perf-probe = ["dep:libc"]
+perf-uncapped = ["perf-probe"]
+perf-power = ["perf-probe"]
+design-workbench = ["dep:lianyin-scene-workbench"]
+component-workbench = ["ui-debug", "ui_widget/design-system", "bevy/file_watcher", "bevy/default_font"]
+
+[[example]]
+name = "component_workbench"
+required-features = ["component-workbench"]
+
+[[example]]
+name = "design_workbench"
+required-features = ["design-workbench"]
+
+[[example]]
+name = "cover_palette_probe"
+required-features = ["palette-probe"]
+
+[[example]]
+name = "ui_style_probe"
+required-features = ["ui-style-probe"]
+
+[[example]]
+name = "ui_debug"
+required-features = ["ui-debug"]
+
+[[example]]
+name = "page_navigation"
+required-features = ["ui-debug"]
+
+[dependencies.lianyin-app-version]
+workspace = true
+
+[dependencies.lianyin-player-scene]
+workspace = true
+
+[dependencies.lianyin-scene-workbench]
+workspace = true
+optional = true
+features = ["dev"]
+
+[dependencies.lianyin-logging]
+workspace = true
+
+[dependencies.lianyin-asset-manifest]
+workspace = true
+
+[dependencies.lianyin-share]
+workspace = true
+
+[dependencies.lianyin-device-name]
+workspace = true
+
+[dependencies.bevy]
+workspace = true
+features = ["bevy_curve", "jpeg"]
+
+[dependencies.fontique]
+workspace = true
+
+[dependencies.bevy_framepace]
+workspace = true
+
+[dependencies.accesskit]
+workspace = true
+
+[dependencies.bevy_flair]
+workspace = true
+
+[dependencies.bevy_liquid_glass]
+workspace = true
+
+[dependencies.material-colors]
+workspace = true
+
+[dependencies.moka]
+workspace = true
+
+[dependencies.pinyin]
+workspace = true
+
+[dependencies.tokio]
+workspace = true
+
+[dependencies.tokio-util]
+workspace = true
+
+[dependencies.futures-util]
+workspace = true
+
+[dependencies.tracing]
+workspace = true
+
+[dependencies.url]
+workspace = true
+
+[dependencies.percent-encoding]
+workspace = true
+
+[dependencies.reqwest]
+workspace = true
+
+[dependencies.walkdir]
+workspace = true
+
+[dependencies.serde]
+workspace = true
+
+[dependencies.serde_json]
+workspace = true
+
+[dependencies.parley]
+workspace = true
+
+[dependencies.semver]
+workspace = true
+
+[dependencies.directories]
+workspace = true
+
+[dependencies.chrono]
+workspace = true
+
+[dependencies.uuid]
+workspace = true
+
+[dependencies.anyhow]
+workspace = true
+
+[dependencies.crossbeam-channel]
+workspace = true
+
+[dependencies.async-trait]
+workspace = true
+
+[dependencies.dunce]
+workspace = true
+
+[dependencies.bevy_resvg]
+workspace = true
+
+[dependencies.bevy_ui_router]
+workspace = true
+
+[dependencies.ui_widget]
+workspace = true
+features = ["design-system"]
+
+[dependencies.tempfile]
+workspace = true
+
+[dependencies.image]
+workspace = true
+features = ["jpeg", "png", "webp"]
+
+[dependencies.qrcodegen]
+workspace = true
+
+[dependencies.fluent-bundle]
+workspace = true
+
+[dependencies.fluent-syntax]
+workspace = true
+
+[dependencies.unic-langid]
+workspace = true
+
+[dependencies.icu_locale]
+workspace = true
+
+[dependencies.sys-locale]
+workspace = true
+
+[target."cfg(not(target_os = \"android\"))".dependencies]
+winit = "0.30"
+
+[target."cfg(not(target_os = \"android\"))".dependencies.raw-window-handle]
+workspace = true
+
+[target."cfg(not(target_os = \"android\"))".dependencies.bevy_winit]
+workspace = true
+
+[target."cfg(not(target_os = \"android\"))".dependencies.webbrowser]
+workspace = true
+
+[target."cfg(target_os = \"linux\")".dependencies.libc]
+workspace = true
+optional = true
+
+[target."cfg(target_os = \"linux\")".dependencies.bevy_render]
+workspace = true
+optional = true
+features = ["gles"]
+
+[target."cfg(target_os = \"linux\")".dependencies.gtk]
+workspace = true
+
+[target."cfg(any(target_os = \"linux\", target_os = \"windows\", target_os = \"macos\"))".dependencies.bevy_ui_router]
+workspace = true
+features = ["desktop-back"]
+
+[target."cfg(target_os = \"windows\")".dependencies.windows]
+workspace = true
+features = ["Foundation", "Media", "Storage", "Storage_Streams", "Win32_Foundation", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"]
+
+[target."cfg(target_os = \"android\")".dependencies.winit]
+version = "0.30"
+features = ["android-frame-pacing"]
+
+[target."cfg(target_os = \"android\")".dependencies.bevy_ui_router]
+workspace = true
+features = ["android-back"]
+
+[target."cfg(target_os = \"android\")".dependencies.jni]
+workspace = true
+
+[target."cfg(target_os = \"android\")".dependencies.lianyin-media]
+workspace = true
+
+[target."cfg(not(any(target_os = \"android\", target_os = \"ios\")))".dependencies.tray-icon]
+workspace = true
+
+[target."cfg(not(any(target_os = \"android\", target_os = \"ios\")))".dependencies.souvlaki]
+workspace = true
+
+[target."cfg(target_os = \"ios\")".dependencies.libc]
+workspace = true
+optional = true
+
+[target."cfg(target_os = \"ios\")".dependencies.objc2-ui-kit]
+workspace = true
+features = ["UIAccessibility", "UIImage", "UIApplication", "UIViewController", "UIDocumentPickerViewController", "UIActivityViewController", "UIActivity", "UIPopoverPresentationController", "UIPresentationController", "UIFeedbackGenerator", "UIImpactFeedbackGenerator", "UIBarButtonItem", "UIBarItem", "UIColor", "UIInterface", "UINavigationController", "UINavigationItem", "UIOrientation", "UIPasteboard", "UIScene", "UITraitCollection", "UIWindow", "UIWindowScene", "objc2-quartz-core", "objc2-uniform-type-identifiers", "block2"]
+
+[target."cfg(target_os = \"ios\")".dependencies.objc2]
+workspace = true
+
+[target."cfg(target_os = \"ios\")".dependencies.objc2-foundation]
+workspace = true
+features = ["NSData", "NSDictionary", "NSGeometry", "NSValue", "NSNotification", "NSOperation", "NSArray", "NSURL", "NSError", "NSFileCoordinator", "NSFilePresenter", "block2"]
+
+[target."cfg(target_os = \"ios\")".dependencies.objc2-uniform-type-identifiers]
+workspace = true
+
+[target."cfg(target_os = \"ios\")".dependencies.objc2-media-player]
+workspace = true
+
+[target."cfg(target_os = \"ios\")".dependencies.objc2-av-foundation]
+workspace = true
+
+[target."cfg(target_os = \"ios\")".dependencies.block2]
+workspace = true
+
+[target."cfg(target_os = \"ios\")".dependencies.dispatch2]
+workspace = true
+
+[target."cfg(target_os = \"ios\")".dependencies.lianyin-media]
+workspace = true
+
+[dev-dependencies.lianyin-media]
+workspace = true
+
+[dev-dependencies.tracing-subscriber]
+workspace = true
+
+[dev-dependencies.bevy_ui_router]
+workspace = true
+features = ["desktop-back", "android-back"]
+
+[dev-dependencies.serial_test]
+workspace = true

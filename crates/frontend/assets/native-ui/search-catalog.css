@@ -1,0 +1,4 @@
+.ly-ordinary .search-kinds { padding-bottom: 6px; }
+.ly-ordinary .search-kinds .ly-tab-pill { padding: 7px 9px; color: var(--ly-muted); }
+.ly-ordinary .search-kinds .ly-tab-pill:checked { font-weight: 650; color: var(--ly-ink); }
+.ly-ordinary .search-exact { margin-left: auto; flex-shrink: 0; min-height: 36px; font-size: 13px; }

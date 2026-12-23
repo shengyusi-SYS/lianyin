@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.lianyin.headless</string>
+    <key>UserName</key>
+    <string>REPLACE_WITH_SERVICE_ACCOUNT</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/lianyin/lianyin-backend</string>
+        <string>--data-dir</string>
+        <string>/REPLACE_WITH_ABSOLUTE_DATA_DIRECTORY</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/REPLACE_WITH_ABSOLUTE_DATA_DIRECTORY</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>/REPLACE_WITH_SERVICE_ACCOUNT_HOME</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ExitTimeOut</key>
+    <integer>40</integer>
+</dict>
+</plist>

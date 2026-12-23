@@ -1,0 +1,61 @@
+[package]
+name = "lianyin-local-ipc"
+version = "0.1.0"
+license = "GPL-3.0-only"
+
+[package.edition]
+workspace = true
+
+[target."cfg(target_os = \"windows\")".dependencies.dirs]
+workspace = true
+
+[dependencies.lianyin-app-version]
+workspace = true
+
+[dependencies.lianyin-logging]
+workspace = true
+
+[dependencies.lianyin-share]
+workspace = true
+
+[dependencies.anyhow]
+workspace = true
+
+[dependencies.clap]
+workspace = true
+
+[dependencies.fslock-guard]
+workspace = true
+
+[dependencies.futures-util]
+workspace = true
+
+[dependencies.interprocess]
+workspace = true
+
+[dependencies.serde]
+workspace = true
+
+[dependencies.serde_json]
+workspace = true
+
+[dependencies.sha2]
+workspace = true
+
+[dependencies.thiserror]
+workspace = true
+
+[dependencies.tokio]
+workspace = true
+
+[dependencies.tokio-util]
+workspace = true
+
+[dependencies.tracing]
+workspace = true
+
+[dependencies.uuid]
+workspace = true
+
+[dev-dependencies.tempfile]
+workspace = true

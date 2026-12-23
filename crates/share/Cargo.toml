@@ -1,0 +1,86 @@
+[package]
+name = "lianyin-share"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[features]
+local-preview = []
+desktop-audio-routing = []
+default = ["local-preview"]
+
+[dependencies.lianyin-audio-types]
+workspace = true
+
+[dependencies.iroh]
+workspace = true
+
+[dependencies.tokio]
+workspace = true
+
+[dependencies.anyhow]
+workspace = true
+
+[dependencies.log]
+workspace = true
+
+[dependencies.tracing]
+workspace = true
+
+[dependencies.chrono]
+workspace = true
+
+[dependencies.bitflags]
+workspace = true
+
+[dependencies.serde]
+workspace = true
+
+[dependencies.serde_json]
+workspace = true
+
+[dependencies.tinystr]
+workspace = true
+
+[dependencies.thiserror]
+workspace = true
+
+[dependencies.dunce]
+workspace = true
+
+[dependencies.path-slash]
+workspace = true
+
+[dependencies.async-trait]
+workspace = true
+
+[dependencies.directories]
+workspace = true
+
+[dependencies.uuid]
+workspace = true
+
+[dependencies.lianyin-device-name]
+workspace = true
+
+[dependencies.lianyin-project-paths]
+workspace = true
+
+[dependencies.rusqlite]
+workspace = true
+
+[dependencies.rand]
+workspace = true
+
+[dependencies.subtle]
+workspace = true
+
+[dependencies.image]
+workspace = true
+features = ["webp"]
+
+[dependencies.tempfile]
+workspace = true
+
+[target."cfg(target_os = \"ios\")".dependencies.objc2-foundation]
+workspace = true

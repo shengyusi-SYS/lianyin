@@ -1,0 +1,6 @@
+@import "ui_style_probe_base.css";
+:root {
+    --background: #e6e9ef; --panel: #f3f5f9ed; --ink: #172235; --muted: #4a5c75;
+    --border: #6c7c9980; --button: #dce3ed; --hover: #c6d3e5; --accent: #7d50c4;
+    --input: #ffffff; --row: #dce3ed;
+}

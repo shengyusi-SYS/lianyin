@@ -1,0 +1,11 @@
+[package]
+name = "lianyin-app-version"
+version = "0.1.0"
+publish = false
+license = "GPL-3.0-only"
+
+[package.edition]
+workspace = true
+
+[build-dependencies.toml]
+workspace = true

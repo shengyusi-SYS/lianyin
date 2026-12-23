@@ -1,0 +1,54 @@
+.music-category-chevron { margin-left: auto; }
+.ordinary-music-songs-heading > .music-category-chevron { margin-left: 0px; }
+.ly-ordinary .ordinary-music-songs-heading > .button.icon-button {
+  width: 44px; height: 44px; min-width: 44px; min-height: 44px; padding: 0px; border-radius: 22px;
+}
+.ly-ordinary .ordinary-music-index .button.ordinary-music-preview-row {
+  padding: 4px 8px 4px 4px; gap: 14px;
+}
+.ly-ordinary .ordinary-music-index .ordinary-music-artists > .button.ordinary-music-preview-row {
+  padding: 6px 4px; gap: 8px;
+}
+.ly-ordinary .music-artist-avatar { width: 32px; height: 32px; }
+.ly-ordinary .ordinary-music-index .ordinary-music-category.music-collected {
+  flex-shrink: 0; align-items: center; gap: 14px; padding: 14px;
+}
+.music-collected-caption { flex-direction: column; gap: 3px; flex: 1 1 0px; min-width: 0px; }
+.music-collected-summary { font-size: 12px; color: var(--ly-muted); }
+.music-collected-art { width: 44px; height: 44px; }
+.music-collected-art:nth-child(n+2) { margin-left: -30px; outline-width: 2px; outline-color: var(--ly-surface); }
+
+@media (min-width: 768px) {
+  .ly-ordinary .ordinary-music-index .ordinary-music-artists > .button.ordinary-music-preview-row { min-height: 50px; }
+  .ly-ordinary .music-artist-avatar { width: 36px; height: 36px; }
+  .ly-ordinary .ordinary-music-index .ordinary-music-category.music-collected { padding: 18px 20px; gap: 18px; }
+  .music-collected-summary { font-size: 13px; }
+  .music-collected-art { width: 54px; height: 54px; }
+  .music-collected-art:nth-child(n+2) { margin-left: -36px; }
+}
+
+.ordinary-music-albums .music-preview-title { max-height: 40px; }
+/* After gutters, panel padding and the split gap, the album panel has (width - 100px) / 2. */
+@media (max-width: 619px) {
+  .ly-ordinary .ordinary-music-index .ordinary-music-albums { grid-template-columns: repeat(2, minmax(0px, 1fr)); }
+  .ly-ordinary .ordinary-music-index .ordinary-music-albums > .ordinary-music-preview-tile:nth-child(n+3) { display: none; }
+}
+@media (max-width: 467px) {
+  .ly-ordinary .ordinary-music-index .ordinary-music-albums > .ordinary-music-preview-tile:nth-child(n+3) { display: flex; }
+  .ly-ordinary .ordinary-music-index .ordinary-music-albums {
+    grid-template-columns: minmax(0px, 1fr); gap: 2px; margin: 0px;
+  }
+  .ly-ordinary .ordinary-music-index .ordinary-music-albums > .button.ordinary-music-preview-tile {
+    flex-direction: row; align-items: center; padding: 6px 4px; gap: 8px; min-height: 44px;
+  }
+  .ordinary-music-albums .ordinary-music-preview-caption { flex: 1 1 0px; }
+  .ordinary-music-albums .music-preview-title { max-height: 20px; }
+  .ordinary-music-albums .ordinary-music-preview-tile:nth-child(n+2):not(:hover) > .ordinary-music-preview-divider { display: flex; }
+}
+@media (max-width: 374px) {
+  .ly-ordinary .ordinary-music-index .ordinary-music-category.music-collected { padding: 14px 12px; gap: 8px; }
+  .music-collected-art { width: 38px; height: 38px; }
+  .music-collected-art:nth-child(n+2) { margin-left: -32px; }
+}
+
+.ly-ordinary .music-has-update .ordinary-music-preview-subtitle { color: var(--ly-ink); font-weight: 600; }

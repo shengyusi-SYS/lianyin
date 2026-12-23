@@ -1,0 +1,15 @@
+[Unit]
+Description=Lianyin Headless Backend EA
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/lianyin-backend
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=40
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=default.target

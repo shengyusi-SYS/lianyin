@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "seed": 2026071601,
+  "endpoint_id": "bench-remote-endpoint-v1",
+  "profiles": {
+    "1000": {
+      "slots": 1000,
+      "new_slots": 439,
+      "reused_slots": 561,
+      "requested_resolved_different_slots": 281,
+      "duplicate_slots": 24,
+      "empty_hash_resolved_alias_slots": 32,
+      "multi_artist_slots": 128,
+      "artist_cardinality": 128,
+      "album_cardinality": 256
+    },
+    "10000": {
+      "slots": 10259,
+      "new_slots": 4501,
+      "reused_slots": 5758,
+      "requested_resolved_different_slots": 2880,
+      "duplicate_slots": 246,
+      "empty_hash_resolved_alias_slots": 328,
+      "multi_artist_slots": 1313,
+      "artist_cardinality": 512,
+      "album_cardinality": 1024
+    }
+  }
+}
