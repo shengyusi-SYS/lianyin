@@ -1,9 +1,7 @@
 pub(super) use crate::music_player::audio_input::decode::{
     AudioSourceError as PreciseSourceError, PreparedAudioSource, SourceMetadata, prepare_audio_source,
 };
-use crate::music_player::audio_input::decode::{
-    FileSessionReuse, PlaybackFileSession, prepare_audio_source_in_session,
-};
+use crate::music_player::audio_input::decode::{FileSessionReuse, PlaybackFileSession};
 use crate::music_player::http_range_reader::SourceWorkerTasks;
 use crate::music_player::source_outcome::failure_from_error;
 use crate::music_player::types::LoadSource;
@@ -14,7 +12,7 @@ use lianyin_share::structs::request::{
 };
 
 use crate::music_player::{
-    audio_input::{AudioInput, buffered::BufferedInput},
+    audio_input::{AudioInput, FileSource, buffered::BufferedInput},
     types::TrackInfo,
 };
 use lianyin_share::structs::{
@@ -44,12 +42,20 @@ impl PreparedFileSupply {
     }
 }
 
+/// A prepared producer has exactly one owner of sample delivery.
+pub(super) enum PreparedDelivery {
+    Broadcast(BufferedInput),
+    /// Outputs read independently. A local-only preflight already opened
+    /// one decoder, which the first matching output can take once.
+    File {
+        first_local: Option<AudioInput>,
+    },
+}
+
 pub(super) struct PreparedPreciseSource {
-    pub(super) source_format: Option<AudioPathSource>,
     pub(super) load_source: LoadSource,
     pub(super) track_info: TrackInfo,
-    pub(super) input: Option<BufferedInput>,
-    pub(super) first_local_file: Option<AudioInput>,
+    pub(super) delivery: PreparedDelivery,
     pub(super) channel_layout: Option<ChannelLayout>,
     pub(super) start_position_ms: u64,
 }
@@ -67,11 +73,9 @@ impl PreparedPreciseSource {
             BufferedInput::decoded(prepared.input, format, tasks).map_err(|_| PreciseSourceError::UnsupportedFormat)?;
         match input.prepare().await {
             Ok(()) | Err(PlaybackSourceOutcome::Completed) => Ok(Self {
-                source_format: None,
                 load_source: prepared.load_source,
                 track_info: prepared.track_info,
-                input: Some(input),
-                first_local_file: None,
+                delivery: PreparedDelivery::Broadcast(input),
                 channel_layout,
                 start_position_ms: prepared.start_position_ms,
             }),
@@ -117,9 +121,14 @@ impl SourcePolicy {
         tasks: &SourceWorkerTasks,
     ) -> Result<PreparedPreciseSource, PreciseSourceError> {
         let mut prepared = self.prepare_input(source, music, position_ms, cancel, tasks).await?;
+        // The file reader can report the original bitstream independently of
+        // the decoded PCM clock. Only fill missing facts from the catalog.
+        if prepared.track_info.source_format.is_some() {
+            return Ok(prepared);
+        }
         // The opened file can differ from the requested catalog item. Prefer
         // its scan, never the bit depth of the decoded Float32 stream.
-        let track = &prepared.track_info;
+        let track = &mut prepared.track_info;
         let (rate, codec, bits) = if let LoadSource::LocalFile {
             resource: Some(file), ..
         } = &prepared.load_source
@@ -135,7 +144,7 @@ impl SourcePolicy {
             (0, "", 0)
         };
         let matched = rate == 0 || rate == track.sample_rate;
-        prepared.source_format = Some(AudioPathSource {
+        track.source_format = Some(AudioPathSource {
             rate_hz: track.sample_rate,
             channels: track.channels,
             codec: (matched && !codec.is_empty()).then(|| codec.to_owned()),
@@ -176,39 +185,27 @@ impl SourcePolicy {
                 .adapted(format, channel_layout, tasks)
                 .map_err(|_| PreciseSourceError::UnsupportedFormat)?;
             return Ok(PreparedPreciseSource {
-                source_format: None,
                 load_source: source,
                 track_info,
-                input: Some(input),
-                first_local_file: None,
+                delivery: PreparedDelivery::Broadcast(input),
                 channel_layout,
                 start_position_ms: prepared.position_ms,
             });
         }
         let prefer_file = self.preference == ZoneTransportPreference::Raw;
-        // Only distributed file delivery needs an independent format probe.
-        // For local outputs, the decoder can supply both the facts and the
-        // positioned input before the device admission clock starts.
+        // Resolve once. If the file cannot be distributed, the host decoder
+        // uses the very same selection, length and read constraints.
+        let file = FileSource::resolve(source, &cancel).await?;
         if prefer_file
             && self.has_remote
-            && source.can_offer_file_to_peer()
-            && let Some((load_source, track_info, channel_layout)) =
-                crate::music_player::audio_input::decode::probe_file_supply(
-                    source.clone(),
-                    music,
-                    &cancel,
-                    tasks,
-                    self.file_session.as_ref(),
-                )
-                .await?
-            && load_source.can_offer_file_to_peer()
+            && file.source.can_offer_file_to_peer()
+            && let Some((track_info, channel_layout)) =
+                file.inspect(music, &cancel, tasks, self.file_session.as_ref()).await?
         {
             return Ok(PreparedPreciseSource {
-                source_format: None,
-                load_source,
+                load_source: file.source,
                 track_info,
-                input: None,
-                first_local_file: None,
+                delivery: PreparedDelivery::File { first_local: None },
                 channel_layout,
                 start_position_ms: position_ms.unwrap_or(0),
             });
@@ -220,15 +217,15 @@ impl SourcePolicy {
                 FileSessionReuse::AfterRetirement(session)
             }
         });
-        let prepared = prepare_audio_source_in_session(source, music.into(), position_ms, cancel, tasks, reuse).await?;
+        let prepared = file.decode(music.into(), position_ms, cancel, tasks, reuse).await?;
         if prefer_file && !self.has_remote && prepared.seekable && prepared.track_info.duration_ms > 0 {
             let channel_layout = prepared.input.channel_layout();
             return Ok(PreparedPreciseSource {
-                source_format: None,
                 load_source: prepared.load_source,
                 track_info: prepared.track_info,
-                input: None,
-                first_local_file: Some(prepared.input),
+                delivery: PreparedDelivery::File {
+                    first_local: Some(prepared.input),
+                },
                 channel_layout,
                 start_position_ms: prepared.start_position_ms,
             });
@@ -360,7 +357,6 @@ pub(super) struct SourcePreparation {
 
 #[derive(Default)]
 pub(super) struct SourcePreparationOwner {
-    pub(super) source_format: Option<AudioPathSource>,
     pub(super) replacement: Option<super::supply::SupplyReplacement>,
     pub(super) file: Option<std::sync::Arc<PreparedFileSupply>>,
     pub(super) selection: Option<super::selection::SelectedTrackRequest>,
@@ -641,10 +637,12 @@ mod source_outcome_tests {
             .await
             .unwrap();
         assert_eq!(prepared.track_info.sample_rate, native_rate);
-        let source = prepared.source_format.unwrap();
+        let source = prepared.track_info.source_format.unwrap();
         assert_eq!(source.rate_hz, native_rate);
         assert_eq!(source.bits_per_sample, None);
-        let mut input = prepared.input.unwrap();
+        let PreparedDelivery::Broadcast(mut input) = prepared.delivery else {
+            panic!("expected host-decoded audio");
+        };
         assert_eq!(input.format(), SyncSampleFormat::new(48_000, 32, 1));
         let mut actual = 0;
         loop {
@@ -687,10 +685,12 @@ mod source_outcome_tests {
         .prepare(source, &music, None, Default::default(), &tasks)
         .await
         .unwrap();
-        let format = prepared.source_format.unwrap();
+        let format = prepared.track_info.source_format.unwrap();
         assert_eq!(format.bits_per_sample, Some(16));
         assert!(format.codec.is_some_and(|codec| codec.starts_with("pcm")));
-        let mut pcm = prepared.input.expect("a remote output can receive these samples");
+        let PreparedDelivery::Broadcast(mut pcm) = prepared.delivery else {
+            panic!("expected samples for the remote output");
+        };
         assert!(
             pcm.next_block()
                 .await

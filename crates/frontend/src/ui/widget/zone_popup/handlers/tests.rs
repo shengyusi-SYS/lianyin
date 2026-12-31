@@ -23,8 +23,7 @@ use super::{
     ZonePopupSongTitle, ZonePopupTotalTime, ZonePopupUiState, ZonePopupVolumeSlider, ZonePopupVolumeText,
     apply_zone_popup_player_state, build_zone_configured_device_map, fail_close_zone_popup_detail_if_summary_not_ready,
     read_current_zone_item_summary_from_projection, rebuild_zone_popup_device_sections,
-    replay_cached_zone_popup_states, sync_mobile_popup_bottom_offset, sync_zone_popup_transport_from_cache,
-    zone_popup_item_interaction_flags,
+    replay_cached_zone_popup_states, sync_zone_popup_transport_from_cache, zone_popup_item_interaction_flags,
 };
 use super::{ZonePopupActionButton, ZonePopupTransportControls};
 use crate::invoke_sender::InvokeSender;
@@ -584,84 +583,6 @@ fn current_zone_rebuild_keeps_fail_closed_transport_non_actionable() {
     );
 
     assert_eq!(summary.playback_state, PlaybackState::Error);
-}
-
-#[test]
-#[serial]
-fn mobile_zone_popup_syncs_left_right_and_bottom_safe_area_without_overflow_width() {
-    let mut app = App::new();
-    app.insert_resource(SafeAreaInsets {
-        structural_right: 13.0,
-        structural_bottom: 34.0,
-        structural_left: 21.0,
-        navigation_right: 17.0,
-        navigation_bottom: 48.0,
-        navigation_left: 25.0,
-        generation: 1,
-        initialized: true,
-        ..default()
-    });
-    app.add_systems(Update, sync_mobile_popup_bottom_offset);
-    let panel = app
-        .world_mut()
-        .spawn((
-            MobileZonePanel,
-            Node {
-                width: Val::Percent(100.0),
-                left: Val::Px(0.0),
-                bottom: Val::Px(72.0),
-                ..default()
-            },
-        ))
-        .id();
-
-    app.update();
-
-    let node = app.world().get::<Node>(panel).expect("mobile panel node");
-    assert_eq!(node.left, Val::Px(25.0));
-    assert_eq!(node.right, Val::Px(17.0));
-    assert_eq!(node.bottom, Val::Px(crate::ui::layout::mobile_chrome_height() + 48.0));
-    assert_ne!(node.width, Val::Percent(100.0));
-}
-
-#[test]
-fn mobile_zone_popup_follows_player_bar_in_fullscreen() {
-    use crate::ui::widget::control_bar::UiControlBar;
-    use bevy::{
-        math::Affine2,
-        window::{PrimaryWindow, WindowResolution},
-    };
-
-    let mut app = App::new();
-    app.insert_resource(SafeAreaInsets {
-        structural_top: 24.0,
-        structural_bottom: 34.0,
-        initialized: true,
-        ..default()
-    });
-    app.add_systems(Update, sync_mobile_popup_bottom_offset);
-    app.world_mut().spawn((
-        Window {
-            resolution: WindowResolution::new(400, 800),
-            ..default()
-        },
-        PrimaryWindow,
-    ));
-    let mut bar = ComputedNode::default();
-    bar.size = Vec2::new(400.0, 72.0);
-    bar.inverse_scale_factor = 1.0;
-    app.world_mut().spawn((
-        UiControlBar,
-        bar,
-        UiGlobalTransform::from(Affine2::from_translation(Vec2::new(200.0, 764.0))),
-    ));
-    let panel = app.world_mut().spawn((MobileZonePanel, Node::default())).id();
-
-    app.update();
-
-    let node = app.world().get::<Node>(panel).unwrap();
-    assert_eq!(node.bottom, Val::Px(72.0));
-    assert_eq!(node.max_height, Val::Px(696.0));
 }
 
 #[test]
@@ -2981,6 +2902,7 @@ async fn multizone_observation_cards_follow_pending_baseline_failure_and_indepen
     frozen.sync.snapshot_version = 4;
     frozen.sync.transport_preference = ZoneTransportPreference::Pcm;
     frozen.sync.sync_state = ZoneSyncState::Frozen;
+    frozen.sync.sync_failure = Some(lianyin_share::structs::player_state::PreciseSyncFailure::TeardownUnproven);
     publish(&local, ZoneSharedObservationUpdate::Snapshot(Box::new(frozen)));
     install(&mut app, &send, &mut effects).await;
     assert!(
@@ -2995,7 +2917,7 @@ async fn multizone_observation_cards_follow_pending_baseline_failure_and_indepen
         .unwrap();
     assert_eq!(
         output.0,
-        i18n.t("zone-sync-frozen"),
+        i18n.t("zone-output-teardown-unproven"),
         "the noncurrent card's output summary must consume the same observed sync"
     );
     assert_eq!(app.world().get::<Children>(list).unwrap()[0], local_card);
@@ -3347,7 +3269,7 @@ fn native_zone_body_focus_survives_local_and_remote_authority_collapse() {
             Uuid::from_u128(404),
             "Remote".into(),
             "Remote host".into(),
-            Some(remote_snapshot),
+            Some(remote_snapshot.into()),
             icons.clone(),
             i18n,
         ))

@@ -149,6 +149,7 @@ pub(super) async fn playlist(
                     name,
                     description,
                     note,
+                    cover_upload_path: None,
                 })
                 .await
                 .map_err(backend_error)?;

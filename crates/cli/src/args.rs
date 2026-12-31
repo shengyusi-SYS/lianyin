@@ -133,7 +133,7 @@ pub(super) enum Group {
     Pair(PairArgs),
     /// Review access requests and manage device grants.
     Access(AccessArgs),
-    /// Sign in and inspect account or device authorization.
+    /// Inspect the account and manage device activation.
     #[command(name = "account", alias = "commercial")]
     Commercial(AccountArgs),
 }

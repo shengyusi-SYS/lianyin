@@ -3,15 +3,10 @@ use super::{
     PlaylistSelectorBtn, locate,
 };
 use crate::{plugin::AsyncTask, ui::player_state_cache::PlayerStateCache};
-use bevy::{prelude::*, ui_widgets::observe};
+use bevy::prelude::*;
 use lianyin_share::structs::{
     invoke::{InvokeSenderTrait, SetZoneBrowseQueueInvoke},
     music_list::MusicListId,
-};
-use ui_widget::{
-    ThemeTextColor,
-    design_system::{ButtonKind, button_root},
-    tokens,
 };
 #[derive(Component)]
 pub(super) struct ConfirmDeletion;
@@ -30,26 +25,6 @@ fn copy_to_zone_action_available(
             all.target.as_ref() == page_context.map(|context| &context.source_target)
                 && all.queues.iter().any(|queue| queue.id == playlist_id)
         })
-}
-
-pub(crate) fn playlist_selector_owner_is_current(
-    current: Option<&PlaylistCurrentSort>,
-    page_context: Option<&super::PlaylistPageSourceContext>,
-    cache: Option<&PlayerStateCache>,
-    owner_playlist_id: &str,
-    owner_queue_id: &str,
-    owner_source_zone_id: &str,
-    owner_authority_revision: u64,
-) -> bool {
-    current.is_some_and(|current| current.playlist_id == owner_playlist_id && current.write_gate.is_ready())
-        && page_context.is_some_and(|context| {
-            context.queue_id == owner_queue_id
-                && context.source_target.zone_id == owner_source_zone_id
-                && context.authority_revision == owner_authority_revision
-        })
-        && page_context
-            .zip(cache)
-            .is_some_and(|(context, cache)| super::route_guard::playlist_page_owner_is_current(cache, context))
 }
 
 /// Open the page-owned queue management dialog.
@@ -121,126 +96,6 @@ pub(super) fn on_selector_click(
     );
 }
 
-#[derive(Component, Clone, PartialEq, Eq)]
-pub(super) struct SelectionButtonBinding {
-    pub meta_id: MusicListId,
-    pub selector_entity: Entity,
-    pub container_id: Entity,
-    pub owner_playlist_id: MusicListId,
-    pub owner_queue_id: MusicListId,
-    pub owner_source_zone_id: String,
-    pub owner_authority_revision: u64,
-}
-
-pub(super) fn selection_button(
-    label: String,
-    meta_id: MusicListId,
-    selector_entity: Entity,
-    container_id: Entity,
-    owner_playlist_id: MusicListId,
-    owner_queue_id: MusicListId,
-    owner_source_zone_id: String,
-    owner_authority_revision: u64,
-) -> impl Bundle {
-    let (button, hovered, tab, mut classes) = button_root(ButtonKind::Ghost);
-    classes.add("ordinary-queue-management-choice");
-    (
-        button,
-        hovered,
-        tab,
-        classes,
-        super::management_dialog::QueueSelectButton,
-        SelectionButtonBinding {
-            meta_id,
-            selector_entity,
-            container_id,
-            owner_playlist_id,
-            owner_queue_id,
-            owner_source_zone_id,
-            owner_authority_revision,
-        },
-        Node {
-            align_items: AlignItems::Center,
-            padding: UiRect::all(Val::Px(8.0)),
-            flex_grow: 1.0,
-            flex_shrink: 1.0,
-            flex_basis: Val::Percent(0.0),
-            min_width: Val::Px(0.0),
-            min_height: Val::Px(44.0),
-            overflow: Overflow::hidden(),
-            ..default()
-        },
-        observe(
-            move |ev: On<ui_widget::TapActivate>,
-                  bindings: Query<&SelectionButtonBinding>,
-                  mut commands: Commands,
-                  drag_state: Option<Res<PlaylistDragState>>,
-                  page_context: Query<&super::PlaylistPageSourceContext>,
-                  cache: Option<Res<PlayerStateCache>>,
-                  panels: Query<Entity, With<PlaylistDropdownPanel>>,
-                  sorts: Query<&PlaylistCurrentSort>,
-                  dialogs: Query<&super::management_dialog::Management>,
-                  surfaces: super::surface::QueueSurfaces| {
-                let Ok(binding) = bindings.get(ev.event_target()) else {
-                    return;
-                };
-                let SelectionButtonBinding {
-                    meta_id,
-                    selector_entity: _,
-                    container_id,
-                    owner_playlist_id,
-                    owner_queue_id,
-                    owner_source_zone_id,
-                    owner_authority_revision,
-                } = binding.clone();
-                if surfaces.active_owner(container_id).is_none()
-                    || dialogs.iter().any(|dialog| dialog.blocks_selection(container_id))
-                {
-                    return;
-                }
-                if drag_state.as_ref().is_some_and(|state| state.is_busy()) {
-                    return;
-                }
-                let Ok(current) = sorts.get(container_id) else {
-                    return;
-                };
-                if !playlist_selector_owner_is_current(
-                    Some(current),
-                    page_context.get(container_id).ok(),
-                    cache.as_deref(),
-                    &owner_playlist_id,
-                    &owner_queue_id,
-                    &owner_source_zone_id,
-                    owner_authority_revision,
-                ) {
-                    return;
-                }
-                for panel in &panels {
-                    super::management_dialog::close(&mut commands, panel);
-                }
-                commands.queue(move |world: &mut World| {
-                    select_queue(world, container_id, meta_id);
-                });
-            },
-        ),
-        children![(
-            Text::new(label),
-            (
-                Node {
-                    min_width: Val::Px(0.0),
-                    ..default()
-                },
-                TextFont {
-                    font_size: bevy::text::FontSize::Px(14.0),
-                    ..default()
-                },
-            ),
-            TextLayout::no_wrap(),
-            ThemeTextColor(tokens::TEXT_PRIMARY),
-        )],
-    )
-}
-
 pub(super) fn queue_count(i18n: Option<&crate::i18n::I18n>, value: usize) -> String {
     let Some(i18n) = i18n else { return value.to_string() };
     let mut args = fluent_bundle::FluentArgs::new();
@@ -263,10 +118,11 @@ mod tests {
         };
         let mut directory = AllPlaylistsMeta {
             target: Some(source),
-            queues: vec![ZoneQueueInfo {
+            queues: [ZoneQueueInfo {
                 id: "queue-a".into(),
                 name: "Queue A".into(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         assert!(copy_to_zone_action_available(
@@ -299,14 +155,14 @@ pub(super) async fn save_browse_queue(
     Ok(commands)
 }
 
-/// Persist a manual browse choice from the management rows or Native menu.
-pub(super) fn select_queue(world: &mut World, container: Entity, queue_id: MusicListId) {
+/// Close the caller only after a manual browse request is accepted.
+pub(super) fn select_queue(world: &mut World, container: Entity, queue_id: MusicListId) -> bool {
     if !super::surface::is_active(world, container)
         || world
             .get::<PlaylistCurrentSort>(container)
             .is_none_or(|current| !current.write_gate.is_ready())
     {
-        return;
+        return false;
     }
     if world
         .get_resource::<PlaylistDragState>()
@@ -316,16 +172,16 @@ pub(super) fn select_queue(world: &mut World, container: Entity, queue_id: Music
             .iter(world)
             .any(|dialog| dialog.blocks_selection(container))
     {
-        return;
+        return false;
     }
     let Some(source) = world.get::<PlaylistPageSourceContext>(container).cloned() else {
-        return;
+        return false;
     };
     if world
         .get_resource::<PlayerStateCache>()
         .is_none_or(|cache| !super::route_guard::playlist_page_owner_is_current(cache, &source))
     {
-        return;
+        return false;
     }
     super::CurrentZonePlaybackProjection::dismiss_queue_entry(world);
     let generation =
@@ -371,4 +227,5 @@ pub(super) fn select_queue(world: &mut World, container: Entity, queue_id: Music
         });
         Ok(commands)
     }));
+    true
 }

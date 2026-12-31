@@ -1,8 +1,5 @@
+pub use lianyin_audio_types::{Channel, ChannelLayout, ChannelSource, OutputChannelMap};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-
-use super::player_state::DeviceId;
-pub use lianyin_audio_types::{Channel, ChannelLayout};
 
 /// 采样率
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -162,54 +159,6 @@ impl Default for DeviceConfig {
             direct: false,
         }
     }
-}
-
-/// 输出配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OutputConfig {
-    pub device_config: DeviceConfig,
-    pub delay_ms: f32,
-    pub channel_mapping: ChannelMapping,
-    pub volume_settings: VolumeSettings,
-}
-
-impl Default for OutputConfig {
-    fn default() -> Self {
-        Self {
-            device_config: DeviceConfig::default(),
-            delay_ms: 0.0,
-            channel_mapping: ChannelMapping::default(),
-            volume_settings: VolumeSettings::default(),
-        }
-    }
-}
-
-/// 声道映射
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ChannelMapping {
-    pub mappings: Vec<(Channel, Channel)>,
-}
-
-impl ChannelMapping {
-    pub fn new() -> Self {
-        Self { mappings: vec![] }
-    }
-
-    pub fn add_mapping(&mut self, source: Channel, target: Channel) {
-        self.mappings.push((source, target));
-    }
-
-    pub fn passthrough(layout: ChannelLayout) -> Self {
-        Self {
-            mappings: layout.speakers().iter().map(|&channel| (channel, channel)).collect(),
-        }
-    }
-}
-
-/// 声道路由配置
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ChannelRouting {
-    pub device_mappings: HashMap<DeviceId, ChannelMapping>,
 }
 
 /// 空间音频配置

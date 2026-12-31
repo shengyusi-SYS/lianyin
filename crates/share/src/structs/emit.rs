@@ -290,7 +290,16 @@ pub struct LibraryScrapeStatsProgressMsg {
     pub is_complete: bool,
 }
 
-/// 远端封面下载完成通知（前端收到后清除 remote_pending 重试计时）
+/// A retry belongs to the original route. A published file, in contrast, is
+/// usable by every view of its content hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CoverDemand {
+    Hash { hash: String, endpoint_id: Option<String> },
+    Track(MusicId),
+    Catalog(crate::structs::query::CatalogObjectRef),
+}
+
+/// 本次封面获取的结果。临时失败由仍在展示该内容的视图决定是否重试。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RemoteCoversDownloadedMsg {
     /// Successfully published, validated files only.
@@ -299,6 +308,8 @@ pub struct RemoteCoversDownloadedMsg {
     pub settled_hashes: Vec<String>,
     #[serde(default)]
     pub settled_music_ids: Vec<MusicId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retryable: Vec<CoverDemand>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,15 +386,6 @@ pub struct LyricsAuthEpochChangedMsg {
 }
 
 // === 访问请求 Emit ===
-
-/// 收到新的访问请求（供给方 A 侧 UI 显示）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AccessRequestReceivedMsg {
-    pub request_id: uuid::Uuid,
-    pub requester_name: String,
-    pub requester_device_type: DeviceType,
-    pub message: Option<String>,
-}
 
 /// 访问请求结果（需求方 B 侧 UI 显示）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -501,7 +503,6 @@ macro_rules! with_emit_table {
             [sharing_settings_changed, SharingSettingsChanged, SharingSettingsChangedMsg],
             [lyrics_auth_epoch_changed, LyricsAuthEpochChanged, LyricsAuthEpochChangedMsg],
             // 访问请求功能
-            [access_request_received, AccessRequestReceived, AccessRequestReceivedMsg],
             [access_response_received, AccessResponseReceived, AccessResponseReceivedMsg],
             [access_revoked, AccessRevoked, AccessRevokedMsg],
             [pending_requests_changed, PendingRequestsChanged, PendingRequestsChangedMsg],

@@ -456,7 +456,7 @@ pub(crate) fn dispatch_zone_volume(
                 } else {
                     world.resource_mut::<ZoneVolumeRequests>().0.remove(&key);
                 }
-                refresh_volume_views(world, &key, Some(&route), refreshed.as_ref());
+                refresh_volume_views(world, &key, Some(&route), refreshed);
             });
             Ok(queue)
         }));
@@ -471,7 +471,7 @@ fn refresh_volume_views(
     world: &mut World,
     key: &VolumeKey,
     route: Option<&VolumeRoute>,
-    refreshed: Option<&ZoneSharedSnapshot>,
+    refreshed: Option<ZoneSharedSnapshot>,
 ) {
     if let VolumeKey::Output(target, output) = key {
         let preview = world
@@ -489,6 +489,7 @@ fn refresh_volume_views(
                 .and_then(|cache| cache.current_observed_snapshot(target));
             let route = VolumeRoute::Output(slider.clone());
             let confirmed = refreshed
+                .as_ref()
                 .filter(|snapshot| route.accepts(snapshot) && readback_covers_observation(snapshot, observed))
                 .or_else(|| observed.filter(|snapshot| route.accepts(snapshot)));
             let percent = preview
@@ -507,8 +508,9 @@ fn refresh_volume_views(
                 })
                 .collect::<Vec<_>>()
         };
+        let refreshed = refreshed.map(std::sync::Arc::new);
         for owner in owners {
-            if let Some(snapshot) = refreshed
+            if let Some(snapshot) = &refreshed
                 && world.get::<RemoteQuickUnavailable>(owner).is_none()
             {
                 zone_popup::refresh_remote_quick_card(world, owner, snapshot);
@@ -617,7 +619,7 @@ mod tests {
                 },
             ))
             .id();
-        refresh_volume_views(&mut world, &VolumeKey::Output(target, output), None, Some(&delayed));
+        refresh_volume_views(&mut world, &VolumeKey::Output(target, output), None, Some(delayed));
         assert_eq!(world.get::<SliderValue>(slider).unwrap().0, 40.0);
         assert_eq!(world.get::<Text>(label).unwrap().0, "40%");
     }

@@ -137,6 +137,40 @@ fn normalize_musiclist_user_edit(existing: &MusicList, mut incoming: MusicList, 
     Ok(apply_musiclist_user_edit(existing, incoming, can_rename))
 }
 
+// Decode outside the cover lock. Retention must see either the old state or the
+// published file and its committed reference together.
+async fn commit_musiclist_with_cover<T>(
+    mut list: MusicList,
+    path: Option<String>,
+    commit: impl FnOnce(MusicList) -> Result<T>,
+) -> Result<T> {
+    let asset = if let Some(path) = path {
+        if list.kind != ListKind::Collection
+            || !list.is_visible
+            || list.source_type != SourceType::Explicit
+            || is_favorited_musiclist(&list)
+        {
+            anyhow::bail!("musiclist_cover_upload_unsupported");
+        }
+        Some(
+            tokio::task::spawn_blocking(move || lianyin_media::import_musiclist_cover(std::path::Path::new(&path)))
+                .await
+                .map_err(|_| anyhow!("musiclist_cover_processing_failed"))??,
+        )
+    } else {
+        None
+    };
+    if asset.is_none() && list.cover.is_empty() {
+        return commit(list);
+    }
+    let files = lianyin_share::cover::cover_files()?;
+    if let Some(asset) = asset {
+        files.publish(&asset.cover_hash, &asset.webp_bytes)?;
+        list.cover = asset.cover_hash;
+    }
+    commit(list)
+}
+
 fn is_favorited_musiclist(musiclist: &MusicList) -> bool {
     musiclist.kind == ListKind::Collection
         && (musiclist.source_mode.as_deref() == Some("Favorited")
@@ -533,7 +567,11 @@ impl Handler {
             ..Default::default()
         };
 
-        self.db.create_music_list(&musiclist)?;
+        let musiclist = commit_musiclist_with_cover(musiclist, params.cover_upload_path, |list| {
+            self.db.create_music_list(&list)?;
+            Ok(list)
+        })
+        .await?;
 
         self.emit_sender
             .musiclist_changed(MusiclistChangedMsg {
@@ -541,7 +579,7 @@ impl Handler {
                 musiclist_id: musiclist.id.clone(),
                 musiclist: Some(MusicListDisplayMeta {
                     music_list: musiclist.clone(),
-                    resolved_cover_hash: String::new(),
+                    resolved_cover_hash: musiclist.cover.clone(),
                 }),
             })
             .await;
@@ -669,35 +707,13 @@ impl Handler {
             .get_music_list(&musiclist_id)?
             .ok_or_else(|| anyhow!("Musiclist with ID {} not found", musiclist_id))?;
         let can_rename = self.musiclist_can_rename(&existing)?;
-        let mut updated = normalize_musiclist_user_edit(&existing, incoming, can_rename)?;
-        let asset = if let Some(path) = cover_upload_path {
-            if existing.kind != ListKind::Collection
-                || !existing.is_visible
-                || existing.source_type != SourceType::Explicit
-                || is_favorited_musiclist(&existing)
-            {
-                anyhow::bail!("musiclist_cover_upload_unsupported");
-            }
-            Some(
-                tokio::task::spawn_blocking(move || lianyin_media::import_musiclist_cover(std::path::Path::new(&path)))
-                    .await
-                    .map_err(|_| anyhow!("musiclist_cover_processing_failed"))??,
-            )
-        } else {
-            None
-        };
-        if let Some(asset) = &asset {
-            updated.cover = asset.cover_hash.clone();
-        }
+        let updated = normalize_musiclist_user_edit(&existing, incoming, can_rename)?;
         #[cfg(test)]
         wait_at_musiclist_user_edit_test_barrier().await;
-        let commit = {
-            let files = lianyin_share::cover::cover_files()?;
-            if let Some(asset) = &asset {
-                files.publish(&asset.cover_hash, &asset.webp_bytes)?;
-            }
-            self.db.update_music_list_user_edit(&musiclist_id, |_| Ok(updated))?
-        };
+        let commit = commit_musiclist_with_cover(updated, cover_upload_path, |list| {
+            self.db.update_music_list_user_edit(&musiclist_id, |_| Ok(list))
+        })
+        .await?;
         self.publish_musiclist_edit(commit).await
     }
 
@@ -1752,6 +1768,7 @@ mod tests {
                 name: "unsafe\nname".to_string(),
                 description: "description".to_string(),
                 note: "note".to_string(),
+                cover_upload_path: None,
             })
             .await
             .expect_err("invalid create must fail");
@@ -1803,6 +1820,17 @@ mod tests {
         let mut incoming = existing.clone();
         incoming.description = "must not persist".to_string();
         let missing_path = ctx._temp_dir.path().join("missing-cover.png");
+        let before = ctx.handler.db.get_collections().unwrap();
+        ctx.handler
+            .create_musiclist(CreateMusiclistInvoke {
+                name: "No partial collection".into(),
+                description: String::new(),
+                note: String::new(),
+                cover_upload_path: Some(missing_path.to_string_lossy().into_owned()),
+            })
+            .await
+            .expect_err("a failed cover import must leave creation retryable");
+        assert_eq!(ctx.handler.db.get_collections().unwrap(), before);
 
         ctx.handler
             .update_musiclist(UpdateMusiclistInvoke {
@@ -1969,6 +1997,7 @@ mod tests {
                 name: "New Mix".to_string(),
                 description: "public description".to_string(),
                 note: "private note".to_string(),
+                cover_upload_path: None,
             })
             .await
             .unwrap();
@@ -2669,11 +2698,10 @@ mod tests {
     #[serial]
     async fn e10_auxiliary_upload_demand_retention_and_retry_journey() {
         // T2: real Handler -> media -> publication -> adoption -> Emit, isolated DB/audio.
-        // The root runner supplies temporary XDG roots; never clean a user's cache.
-        // This journey clears the shared physical cover root. The exact nextest
-        // override reserves all test threads because these locks cannot protect
-        // other nextest processes with independent DBs and the same XDG root.
-        assert!(lianyin_share::covers_dir().starts_with(std::env::temp_dir()));
+        // Retention clears physical covers. Select this nextest process's private
+        // profile before any storage access, independent of host XDG settings.
+        let profile = tempfile::tempdir().unwrap();
+        lianyin_share::initialize_data_dir(Some(profile.path().to_owned())).unwrap();
         let _guard = handler_test_lock().lock().await;
         let mut ctx = HandlerTestContext::new("e10-journey").await;
         let png: &[u8] = &[
@@ -2708,16 +2736,24 @@ mod tests {
                 .cover
                 .is_empty()
         );
-        let list = collection("e10-upload", "Uploaded artwork");
-        ctx.handler.db.create_music_list(&list).unwrap();
-        ctx.handler
-            .update_musiclist(UpdateMusiclistInvoke {
-                musiclist: list.clone(),
+        let list = ctx
+            .handler
+            .create_musiclist(CreateMusiclistInvoke {
+                name: "Uploaded artwork".into(),
+                description: String::new(),
+                note: String::new(),
                 cover_upload_path: Some(selected.to_string_lossy().into_owned()),
             })
             .await
-            .unwrap();
+            .unwrap()
+            .musiclist;
+        let Emt::MusiclistChanged(created) = ctx.emit_rx.try_recv().unwrap() else {
+            panic!("creation must publish artwork with its first row");
+        };
         let uploaded = ctx.handler.db.get_music_list(&list.id).unwrap().unwrap().cover;
+        assert!(!uploaded.is_empty());
+        assert_eq!(created.kind, MusiclistChangeKind::Created);
+        assert_eq!(created.musiclist.unwrap().resolved_cover_hash, uploaded);
         let mut cloned = collection("e10-upload-cloned", "Cloned artwork");
         cloned.source_mode = Some("Cloned".into());
         cloned.source_data = Some(content_source("synthetic-origin", SharedContentMode::Cloned));

@@ -1,21 +1,23 @@
 //! Stable joined cards. Only displayed facts participate in refreshes.
 use super::*;
 use crate::plugin::svg_icon::SvgIconsArc;
-use lianyin_share::structs::player_state::{DEFAULT_ZONE_ID, PlaybackState};
+use crate::ui::playback_projection::outputs::OutputSummary;
+use lianyin_share::structs::player_state::PlaybackState;
+use ui_widget::retained;
 
 #[derive(Clone, PartialEq)]
 struct CardSnapshot {
     publication: crate::ui::player_state_cache::SharedViewPublication,
     name: String,
     caller_capabilities: ZoneCapabilities,
-    devices: Vec<String>,
+    outputs: OutputSummary,
     playing: bool,
 }
 impl CardSnapshot {
     fn matches(&self, snapshot: &ZoneSharedSnapshot) -> bool {
         self.name == snapshot.name
             && self.caller_capabilities == snapshot.caller_capabilities
-            && self.devices == snapshot.devices
+            && self.outputs == OutputSummary::from_shared(snapshot)
             && self.playing == (snapshot.player.playback_state == Some(PlaybackState::Playing))
     }
 }
@@ -29,7 +31,7 @@ impl From<&ZoneSharedSnapshot> for CardSnapshot {
             },
             name: snapshot.name.clone(),
             caller_capabilities: snapshot.caller_capabilities,
-            devices: snapshot.devices.clone(),
+            outputs: OutputSummary::from_shared(snapshot),
             playing: snapshot.player.playback_state == Some(PlaybackState::Playing),
         }
     }
@@ -45,7 +47,22 @@ struct JoinedCard {
 }
 
 #[derive(Component)]
-struct PendingJoinRow(ZoneJoinRequest);
+struct PendingJoinRow {
+    request: ZoneJoinRequest,
+    open_clients: bool,
+}
+
+fn open_pending(event: On<TapActivate>, rows: Query<&PendingJoinRow>, mut commands: Commands) {
+    let Ok(row) = rows.get(event.entity) else { return };
+    if row.open_clients {
+        commands.trigger(OpenClientTab(row.request.target.clone(), Some(event.entity)));
+    } else {
+        commands.trigger(OpenZoneJoinProgress {
+            request: row.request.clone(),
+            source: event.entity,
+        });
+    }
+}
 
 #[cfg(test)]
 mod focus_tests {
@@ -58,7 +75,7 @@ mod focus_tests {
 
     // T2: real card reconciliation and controls; no backend, window or user data.
     #[test]
-    fn retired_overview_rows_move_only_their_own_focus_to_section() {
+    fn retired_overview_rows_move_only_their_own_focus_to_the_visible_overview() {
         for pending in [false, true] {
             let mut app = App::new();
             app.add_plugins((
@@ -71,7 +88,18 @@ mod focus_tests {
             let icons = crate::plugin::svg_icon::Icons::new(app.world().resource::<AssetServer>().clone());
             app.insert_resource(ResSvgIcons { icons: icons.clone() });
             let i18n = crate::i18n::build_i18n("en");
-            let section = app.world_mut().spawn(Node::default()).id();
+            let overview = app.world_mut().spawn(Node::default()).id();
+            let mut list = || {
+                let group = app.world_mut().spawn((Node::default(), ChildOf(overview))).id();
+                app.world_mut().spawn((Node::default(), ChildOf(group))).id()
+            };
+            let section = list();
+            let management = JoinedZoneManagement {
+                overview,
+                progress: list(),
+                incoming_requests: list(),
+            };
+            app.world_mut().entity_mut(section).insert(management);
             let target = crate::zone_test_support::target("focus-row");
             let entry = JoinedZoneTarget {
                 target: target.clone(),
@@ -94,7 +122,7 @@ mod focus_tests {
                 status: ZoneJoinStatus::AwaitingConsent,
             };
             let entries = if pending { vec![] } else { vec![entry] };
-            let requests = if pending { vec![request] } else { vec![] };
+            let mut requests = if pending { vec![request] } else { vec![] };
             reconcile(
                 app.world_mut(),
                 section,
@@ -104,7 +132,7 @@ mod focus_tests {
                 &icons,
                 &i18n,
             );
-            reconcile_pending(app.world_mut(), section, &requests, None, &i18n);
+            reconcile_pending(app.world_mut(), management, &requests, None, &i18n);
             app.world_mut().flush();
             let button = app
                 .world_mut()
@@ -115,10 +143,21 @@ mod focus_tests {
             app.world_mut()
                 .resource_mut::<InputFocus>()
                 .set(button, FocusCause::Navigated);
+            if pending {
+                requests[0].zone_name = "Renamed".into();
+                reconcile_pending(app.world_mut(), management, &requests, None, &i18n);
+                assert_eq!(app.world().resource::<InputFocus>().get(), Some(button));
+                assert!(
+                    app.world_mut()
+                        .query::<&Text>()
+                        .iter(app.world())
+                        .any(|text| text.0 == "Renamed")
+                );
+            }
             reconcile(app.world_mut(), section, &[], &default(), &default(), &icons, &i18n);
-            reconcile_pending(app.world_mut(), section, &[], None, &i18n);
+            reconcile_pending(app.world_mut(), management, &[], None, &i18n);
             assert!(app.world().get_entity(button).is_err());
-            assert_eq!(app.world().resource::<InputFocus>().get(), Some(section));
+            assert_eq!(app.world().resource::<InputFocus>().get(), Some(overview));
 
             reconcile(
                 app.world_mut(),
@@ -129,13 +168,13 @@ mod focus_tests {
                 &icons,
                 &i18n,
             );
-            reconcile_pending(app.world_mut(), section, &requests, None, &i18n);
+            reconcile_pending(app.world_mut(), management, &requests, None, &i18n);
             let outside = app.world_mut().spawn(Node::default()).id();
             app.world_mut()
                 .resource_mut::<InputFocus>()
                 .set(outside, FocusCause::Navigated);
             reconcile(app.world_mut(), section, &[], &default(), &default(), &icons, &i18n);
-            reconcile_pending(app.world_mut(), section, &[], None, &i18n);
+            reconcile_pending(app.world_mut(), management, &[], None, &i18n);
             assert_eq!(app.world().resource::<InputFocus>().get(), Some(outside));
         }
     }
@@ -146,51 +185,48 @@ pub(super) fn reconcile(
     section: Entity,
     entries: &[JoinedZoneTarget],
     names: &HashMap<EndpointId, (String, bool)>,
-    snapshots: &HashMap<ZoneTarget, ZoneSharedSnapshot>,
+    snapshots: &HashMap<ZoneTarget, Arc<ZoneSharedSnapshot>>,
     icons: &SvgIconsArc,
     i18n: &I18n,
 ) {
-    let focus_fallback = joined_focus_fallback(world, section);
-    let existing: Vec<_> = world
-        .query::<(Entity, &ChildOf, &JoinedCard)>()
-        .iter(world)
-        .filter(|(_, parent, _)| parent.parent() == section)
-        .map(|(entity, _, card)| (entity, card.entry.target.clone(), card.entry.membership_id))
-        .collect();
-    for (entity, target, membership) in &existing {
-        if !entries
-            .iter()
-            .any(|entry| &entry.target == target && entry.membership_id == *membership)
-        {
-            ui_widget::focus::leave_subtree(world, *entity, focus_fallback);
-            world.entity_mut(*entity).despawn();
-        }
-    }
+    let Some(management) = world.get::<JoinedZoneManagement>(section).copied() else {
+        return;
+    };
+    let mut existing = retained::by_key(world, section, |card: &JoinedCard| {
+        (card.entry.target.clone(), card.entry.membership_id)
+    });
+    let mut ordered = Vec::with_capacity(entries.len());
     for entry in entries {
         let (host, reachable) = joined_host_label(entry, names);
-        let entity = if let Some((entity, _, _)) = existing
-            .iter()
-            .find(|(_, target, membership)| target == &entry.target && *membership == entry.membership_id)
-        {
-            if let Some(mut card) = world.get_mut::<JoinedCard>(*entity) {
-                card.entry = entry.clone();
-                card.host = host;
-                if card.reachable.is_none() {
+        let entity = if let Some(entity) = existing.remove(&(entry.target.clone(), entry.membership_id)) {
+            if let Some(mut card) = world.get_mut::<JoinedCard>(entity) {
+                if card.entry != *entry {
+                    card.entry.clone_from(entry);
+                }
+                if card.host != host {
+                    card.host = host;
+                }
+                if card.reachable.is_none() && reachable.is_some() {
                     card.reachable = reachable;
                 }
             }
-            *entity
+            entity
         } else {
             spawn_overview_card(world, section, entry.clone(), host, reachable, icons)
         };
+        ordered.push(entity);
         refresh_card(
             world,
             entity,
-            snapshots.get(&entry.target).map(CardSnapshot::from).as_ref(),
+            snapshots
+                .get(&entry.target)
+                .map(|snapshot| CardSnapshot::from(snapshot.as_ref()))
+                .as_ref(),
             i18n,
         );
     }
-    update_overview_group_visibility(world, section);
+    retained::sync(world, section, &ordered, management.overview);
+    set_group_visible(world, section, !ordered.is_empty());
 }
 
 fn joined_host_label(entry: &JoinedZoneTarget, names: &HashMap<EndpointId, (String, bool)>) -> (String, Option<bool>) {
@@ -235,45 +271,35 @@ pub(super) fn refresh_joined_hosts(world: &mut World, names: &HashMap<EndpointId
 
 pub(super) fn reconcile_pending(
     world: &mut World,
-    section: Entity,
+    management: JoinedZoneManagement,
     requests: &[ZoneJoinRequest],
     incoming_overview_viewer: Option<&EndpointId>,
     i18n: &I18n,
 ) {
-    let focus_fallback = joined_focus_fallback(world, section);
-    let pending: Vec<_> = world
-        .query::<(Entity, &ChildOf, &PendingJoinRow)>()
-        .iter(world)
-        .filter(|(_, parent, _)| parent.parent() == section)
-        .map(|(entity, _, row)| (entity, row.0.clone()))
-        .collect();
-    for (entity, old) in &pending {
-        if !requests.iter().any(|request| request.is_pending() && request == old) {
-            ui_widget::focus::leave_subtree(world, *entity, focus_fallback);
-            world.entity_mut(*entity).despawn();
-        }
-    }
-    for request in requests.iter().filter(|request| request.is_pending()) {
-        if pending.iter().any(|(_, old)| old == request) {
-            continue;
-        }
-        let request = request.clone();
-        if let Some(viewer) = incoming_overview_viewer {
-            let icons = world.resource::<ResSvgIcons>().icons.clone();
-            let hosted_here = &request.target.host_endpoint_id == viewer;
+    let section = if incoming_overview_viewer.is_some() {
+        management.incoming_requests
+    } else {
+        management.progress
+    };
+    let mut existing = retained::by_key(world, section, |row: &PendingJoinRow| row.request.request_id);
+    let mut ordered = Vec::with_capacity(requests.len());
+    let viewer = incoming_overview_viewer
+        .copied()
+        .or_else(|| roster::joined_viewer(world));
+    for request in requests {
+        let hosted_here = viewer == Some(request.target.host_endpoint_id);
+        let peer = if hosted_here {
+            request.client_endpoint_id
+        } else {
+            request.target.host_endpoint_id
+        };
+        let name = invitation::peer_name(world, peer);
+        let previous = existing.remove(&request.request_id);
+        let open_clients = incoming_overview_viewer.is_some() && hosted_here;
+        let row = if incoming_overview_viewer.is_some() {
             let mut args = fluent_bundle::FluentArgs::new();
             args.set("zone", request.zone_name.as_str());
-            args.set(
-                "peer",
-                invitation::peer_name(
-                    world,
-                    if hosted_here {
-                        request.client_endpoint_id
-                    } else {
-                        request.target.host_endpoint_id
-                    },
-                ),
-            );
+            args.set("peer", name);
             let label = i18n.t_args(
                 if hosted_here {
                     "connection-pending-zone-join"
@@ -284,81 +310,49 @@ pub(super) fn reconcile_pending(
                 },
                 &args,
             );
-            let action_request = request.clone();
-            world.spawn((
-                ChildOf(section),
-                PendingJoinRow(request),
-                crate::ui::view::connection::action_row(
-                    label,
-                    icons.radio(),
-                    &icons,
-                    observe(move |event: On<TapActivate>, mut commands: Commands| {
-                        if hosted_here {
-                            commands.trigger(OpenClientTab(action_request.target.clone(), Some(event.event_target())));
-                        } else {
-                            commands.trigger(OpenZoneJoinProgress {
-                                request: action_request.clone(),
-                                source: event.entity,
-                            });
-                        }
-                    }),
-                ),
-            ));
-        } else {
-            let icons = world.resource::<ResSvgIcons>().icons.clone();
-            let action_request = request.clone();
-            let row = spawn_overview_row(
-                world,
-                section,
-                request.zone_name.clone(),
-                &icons,
-                observe(move |event: On<TapActivate>, mut commands: Commands| {
-                    commands.trigger(OpenZoneJoinProgress {
-                        request: action_request.clone(),
-                        source: event.entity,
-                    });
-                }),
-            );
-            let host = roster::joined_viewer(world) == Some(request.target.host_endpoint_id);
-            let peer = if host {
-                request.client_endpoint_id
+            if let Some(row) = previous {
+                crate::ui::view::connection::update_action_row(world, row, label, None);
+                row
             } else {
-                request.target.host_endpoint_id
+                let icons = world.resource::<ResSvgIcons>().icons.clone();
+                world
+                    .spawn((
+                        ChildOf(section),
+                        crate::ui::view::connection::action_row(label, icons.radio(), &icons, observe(open_pending)),
+                    ))
+                    .id()
+            }
+        } else {
+            let row = if let Some(row) = previous {
+                update_overview_row_label(world, row, request.zone_name.clone());
+                row
+            } else {
+                let icons = world.resource::<ResSvgIcons>().icons.clone();
+                spawn_overview_row(world, section, request.zone_name.clone(), &icons, observe(open_pending))
             };
-            let name = invitation::peer_name(world, peer);
-            let status = status_label(&request, host, i18n);
-            update_overview_row(world, row, name, status, false);
-            world.entity_mut(row).insert(PendingJoinRow(request));
+            update_overview_row(world, row, name, status_label(request, hosted_here, i18n), false);
+            row
+        };
+        if world
+            .get::<PendingJoinRow>(row)
+            .is_none_or(|old| old.request != *request || old.open_clients != open_clients)
+        {
+            world.entity_mut(row).insert(PendingJoinRow {
+                request: request.clone(),
+                open_clients,
+            });
         }
+        ordered.push(row);
     }
+    retained::sync(world, section, &ordered, management.overview);
     if incoming_overview_viewer.is_none() {
-        update_overview_group_visibility(world, section);
+        set_group_visible(world, section, !ordered.is_empty());
     }
 }
 
-fn joined_focus_fallback(world: &World, section: Entity) -> Entity {
-    if world.get::<JoinedZoneManagement>(section).is_none() {
-        return section;
-    }
-    world
-        .get::<ChildOf>(section)
-        .and_then(|group| world.get::<ChildOf>(group.parent()))
-        .map(ChildOf::parent)
-        .unwrap_or(section)
-}
-
-fn update_overview_group_visibility(world: &mut World, section: Entity) {
-    let populated = world.get::<Children>(section).is_some_and(|children| {
-        children
-            .iter()
-            .any(|child| world.get::<JoinedCard>(child).is_some() || world.get::<PendingJoinRow>(child).is_some())
-    });
-    let group = world.get::<ChildOf>(section).map(ChildOf::parent);
-    if let Some(mut node) = group.and_then(|group| world.get_mut::<Node>(group)) {
-        let display = if populated { Display::Flex } else { Display::None };
-        if node.display != display {
-            node.display = display;
-        }
+pub(super) fn set_group_visible(world: &mut World, section: Entity, visible: bool) {
+    if let Some(parent) = world.get::<ChildOf>(section) {
+        ui_widget::design_system::set_flex_visible(world, parent.parent(), visible);
     }
 }
 
@@ -414,14 +408,8 @@ fn refresh_overview_card(world: &mut World, entity: Entity, name: &str, snapshot
         Some("settings-network-offline")
     } else if view_only {
         Some("connection-view-only")
-    } else if card.entry.target.zone_id != DEFAULT_ZONE_ID
-        && snapshot.is_some_and(|snapshot| snapshot.devices.is_empty())
-    {
-        Some("connection-no-output")
-    } else if snapshot.is_some_and(|snapshot| snapshot.playing) {
-        Some("player-playing")
     } else {
-        None
+        snapshot.and_then(|snapshot| snapshot.outputs.region_status(snapshot.playing))
     };
     let status = if selected {
         i18n.t("connection-zone-selected")
@@ -479,7 +467,7 @@ fn refresh_card(world: &mut World, entity: Entity, snapshot: Option<&CardSnapsho
 pub(super) fn apply_read(
     world: &mut World,
     entry: &JoinedZoneTarget,
-    snapshot: Option<&ZoneSharedSnapshot>,
+    snapshot: Arc<ZoneSharedSnapshot>,
     read_start: crate::ui::player_state_cache::SharedViewReadStart,
     i18n: &I18n,
 ) {
@@ -489,9 +477,9 @@ pub(super) fn apply_read(
     {
         return;
     }
-    let Some(snapshot) = snapshot.filter(|snapshot| snapshot.target == entry.target) else {
+    if snapshot.target != entry.target {
         return;
-    };
+    }
     let viewer = world
         .get_resource::<crate::ui::player_state_cache::PlayerStateCache>()
         .and_then(|cache| cache.control_authority_snapshot.as_ref())
@@ -527,9 +515,9 @@ pub(super) fn apply_read(
             .collect::<Vec<_>>()
     };
     let mut adopted = !targets.is_empty();
-    let mut next = CardSnapshot::from(snapshot);
+    let mut next = CardSnapshot::from(snapshot.as_ref());
     if let Some(cache) = world.get_resource::<crate::ui::player_state_cache::PlayerStateCache>() {
-        next.publication = cache.view_publication(snapshot);
+        next.publication = cache.view_publication(&snapshot);
     }
     for entity in targets {
         if let Some(mut card) = world.get_mut::<JoinedCard>(entity) {
@@ -557,7 +545,7 @@ pub(super) fn apply_read(
     for entity in targets {
         if let Some(mut card) = world.get_mut::<super::super::zone_popup::RemoteQuickCard>(entity) {
             card.observation_generation = next.publication.observation_generation;
-            card.snapshot = Some(std::sync::Arc::new(snapshot.clone()));
+            card.snapshot = Some(Arc::clone(&snapshot));
         }
         world
             .entity_mut(entity)
@@ -640,7 +628,7 @@ pub(super) fn register(app: &mut App) {
                 }
                 card.reachable = reachable.or(card.reachable);
                 let next = snapshot.map(|snapshot| {
-                    let mut next = CardSnapshot::from(snapshot);
+                    let mut next = CardSnapshot::from(snapshot.as_ref());
                     next.publication = cache.view_publication(snapshot);
                     next
                 });
@@ -659,57 +647,38 @@ pub(super) fn register(app: &mut App) {
     );
 }
 
-#[derive(Component)]
-struct QuickCardIdentity(ZoneTarget, Uuid);
-
 pub(super) fn reconcile_quick(
     world: &mut World,
     section: Entity,
     viewer: EndpointId,
     entries: &[JoinedZoneTarget],
     names: &HashMap<EndpointId, (String, bool)>,
-    snapshots: &HashMap<ZoneTarget, ZoneSharedSnapshot>,
     icons: &SvgIconsArc,
 ) {
-    let existing: Vec<_> = world
-        .query::<(Entity, &ChildOf, &QuickCardIdentity)>()
-        .iter(world)
-        .filter(|(_, parent, _)| parent.parent() == section)
-        .map(|(entity, _, key)| (entity, key.0.clone(), key.1))
-        .collect();
-    for (entity, target, membership) in &existing {
-        if !entries
-            .iter()
-            .any(|entry| &entry.target == target && entry.membership_id == *membership)
-        {
-            super::super::zone_popup::surface::retire_subtree(world, *entity);
-            continue;
-        }
-        if let Some(snapshot) = snapshots.get(target) {
-            super::super::zone_popup::refresh_remote_quick_card(world, *entity, snapshot);
-        }
-    }
+    let mut existing = retained::by_key(world, section, |card: &super::super::zone_popup::RemoteQuickCard| {
+        (card.target.clone(), card.membership_id)
+    });
+    let mut ordered = Vec::with_capacity(entries.len());
     let i18n = world.resource::<I18n>().clone();
     for entry in entries {
-        if existing
-            .iter()
-            .any(|(_, target, membership)| target == &entry.target && *membership == entry.membership_id)
-        {
+        let snapshot = world
+            .get_resource::<crate::ui::player_state_cache::PlayerStateCache>()
+            .and_then(|cache| cache.observed_snapshot_after(&entry.target, None));
+        if let Some(entity) = existing.remove(&(entry.target.clone(), entry.membership_id)) {
+            if snapshot.is_some() {
+                super::super::zone_popup::patch_remote_quick_card(world, entity);
+            }
+            ordered.push(entity);
             continue;
         }
-        let (host, _) = names.get(&entry.target.host_endpoint_id).cloned().unwrap_or_else(|| {
-            (
-                peer_display_name(None, &entry.target.host_endpoint_id.to_string()),
-                false,
-            )
-        });
+        let (host, _) = joined_host_label(entry, names);
         let entity = match world.spawn_scene(super::super::zone_popup::native::remote(
             viewer,
             entry.target.clone(),
             entry.membership_id,
             entry.name.clone(),
             host,
-            snapshots.get(&entry.target).cloned(),
+            snapshot.cloned(),
             icons.clone(),
             i18n.clone(),
         )) {
@@ -719,11 +688,14 @@ pub(super) fn reconcile_quick(
                 continue;
             }
         };
-        world.entity_mut(entity).insert((
-            QuickCardIdentity(entry.target.clone(), entry.membership_id),
-            ChildOf(section),
-        ));
+        ordered.push(entity);
     }
+    retained::sync_with(
+        world,
+        section,
+        &ordered,
+        super::super::zone_popup::surface::prepare_subtree_removal,
+    );
 }
 
 #[cfg(test)]
@@ -796,7 +768,7 @@ mod tests {
         streamed.snapshot_revision = 2;
         streamed.name = "Room".into();
         streamed.devices = vec!["intermediate-output".into()];
-        apply_read(world, &entry, Some(&streamed), read_start, &i18n);
+        apply_read(world, &entry, Arc::new(streamed.clone()), read_start, &i18n);
         assert_eq!(world.get::<Text>(title).unwrap().0, "Studio");
         assert_eq!(
             world
@@ -829,7 +801,7 @@ mod tests {
                 super::super::super::zone_popup::RemoteQuickUnavailable,
             ))
             .id();
-        apply_read(world, &entry, Some(&streamed), read_start, &i18n);
+        apply_read(world, &entry, Arc::new(streamed.clone()), read_start, &i18n);
         assert!(
             world
                 .get::<super::super::super::zone_popup::RemoteQuickCard>(quick)
@@ -848,7 +820,7 @@ mod tests {
                 .resource_mut::<crate::ui::player_state_cache::PlayerStateCache>()
                 .begin_shared_observation(&target, 2)
         );
-        apply_read(world, &entry, Some(&streamed), read_start, &i18n);
+        apply_read(world, &entry, Arc::new(streamed.clone()), read_start, &i18n);
         assert!(
             world
                 .get::<super::super::super::zone_popup::RemoteQuickUnavailable>(quick)
@@ -859,7 +831,7 @@ mod tests {
             .resource::<crate::ui::player_state_cache::PlayerStateCache>()
             .view_read_start(&target);
         streamed.name = "Listening room".into();
-        apply_read(world, &entry, Some(&streamed), new_read, &i18n);
+        apply_read(world, &entry, Arc::new(streamed.clone()), new_read, &i18n);
         assert_eq!(world.get::<Text>(title).unwrap().0, "Listening room");
         assert!(
             world

@@ -782,6 +782,7 @@ mod tests {
                 .save_zone_config(lianyin_share::structs::player_state::ZoneConfig {
                     mixing: Default::default(),
                     output_levels: Default::default(),
+                    output_channels: Default::default(),
                     output_device_names: Default::default(),
                     id: zone_id.into(),
                     name: zone_id.into(),

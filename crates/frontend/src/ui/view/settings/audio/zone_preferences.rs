@@ -22,7 +22,7 @@ use crate::{
     ui::player_state_cache::PlayerStateCache,
 };
 
-pub(super) async fn save_zone_preference(
+pub(crate) async fn save_zone_preference(
     ivk: &impl InvokeSenderTrait,
     zone_id: ZoneId,
     preference: ZonePreference,
@@ -72,17 +72,26 @@ impl PreferenceField {
         }
     }
 
-    fn choices(self) -> &'static [ZonePreference] {
+    fn choices(self, i18n: &I18n) -> Vec<(ZonePreference, String)> {
         use ZonePreference::{Source, Transport};
         match self {
-            Self::Source => &[
-                Source(ZoneSourcePreference::HostLocalFirst),
-                Source(ZoneSourcePreference::QualityFirst),
+            Self::Source => vec![
+                (
+                    Source(ZoneSourcePreference::HostLocalFirst),
+                    i18n.t("settings-audio-zone-source-local"),
+                ),
+                (
+                    Source(ZoneSourcePreference::QualityFirst),
+                    i18n.t("settings-audio-zone-source-quality"),
+                ),
             ],
-            Self::Transport => &[
-                Transport(ZoneTransportPreference::Raw),
-                Transport(ZoneTransportPreference::Pcm),
-                Transport(ZoneTransportPreference::Opus),
+            Self::Transport => vec![
+                (
+                    Transport(ZoneTransportPreference::Raw),
+                    i18n.t("settings-audio-zone-transport-raw"),
+                ),
+                (Transport(ZoneTransportPreference::Pcm), "PCM".into()),
+                (Transport(ZoneTransportPreference::Opus), "Opus".into()),
             ],
         }
     }
@@ -114,88 +123,7 @@ pub(in crate::ui::view::settings) struct Choice {
 pub(in crate::ui::view::settings) struct Status(Entity);
 
 #[derive(Component)]
-pub(in crate::ui::view::settings) struct ProfileText(Entity, Option<usize>, Option<&'static str>);
-
-#[derive(Component)]
-pub(in crate::ui::view::settings) struct ProfileBar(Entity, usize, u8);
-
-fn profile(preference: ZoneTransportPreference) -> (&'static str, [(u8, u8); 3]) {
-    match preference {
-        ZoneTransportPreference::Raw => ("settings-audio-transport-note-raw", [(2, 3), (1, 1), (1, 2)]),
-        ZoneTransportPreference::Pcm => ("settings-audio-transport-note-pcm", [(3, 3), (2, 2), (2, 2)]),
-        ZoneTransportPreference::Opus => ("settings-audio-transport-note-opus", [(1, 1), (2, 3), (2, 3)]),
-    }
-}
-
-fn cost_key(range: (u8, u8)) -> &'static str {
-    match range {
-        (1, 1) => "settings-audio-transport-low",
-        (1, 2) => "settings-audio-transport-low-medium",
-        (2, 2) => "settings-audio-transport-medium",
-        (2, 3) => "settings-audio-transport-medium-high",
-        _ => "settings-audio-transport-high",
-    }
-}
-
-fn spawn_profile(rows: &mut RelatedSpawner<ChildOf>, i18n: &I18n) {
-    let pane = rows.target_entity();
-    rows.spawn((
-        ProfileText(pane, None, None),
-        Text::default(),
-        ClassList::new("zone-mode-note"),
-    ));
-    rows.spawn((
-        Text::new(i18n.t("settings-audio-transport-costs")),
-        ClassList::new("zone-mode-cost-heading"),
-    ));
-    let costs = rows.spawn((Node::default(), ClassList::new("zone-mode-costs"))).id();
-    let world = rows.world_mut();
-    for (index, key) in [
-        "settings-audio-transport-network",
-        "settings-audio-transport-compute",
-        "settings-audio-transport-power",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let metric = world
-            .spawn((Node::default(), ClassList::new("zone-mode-metric"), ChildOf(costs)))
-            .id();
-        world.spawn((
-            Text::new(i18n.t(key)),
-            ClassList::new("zone-detail-muted"),
-            ChildOf(metric),
-        ));
-        world.spawn((
-            ProfileText(pane, Some(index), None),
-            Text::default(),
-            ClassList::new("zone-mode-cost-value"),
-            ChildOf(metric),
-        ));
-        let scale = world
-            .spawn((Node::default(), ClassList::new("zone-mode-scale"), ChildOf(metric)))
-            .id();
-        for level in 1..=3 {
-            world.spawn((
-                Node::default(),
-                ProfileBar(pane, index, level),
-                ClassList::new("zone-mode-step"),
-                ChildOf(scale),
-            ));
-        }
-    }
-}
-
-fn label(i18n: &I18n, preference: ZonePreference) -> String {
-    use ZonePreference::{Source, Transport};
-    match preference {
-        Source(ZoneSourcePreference::HostLocalFirst) => i18n.t("settings-audio-zone-source-local"),
-        Source(ZoneSourcePreference::QualityFirst) => i18n.t("settings-audio-zone-source-quality"),
-        Transport(ZoneTransportPreference::Raw) => i18n.t("settings-audio-zone-transport-raw"),
-        Transport(ZoneTransportPreference::Pcm) => "PCM".into(),
-        Transport(ZoneTransportPreference::Opus) => "Opus".into(),
-    }
-}
+pub(in crate::ui::view::settings) struct TransportNote(Entity, Option<ZoneTransportPreference>);
 
 pub(crate) fn zone_preference_pane(zone_id: ZoneId, field: PreferenceField, i18n: I18n) -> impl Bundle {
     (
@@ -224,8 +152,7 @@ pub(crate) fn zone_preference_pane(zone_id: ZoneId, field: PreferenceField, i18n
                     return;
                 }
             };
-            for &preference in field.choices() {
-                let label = label(&i18n, preference);
+            for (preference, label) in field.choices(&i18n) {
                 let mark = icons.as_ref().map(|icons| {
                     let icon = icons.check();
                     bsn! { @ds::svg_icon(icon) ClassList::new("zone-mode-check") }
@@ -241,7 +168,11 @@ pub(crate) fn zone_preference_pane(zone_id: ZoneId, field: PreferenceField, i18n
                 }
             }
             if field == PreferenceField::Transport {
-                spawn_profile(rows, &i18n);
+                rows.spawn((
+                    TransportNote(pane, None),
+                    Text::default(),
+                    ClassList::new("zone-mode-note"),
+                ));
             }
             rows.spawn((
                 Status(pane),
@@ -271,7 +202,7 @@ pub(crate) fn sync_preference_view(
         return;
     };
     let mut pane = world.get_mut::<PreferencePane>(entity).unwrap();
-    if (pane.read_only, pane.remote, pane.fallback) != (read_only, remote, fallback) {
+    if (pane.read_only, pane.remote, &pane.fallback) != (read_only, remote, &fallback) {
         pane.read_only = read_only;
         pane.remote = remote;
         pane.fallback = fallback;
@@ -289,7 +220,7 @@ impl PreferencePane {
         {
             return Some(self.key.field.read(snapshot));
         }
-        self.fallback
+        self.fallback.clone()
     }
 }
 
@@ -303,14 +234,20 @@ fn on_choice(
 ) {
     let Ok(choice) = choices.get(event.value) else { return };
     let Ok(pane) = panes.get(choice.pane) else { return };
-    let preference = choice.preference;
-    if pane.disabled(&requests) || pane.selected(cache.as_deref()) == Some(preference) {
+    let preference = choice.preference.clone();
+    if pane.disabled(&requests) || pane.selected(cache.as_deref()).as_ref() == Some(&preference) {
         return;
     }
     let key = pane.key.clone();
     let zone_id = key.zone.clone();
     let id = Uuid::now_v7();
-    requests.0.insert(key.clone(), Request::Pending { id, preference });
+    requests.0.insert(
+        key.clone(),
+        Request::Pending {
+            id,
+            preference: preference.clone(),
+        },
+    );
     commands.trigger(AsyncTask::spawn(async move |ivk| {
         let outcome = save_zone_preference(&ivk, zone_id.clone(), preference).await;
         let (feedback, mut snapshot) = match outcome {
@@ -383,8 +320,7 @@ pub(in crate::ui::view::settings) fn sync_preference_panes(
     groups: Query<(Entity, &PreferenceGroup, Has<InteractionDisabled>)>,
     buttons: Query<(Entity, &Choice, Has<Checked>, Has<InteractionDisabled>)>,
     mut statuses: Query<(&Status, &mut Text, &mut Node, &mut ClassList)>,
-    mut profile_texts: Query<(&mut ProfileText, &mut Text), Without<Status>>,
-    mut bars: Query<(&ProfileBar, &mut ClassList), Without<Status>>,
+    mut notes: Query<(&mut TransportNote, &mut Text), Without<Status>>,
 ) {
     if panes.is_empty()
         || (!requests.is_changed()
@@ -410,18 +346,14 @@ pub(in crate::ui::view::settings) fn sync_preference_panes(
             && !pane.read_only
             && let Some(Request::Pending { preference, .. }) = requests.0.get(&pane.key)
         {
-            Some(*preference)
+            Some(preference.clone())
         } else {
             pane.selected(cache.as_deref())
         }
     };
-    let transport = |pane: &PreferencePane| match selection(pane) {
-        Some(ZonePreference::Transport(mode)) => Some(mode),
-        _ => None,
-    };
     for (entity, choice, checked, disabled) in &buttons {
         let Ok(pane) = panes.get(choice.pane) else { continue };
-        let selected = selection(pane) == Some(choice.preference);
+        let selected = selection(pane).as_ref() == Some(&choice.preference);
         let mut button = commands.entity(entity);
         if checked != selected {
             if selected {
@@ -438,33 +370,20 @@ pub(in crate::ui::view::settings) fn sync_preference_panes(
             }
         }
     }
-    for (mut field, mut text) in &mut profile_texts {
-        let next = panes.get(field.0).ok().and_then(&transport).map(|mode| {
-            let (note, ranges) = profile(mode);
-            field.1.map_or(note, |index| cost_key(ranges[index]))
-        });
-        if field.2 != next || i18n.is_changed() {
-            if field.2 != next {
-                field.2 = next;
-            }
-            let label = next.map_or_else(String::new, |key| i18n.t(key));
-            if text.0 != label {
-                text.0 = label;
-            }
-        }
-    }
-    for (bar, mut classes) in &mut bars {
-        let (min, max) = panes
-            .get(bar.0)
-            .ok()
-            .and_then(&transport)
-            .map_or((0, 0), |mode| profile(mode).1[bar.1]);
-        for (class, active) in [("is-solid", bar.2 <= min), ("is-range", bar.2 > min && bar.2 <= max)] {
-            if active && !classes.contains(class) {
-                classes.add(class);
-            } else if !active && classes.contains(class) {
-                classes.remove(class);
-            }
+    for (mut note, mut text) in &mut notes {
+        let next = match panes.get(note.0).ok().and_then(&selection) {
+            Some(ZonePreference::Transport(mode)) => Some(mode),
+            _ => None,
+        };
+        if note.1 != next || i18n.is_changed() {
+            note.1 = next;
+            text.0 = next.map_or_else(String::new, |mode| {
+                i18n.t(match mode {
+                    ZoneTransportPreference::Raw => "settings-audio-transport-note-raw",
+                    ZoneTransportPreference::Pcm => "settings-audio-transport-note-pcm",
+                    ZoneTransportPreference::Opus => "settings-audio-transport-note-opus",
+                })
+            });
         }
     }
     for (status, mut text, mut node, mut classes) in &mut statuses {

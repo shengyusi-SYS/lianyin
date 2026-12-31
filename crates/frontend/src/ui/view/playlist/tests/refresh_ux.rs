@@ -59,7 +59,7 @@ async fn fail_window(app: &mut App, owner: Entity, requested_queue: &str) {
                     directory: lianyin_share::structs::zone_control::ZoneQueues {
                         target: target.clone(),
                         revision: directory.revision,
-                        queues: directory.queues.clone(),
+                        queues: directory.queues.to_vec(),
                     },
                     browse_queue_id: Some(requested_queue.into()),
                 }))

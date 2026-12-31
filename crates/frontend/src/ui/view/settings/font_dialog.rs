@@ -478,7 +478,6 @@ fn candidate_surface(label: String) -> impl Bundle {
                 font_size: bevy::text::FontSize::Px(14.0),
                 ..default()
             },
-            ui_widget::ThemedText
         )],
     )
 }

@@ -1,9 +1,9 @@
-#[cfg(target_os = "ios")]
-pub mod ios;
-// pub mod fingerprint;
+pub mod cue;
 pub mod direct_probe;
 pub mod directory_cover;
 pub mod file_identity;
+#[cfg(target_os = "ios")]
+pub mod ios;
 pub mod lyrics;
 pub mod metadata;
 pub mod system_volume;

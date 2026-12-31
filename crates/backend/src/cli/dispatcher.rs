@@ -379,7 +379,7 @@ fn service_status(phase: &CliPhase) -> Value {
     };
     let mut data = json!({
         "running": true, "ready": ready, "phase": name,
-        "protocol_version": crate::lifecycle::control_socket::CONTROL_PROTOCOL_VERSION,
+        "protocol_version": crate::lifecycle::CONTROL_PROTOCOL_VERSION,
     });
     if !next_action.is_empty() {
         data["next_action"] = next_action.into();

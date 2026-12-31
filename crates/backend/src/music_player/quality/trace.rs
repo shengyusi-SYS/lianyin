@@ -83,6 +83,96 @@ fn range_sample(range: &RangeQuality) {
 }
 
 #[cfg(not(feature = "local-preview"))]
+#[derive(Default)]
+struct ConnectionSpan {
+    last_path: Option<&'static str>,
+    last_age: Option<Duration>,
+    max_rtt: Option<Duration>,
+    lost_packets: Option<u64>,
+    observed: Duration,
+}
+
+#[cfg(not(feature = "local-preview"))]
+fn connection_span(
+    connection: Option<crate::audio_transfer::ConnectionKey>,
+    started: Instant,
+    finished: Instant,
+) -> ConnectionSpan {
+    let mut span = ConnectionSpan::default();
+    if let Some(key) = connection
+        && let Some(history) = HISTORY.try_lock()
+    {
+        for row in history.recent.iter().rev() {
+            let QualityEvent::Connection(window) = &row.event else {
+                continue;
+            };
+            if window.connection != key || row.at > finished {
+                continue;
+            }
+            // A short incident may fit between two samples. Report the age of
+            // the previous path, but only count fully covered traffic deltas.
+            if span.last_age.is_none() {
+                span.last_age = Some(finished.duration_since(row.at));
+                span.last_path = window.selected_path.map(|path| path.kind);
+            }
+            if row.at < started {
+                break;
+            }
+            span.max_rtt = span.max_rtt.max(window.selected_path.and_then(|path| path.rtt));
+            if let Some(start) = window.since.filter(|start| *start >= started)
+                && let Some(traffic) = window.traffic
+            {
+                span.observed += row.at.saturating_duration_since(start);
+                *span.lost_packets.get_or_insert(0) += traffic.lost_packets;
+            }
+        }
+    }
+    span
+}
+
+#[cfg(not(feature = "local-preview"))]
+fn delivery_window(transfer: &crate::audio_transfer::TransferObservation) {
+    let Some(block) = transfer.handoff else { return };
+    let lead_us = block.zone_us.map(|now| block.media_us.saturating_sub(now));
+    // Reporting threshold only. The callback owns every playout decision.
+    let interval = block.interval();
+    let delayed = lead_us.is_some_and(|lead| lead < 0) || interval >= Duration::from_millis(100);
+    if !delayed && !tracing::enabled!(target: TARGET, tracing::Level::TRACE) {
+        return;
+    }
+    let span = connection_span(transfer.connection, block.at - interval, block.at);
+    macro_rules! report {
+        ($level:ident) => {
+            tracing::$level!(
+                target: TARGET,
+                event = "audio_delivery_window",
+                request = %transfer.transfer_id,
+                ?transfer.side,
+                connection = transfer.connection.map(|key| key.observation_id),
+                path = span.last_path,
+                path_age = ?span.last_age,
+                connection_rtt = ?span.max_rtt,
+                connection_lost_packets = span.lost_packets,
+                connection_observed = ?span.observed,
+                block.media_us,
+                ?lead_us,
+                ?block.since_previous,
+                ?block.submit,
+                transfer.max_source_wait_ms,
+                transfer.max_consumer_gap_ms,
+                transfer.body_bytes,
+                transfer.outcome,
+            )
+        };
+    }
+    if delayed {
+        report!(debug);
+    } else {
+        report!(trace);
+    }
+}
+
+#[cfg(not(feature = "local-preview"))]
 pub(crate) fn overlay_reply(
     input: uuid::Uuid,
     started: Instant,
@@ -96,35 +186,7 @@ pub(crate) fn overlay_reply(
     // the sender's connection through the reply, including that final wait.
     let finished = Instant::now();
     let connection = binding.connection();
-    let mut latest = None;
-    let mut max_rtt = None;
-    let mut lost_packets = None;
-    let mut observed = Duration::ZERO;
-    if let Some(key) = connection
-        && let Some(history) = HISTORY.try_lock()
-    {
-        for row in history.recent.iter().rev() {
-            let QualityEvent::Connection(window) = &row.event else {
-                continue;
-            };
-            if window.connection != key || row.at > finished {
-                continue;
-            }
-            // Short clips may fit between two connection samples. Keep the
-            // last selection with its age, never an earlier traffic delta.
-            latest.get_or_insert((row.at, window.selected_path));
-            if row.at < started {
-                break;
-            }
-            max_rtt = max_rtt.max(window.selected_path.and_then(|path| path.rtt));
-            if let Some(start) = window.since.filter(|start| *start >= started)
-                && let Some(traffic) = window.traffic
-            {
-                observed += row.at.saturating_duration_since(start);
-                *lost_packets.get_or_insert(0_u64) += traffic.lost_packets;
-            }
-        }
-    }
+    let span = connection_span(connection, started, finished);
     tracing::debug!(
         target: TARGET,
         event = "audio_overlay_reply",
@@ -132,11 +194,11 @@ pub(crate) fn overlay_reply(
         success,
         elapsed_ms = finished.duration_since(started).as_millis() as u64,
         connection = connection.map(|key| key.observation_id),
-        last_path = latest.and_then(|(_, path)| path.map(|path| path.kind)),
-        path_sample_age_ms = latest.map(|(at, _)| finished.duration_since(at).as_millis() as u64),
-        ?max_rtt,
-        connection_observed_ms = observed.as_millis() as u64,
-        connection_lost_packets = lost_packets,
+        last_path = span.last_path,
+        path_sample_age_ms = span.last_age.map(|age| age.as_millis() as u64),
+        max_rtt = ?span.max_rtt,
+        connection_observed_ms = span.observed.as_millis() as u64,
+        connection_lost_packets = span.lost_packets,
     );
 }
 
@@ -169,6 +231,17 @@ pub(super) fn event(sample: &QualityEvent) {
             attempt = %binding.attempt_id,
             stream = %stream.stream_id,
             stream.generation,
+        ),
+        #[cfg(not(feature = "local-preview"))]
+        QualityEvent::RequestBound(binding) if binding.stream.is_some() => tracing::debug!(
+            target: TARGET,
+            event = "audio_stream_connection",
+            request = %binding.id,
+            stream = ?binding.stream.map(|stream| stream.stream_id),
+            generation = ?binding.stream.map(|stream| stream.generation),
+            epoch = ?binding.stream.map(|stream| stream.participant_epoch),
+            connection = ?binding.observed.map(|connection| connection.observation_id),
+            ?binding.side,
         ),
         QualityEvent::InputBoundary {
             execution,
@@ -215,6 +288,8 @@ pub(super) fn event(sample: &QualityEvent) {
                 transfer.outcome,
             )
         }
+        #[cfg(not(feature = "local-preview"))]
+        QualityEvent::Transfer(transfer) if transfer.handoff.is_some() => delivery_window(transfer),
         _ if !tracing::enabled!(target: TARGET, tracing::Level::TRACE) => {}
         QualityEvent::FileOutput { binding, reader_id, .. } => tracing::trace!(
             target: TARGET,
@@ -240,16 +315,7 @@ pub(super) fn event(sample: &QualityEvent) {
             ended,
         ),
         QualityEvent::Range(range) => range_sample(range),
-        #[cfg(not(feature = "local-preview"))]
-        QualityEvent::RequestBound(binding) if binding.stream.is_some() => tracing::trace!(
-            target: TARGET,
-            event = "audio_stream_connection",
-            request = %binding.id,
-            stream = ?binding.stream.map(|stream| stream.stream_id),
-            generation = ?binding.stream.map(|stream| stream.generation),
-            connection = ?binding.observed.map(|connection| connection.observation_id),
-            ?binding.side,
-        ),
+
         #[cfg(not(feature = "local-preview"))]
         QualityEvent::Transfer(transfer) if transfer.range.is_none() => tracing::trace!(
             target: TARGET,

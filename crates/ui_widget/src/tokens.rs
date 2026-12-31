@@ -223,63 +223,6 @@ tokens! {
     BUTTON_WARNING_BG_PRESSED = "pm.button.warning.bg.pressed";
 }
 
-// ─── Slider ───────────────────────────────────────────────────
-
-tokens! {
-    /// 滑块轨道背景（未填充区域）
-    SLIDER_TRACK = "pm.slider.track";
-    /// 滑块已填充部分（当前值左侧）
-    SLIDER_FILL = "pm.slider.fill";
-    /// 滑块已填充（禁用状态）
-    SLIDER_FILL_DISABLED = "pm.slider.fill.disabled";
-    /// 滑块拇指（拖动手柄）
-    SLIDER_THUMB = "pm.slider.thumb";
-    /// 滑块拇指（悬停状态）
-    SLIDER_THUMB_HOVER = "pm.slider.thumb.hover";
-    /// 滑块标签文本
-    SLIDER_TEXT = "pm.slider.text";
-    /// 滑块标签文本（禁用状态）
-    SLIDER_TEXT_DISABLED = "pm.slider.text.disabled";
-}
-
-// ─── Toggle Switch ────────────────────────────────────────────
-
-tokens! {
-    /// 开关轨道背景（关闭状态）
-    SWITCH_BG = "pm.switch.bg";
-    /// 开关轨道背景（打开状态）
-    SWITCH_BG_CHECKED = "pm.switch.bg.checked";
-    /// 开关轨道背景（禁用关闭）
-    SWITCH_BG_DISABLED = "pm.switch.bg.disabled";
-    /// 开关轨道背景（禁用打开）
-    SWITCH_BG_CHECKED_DISABLED = "pm.switch.bg.checked.disabled";
-    /// 开关轨道边框（正常）
-    SWITCH_BORDER = "pm.switch.border";
-    /// 开关轨道边框（悬停）
-    SWITCH_BORDER_HOVER = "pm.switch.border.hover";
-    /// 开关轨道边框（禁用）
-    SWITCH_BORDER_DISABLED = "pm.switch.border.disabled";
-    /// 开关滑块（圆形按钮）
-    SWITCH_SLIDE = "pm.switch.slide";
-    /// 开关滑块（禁用状态）
-    SWITCH_SLIDE_DISABLED = "pm.switch.slide.disabled";
-}
-
-// ─── Tab Bar ──────────────────────────────────────────────────
-
-tokens! {
-    /// Tab 默认背景（未选中）
-    TAB_BG = "pm.tab.bg";
-    /// Tab 选中背景
-    TAB_BG_ACTIVE = "pm.tab.bg.active";
-    /// Tab 悬停背景
-    TAB_BG_HOVER = "pm.tab.bg.hover";
-    /// Tab 默认文本（未选中）
-    TAB_TEXT = "pm.tab.text";
-    /// Tab 选中文本
-    TAB_TEXT_ACTIVE = "pm.tab.text.active";
-}
-
 // ─── Dialog ───────────────────────────────────────────────────
 
 tokens! {
@@ -289,80 +232,6 @@ tokens! {
     DIALOG_BG = "pm.dialog.bg";
     /// 对话框面板边框
     DIALOG_BORDER = "pm.dialog.border";
-}
-
-// ─── Checkbox ─────────────────────────────────────────────────
-
-tokens! {
-    /// 复选框背景（未选中）
-    CHECKBOX_BG = "pm.checkbox.bg";
-    /// 复选框背景（选中）
-    CHECKBOX_BG_CHECKED = "pm.checkbox.bg.checked";
-    /// 复选框背景（禁用未选中）
-    CHECKBOX_BG_DISABLED = "pm.checkbox.bg.disabled";
-    /// 复选框背景（禁用已选中）
-    CHECKBOX_BG_CHECKED_DISABLED = "pm.checkbox.bg.checked.disabled";
-    /// 复选框边框（正常）
-    CHECKBOX_BORDER = "pm.checkbox.border";
-    /// 复选框边框（悬停）
-    CHECKBOX_BORDER_HOVER = "pm.checkbox.border.hover";
-    /// 复选框边框（禁用）
-    CHECKBOX_BORDER_DISABLED = "pm.checkbox.border.disabled";
-    /// 复选框勾选标记
-    CHECKBOX_MARK = "pm.checkbox.mark";
-    /// 复选框勾选标记（禁用）
-    CHECKBOX_MARK_DISABLED = "pm.checkbox.mark.disabled";
-    /// 复选框标签文本
-    CHECKBOX_TEXT = "pm.checkbox.text";
-    /// 复选框标签文本（禁用）
-    CHECKBOX_TEXT_DISABLED = "pm.checkbox.text.disabled";
-}
-
-// ─── Radio ────────────────────────────────────────────────────
-
-tokens! {
-    /// 单选框圆圈边框（正常）
-    RADIO_BORDER = "pm.radio.border";
-    /// 单选框圆圈边框（悬停）
-    RADIO_BORDER_HOVER = "pm.radio.border.hover";
-    /// 单选框圆圈边框（禁用）
-    RADIO_BORDER_DISABLED = "pm.radio.border.disabled";
-    /// 单选框选中圆点标记
-    RADIO_MARK = "pm.radio.mark";
-    /// 单选框选中圆点标记（禁用）
-    RADIO_MARK_DISABLED = "pm.radio.mark.disabled";
-    /// 单选框标签文本
-    RADIO_TEXT = "pm.radio.text";
-    /// 单选框标签文本（禁用）
-    RADIO_TEXT_DISABLED = "pm.radio.text.disabled";
-}
-
-// ─── TextInput ────────────────────────────────────────────────
-
-tokens! {
-    /// 输入框背景
-    INPUT_BG = "pm.input.bg";
-    /// 输入框边框（正常）
-    INPUT_BORDER = "pm.input.border";
-    /// 输入框边框（聚焦）
-    INPUT_BORDER_FOCUS = "pm.input.border.focus";
-    /// 输入框文字
-    INPUT_TEXT = "pm.input.text";
-    /// 输入框占位符文字
-    INPUT_PLACEHOLDER = "pm.input.placeholder";
-    /// 输入框光标颜色
-    INPUT_CURSOR = "pm.input.cursor";
-}
-
-// ─── Collapsible ──────────────────────────────────────────────
-
-tokens! {
-    /// 折叠面板标题文本
-    COLLAPSIBLE_TITLE = "pm.collapsible.title";
-    /// 折叠面板展开/收起图标
-    COLLAPSIBLE_ICON = "pm.collapsible.icon";
-    /// 折叠面板条目数量标签
-    COLLAPSIBLE_COUNT = "pm.collapsible.count";
 }
 
 // ─── Breadcrumbs ──────────────────────────────────────────────
@@ -435,60 +304,6 @@ tokens! {
     TOOLTIP_TEXT = "pm.tooltip.text";
 }
 
-// ─── Toast ────────────────────────────────────────────────────
-
-tokens! {
-    /// 通知浮层背景
-    TOAST_SURFACE = "pm.toast.surface";
-    /// 通知状态图标底座
-    TOAST_ICON_SURFACE = "pm.toast.icon.surface";
-    /// 通知浮层边框
-    TOAST_BORDER = "pm.toast.border";
-    /// 通知浮层正文
-    TOAST_FOREGROUND = "pm.toast.foreground";
-    /// 消息提示背景（Info 蓝）
-    TOAST_BG_INFO = "pm.toast.bg.info";
-    /// 消息提示背景（Success 绿）
-    TOAST_BG_SUCCESS = "pm.toast.bg.success";
-    /// 消息提示背景（Warning 黄）
-    TOAST_BG_WARNING = "pm.toast.bg.warning";
-    /// 消息提示背景（Danger 红）
-    TOAST_BG_DANGER = "pm.toast.bg.danger";
-    /// 消息提示文字（有色背景上的白字）
-    TOAST_TEXT = "pm.toast.text";
-    /// 消息提示文字（Warning 变体，深色以保证对比度）
-    TOAST_TEXT_WARNING = "pm.toast.text.warning";
-}
-
-// ─── Select ───────────────────────────────────────────────────
-
-tokens! {
-    /// 选择框背景
-    SELECT_BG = "pm.select.bg";
-    /// 选择框边框（正常）
-    SELECT_BORDER = "pm.select.border";
-    /// 选择框边框（悬停）
-    SELECT_BORDER_HOVER = "pm.select.border.hover";
-    /// 选择框边框（禁用）
-    SELECT_BORDER_DISABLED = "pm.select.border.disabled";
-    /// 选择框已选文字
-    SELECT_TEXT = "pm.select.text";
-    /// 选择框占位符文字
-    SELECT_PLACEHOLDER = "pm.select.placeholder";
-    /// 选择框下拉箭头图标
-    SELECT_ARROW = "pm.select.arrow";
-    /// 下拉列表面板背景
-    SELECT_DROPDOWN_BG = "pm.select.dropdown.bg";
-    /// 下拉列表面板边框
-    SELECT_DROPDOWN_BORDER = "pm.select.dropdown.border";
-    /// 下拉列表条目文字（默认）
-    SELECT_ITEM_TEXT = "pm.select.item.text";
-    /// 下拉列表条目文字（选中/悬停）
-    SELECT_ITEM_TEXT_ACTIVE = "pm.select.item.text.active";
-    /// 下拉列表条目背景（选中/悬停）
-    SELECT_ITEM_BG_ACTIVE = "pm.select.item.bg.active";
-}
-
 // ─── Elevation（阴影层级） ────────────────────────────────────
 
 tokens! {
@@ -496,10 +311,8 @@ tokens! {
     SHADOW_COLOR = "pm.shadow.color";
 }
 
-// ─── Zone、输出与元数据待办：显式使用的局部表面 ───────────────
+// ─── 区域与输出的局部配色 ───────────────
 tokens! {
-    /// 页面背景。
-    ZONE_BG = "pm.zone.bg";
     /// 卡片与浮层底色。
     ZONE_SURFACE = "pm.zone.surface";
     /// 轻分组与中性悬停。
@@ -514,113 +327,12 @@ tokens! {
     ZONE_BORDER = "pm.zone.border";
     /// 强调色。
     ZONE_ACCENT = "pm.zone.accent";
-    /// 强调色悬停与按下。
-    ZONE_ACCENT_HOVER = "pm.zone.accent_hover";
     /// 强调浅底。
     ZONE_ACCENT_SOFT = "pm.zone.accent_soft";
     /// 成功状态。
     ZONE_SUCCESS = "pm.zone.success";
     /// 警告状态。
     ZONE_WARNING = "pm.zone.warning";
-    /// 警告浅底。
-    ZONE_WARNING_BG = "pm.zone.warning_bg";
     /// 危险状态。
     ZONE_DANGER = "pm.zone.danger";
-    /// 强调实色上的文字。
-    ZONE_ON_ACCENT = "pm.zone.on_accent";
-    /// 浮层遮罩。
-    ZONE_OVERLAY = "pm.zone.overlay";
-    /// 禁用控件的强调填充。
-    ZONE_ACCENT_DISABLED = "pm.zone.accent.disabled";
-    /// 禁用控件的文字与边框。
-    ZONE_DISABLED_TEXT = "pm.zone.disabled.text";
-    /// 禁用实色按钮上的文字。
-    ZONE_DISABLED_ON_ACCENT = "pm.zone.disabled.on_accent";
-}
-
-/// 控件局部配色；由支持的按钮、滑块、复选框、开关及 Tab 栏读取，不跨控件传播。
-///
-/// 创建时放在控件根；运行时用 `Default` / `Zone` 替换值切换配色，勿移除组件。
-/// 业务状态与交互仍由原控件持有。Zone 用于区域、输出与元数据待办表面。
-#[derive(bevy::prelude::Component, Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ControlPalette {
-    #[default]
-    Default,
-    Zone,
-}
-
-impl ControlPalette {
-    pub(crate) fn map(self, token: ThemeToken) -> ThemeToken {
-        if self == Self::Default {
-            return token;
-        }
-        // Preserve the existing state selection; only substitute palette roles.
-        let mappings = [
-            (TEXT_PRIMARY, ZONE_TEXT),
-            (TEXT_SECONDARY, ZONE_SECONDARY),
-            (BUTTON_DEFAULT_TEXT, ZONE_SECONDARY),
-            (BUTTON_DEFAULT_BG, ZONE_SURFACE),
-            (BG_TERTIARY, ZONE_SOFT),
-            (SURFACE_SOFT, ZONE_SOFT),
-            (SURFACE_HOVER, ZONE_SOFT),
-            (BORDER, ZONE_BORDER),
-            (ACCENT, ZONE_ACCENT),
-            (ACCENT_DIM, ZONE_ACCENT_SOFT),
-            (ACCENT_ACTIVE, ZONE_ACCENT_SOFT),
-            (BUTTON_ACCENT_TEXT, ZONE_ACCENT),
-            (BUTTON_PRIMARY_BG, ZONE_ACCENT),
-            (BUTTON_PRIMARY_BG_HOVER, ZONE_ACCENT_HOVER),
-            (BUTTON_PRIMARY_BG_PRESSED, ZONE_ACCENT_HOVER),
-            (BUTTON_PRIMARY_TEXT, ZONE_ON_ACCENT),
-            (TEXT_ON_ACCENT, ZONE_ON_ACCENT),
-            (BUTTON_PRIMARY_BG_DISABLED, ZONE_ACCENT_DISABLED),
-            (BUTTON_DISABLED_BG, ZONE_SOFT),
-            (BUTTON_DISABLED_TEXT, ZONE_DISABLED_TEXT),
-            (BUTTON_DISABLED_TEXT_ON_COLOR, ZONE_DISABLED_ON_ACCENT),
-            (BUTTON_DANGER_TEXT, ZONE_DANGER),
-            (COLOR_DANGER, ZONE_DANGER),
-            (COLOR_DANGER_DIM, ZONE_SOFT),
-            (BUTTON_DANGER_BG_HOVER, ZONE_DANGER),
-            (BUTTON_DANGER_BG_PRESSED, ZONE_DANGER),
-            (BUTTON_SUCCESS_TEXT, ZONE_SUCCESS),
-            (COLOR_SUCCESS, ZONE_SUCCESS),
-            (COLOR_SUCCESS_DIM, ZONE_SOFT),
-            (BUTTON_SUCCESS_BG_HOVER, ZONE_SUCCESS),
-            (BUTTON_SUCCESS_BG_PRESSED, ZONE_SUCCESS),
-            (COLOR_INFO, ZONE_ACCENT),
-            (COLOR_INFO_DIM, ZONE_ACCENT_SOFT),
-            (BUTTON_INFO_BG_HOVER, ZONE_ACCENT_HOVER),
-            (BUTTON_INFO_BG_PRESSED, ZONE_ACCENT_HOVER),
-            (BUTTON_WARNING_TEXT, ZONE_WARNING),
-            (COLOR_WARNING, ZONE_WARNING),
-            (COLOR_WARNING_DIM, ZONE_WARNING_BG),
-            (BUTTON_WARNING_BG_HOVER, ZONE_WARNING),
-            (BUTTON_WARNING_BG_PRESSED, ZONE_WARNING),
-            (TAB_BG, BG_TRANSPARENT),
-            (TAB_BG_ACTIVE, ZONE_SOFT),
-            (TAB_BG_HOVER, ZONE_SOFT),
-            (TAB_TEXT, ZONE_SECONDARY),
-            (TAB_TEXT_ACTIVE, ZONE_TEXT),
-            (SLIDER_TRACK, ZONE_BORDER),
-            (SLIDER_FILL, ZONE_ACCENT),
-            (SLIDER_FILL_DISABLED, ZONE_ACCENT_DISABLED),
-            (SLIDER_THUMB, ZONE_ACCENT),
-            (SLIDER_THUMB_HOVER, ZONE_ACCENT),
-            (CHECKBOX_BG, ZONE_SURFACE),
-            (CHECKBOX_BG_CHECKED, ZONE_ACCENT),
-            (CHECKBOX_BG_DISABLED, ZONE_SOFT),
-            (CHECKBOX_BG_CHECKED_DISABLED, ZONE_ACCENT_DISABLED),
-            (CHECKBOX_BORDER, ZONE_BORDER),
-            (CHECKBOX_BORDER_HOVER, ZONE_ACCENT),
-            (CHECKBOX_BORDER_DISABLED, ZONE_DISABLED_TEXT),
-            (CHECKBOX_MARK, ZONE_ON_ACCENT),
-            (CHECKBOX_MARK_DISABLED, ZONE_DISABLED_ON_ACCENT),
-            (CHECKBOX_TEXT, ZONE_TEXT),
-            (CHECKBOX_TEXT_DISABLED, ZONE_DISABLED_TEXT),
-        ];
-        mappings
-            .into_iter()
-            .find_map(|(from, to)| (token == from).then_some(to))
-            .unwrap_or(token)
-    }
 }

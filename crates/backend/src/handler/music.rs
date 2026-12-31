@@ -1208,18 +1208,6 @@ impl Handler {
                 if !visible_tracks.is_empty() && !include_children && matches!(play_scope, LibraryPlayScope::Directory)
                 {
                     self.localize_tracks(Some(endpoint_id), visible_tracks).await?
-                } else if let Some(queue) = self
-                    .db
-                    .find_queue_by_source(&SourceType::RemoteLibraryWorkspaceSnapshot, &source_filter)?
-                {
-                    self.db
-                        .read_list_submission_entries(&queue.id)?
-                        .into_iter()
-                        .map(|(_, e)| CatalogTrackRef {
-                            music_id: e.music_id,
-                            member_id: e.local_member_id,
-                        })
-                        .collect()
                 } else {
                     self.fetch_remote_library_tracks(endpoint_id, library_id, *include_children, sort)
                         .await?

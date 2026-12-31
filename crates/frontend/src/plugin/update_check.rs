@@ -10,10 +10,10 @@ use bevy::{
 };
 use fluent_bundle::FluentArgs;
 use lianyin_share::structs::invoke::{InvokeSenderTrait, SetUpdateCheckEnabledInvoke};
-use ui_widget::controls::toast::{ShowToast, ToastContainer, ToastLevel, toast_item_bundle};
+use ui_widget::controls::toast::{ShowToast, ToastContainer, ToastLevel, toast_with_action};
 use ui_widget::{TapActivate, design_system as ds};
 
-use super::{AsyncTask, DeferredTask};
+use super::AsyncTask;
 use crate::{i18n::I18n, lifecycle::GuiLifecycleState};
 
 #[derive(Debug, Deserialize)]
@@ -218,74 +218,43 @@ fn finish_check(world: &mut World, generation: u64, release: Option<Release>) {
     args.set("version", release.version);
     let message = i18n.t_args("settings-update-available", &args);
     let download = i18n.t("settings-update-download");
-    let close = i18n.t("settings-update-dismiss");
-    let notification = world
-        .spawn((
-            toast_item_bundle(&message, &ToastLevel::Info, 0),
-            UpdateNotification,
-            ChildOf(container),
-            crate::ui::layout::OrdinarySkinScope,
-        ))
-        .id();
-    world.entity_mut(notification).with_children(|parent| {
-        parent.spawn((
-            Node {
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(4.0),
-                column_gap: Val::Px(4.0),
-                flex_shrink: 0.0,
-                ..default()
-            },
-            children![
-                (
-                    ds::labelled_button(download, ds::ButtonKind::Primary, None),
-                    observe(
-                        move |event: On<TapActivate>,
-                              disabled: Query<(), With<InteractionDisabled>>,
-                              mut commands: Commands| {
-                            let button = event.entity;
-                            if disabled.contains(button) {
-                                return;
-                            }
-                            commands.entity(button).insert(InteractionDisabled);
-                            let url = release.url.clone();
-                            commands.trigger(AsyncTask::spawn(async move |_| {
-                                let result = crate::ui::view::privacy_policy::open_public_page(&url);
-                                let mut queue = CommandQueue::default();
-                                queue.push(move |world: &mut World| {
-                                    if result.is_err() {
-                                        let message = world.resource::<I18n>().t("settings-about-legal-open-failed");
-                                        world.trigger(ShowToast::warning(message));
-                                        if let Ok(mut entity) = world.get_entity_mut(button) {
-                                            entity.remove::<InteractionDisabled>();
-                                        }
-                                    } else if world.get_entity(notification).is_ok() {
-                                        dismiss_notification(notification, &mut world.commands());
-                                    }
-                                });
-                                Ok(queue)
-                            }));
+    world.spawn((
+        toast_with_action(&message, &ToastLevel::Info, 0, move |row, notification| {
+            row.spawn((
+                ds::labelled_button(download, ds::ButtonKind::Primary, None),
+                observe(
+                    move |event: On<TapActivate>,
+                          disabled: Query<(), With<InteractionDisabled>>,
+                          mut commands: Commands| {
+                        let button = event.entity;
+                        if disabled.contains(button) {
+                            return;
                         }
-                    )
+                        commands.entity(button).insert(InteractionDisabled);
+                        let url = release.url.clone();
+                        commands.trigger(AsyncTask::spawn(async move |_| {
+                            let result = crate::ui::view::privacy_policy::open_public_page(&url);
+                            let mut queue = CommandQueue::default();
+                            queue.push(move |world: &mut World| {
+                                if result.is_err() {
+                                    let message = world.resource::<I18n>().t("settings-about-legal-open-failed");
+                                    world.trigger(ShowToast::warning(message));
+                                    if let Ok(mut entity) = world.get_entity_mut(button) {
+                                        entity.remove::<InteractionDisabled>();
+                                    }
+                                } else if let Ok(toast) = world.get_entity_mut(notification) {
+                                    toast.despawn();
+                                }
+                            });
+                            Ok(queue)
+                        }));
+                    },
                 ),
-                (
-                    ds::labelled_button(close, ds::ButtonKind::Ghost, None),
-                    observe(move |_: On<TapActivate>, mut commands: Commands| {
-                        dismiss_notification(notification, &mut commands);
-                    })
-                ),
-            ],
-        ));
-    });
-}
-
-fn dismiss_notification(entity: Entity, commands: &mut Commands) {
-    commands
-        .entity(entity)
-        .insert((Visibility::Hidden, InteractionDisabled));
-    commands.trigger(DeferredTask::next(move |commands| {
-        commands.entity(entity).try_despawn();
-    }));
+            ));
+        }),
+        UpdateNotification,
+        ChildOf(container),
+    ));
 }
 
 #[cfg(test)]
@@ -512,25 +481,21 @@ mod tests {
             .collect();
         assert!(labels.iter().any(|text| text.contains("0.10.0")));
         assert!(labels.iter().any(|text| text == "Download"));
-        assert!(labels.iter().any(|text| text == "Dismiss"));
         let dismiss = app
             .world_mut()
-            .query::<(&Text, &ChildOf)>()
-            .iter(app.world())
-            .find(|(text, _)| text.0 == "Dismiss")
-            .unwrap()
-            .1
-            .parent();
+            .query_filtered::<Entity, With<ui_widget::controls::toast::ToastCloseButton>>()
+            .single(app.world())
+            .unwrap();
         app.world_mut().trigger(TapActivate { entity: dismiss });
         app.world_mut().flush();
-        assert_eq!(app.world().get::<Visibility>(notification), Some(&Visibility::Hidden));
+        assert!(app.world().get_entity(notification).is_err());
         finish_check(app.world_mut(), 0, newer_release(FEED, "windows", "x86_64", "0.1.0"));
         assert_eq!(
             app.world_mut()
                 .query_filtered::<Entity, With<UpdateNotification>>()
                 .iter(app.world())
                 .count(),
-            1
+            0
         );
     }
 }

@@ -27,16 +27,10 @@ pub(crate) fn build(world: &mut World, parent: Entity, args: &PageArgs) -> Entit
             super::catalog_workspace(),
         ))
         .id();
-    let (scroll_style, _) = super::catalog_scroll_style();
     let scroll = world
         .spawn((
             ChildOf(page),
-            scroll_style,
-            crate::ui::viewport::ViewportWidthLayout(|node, width, size| {
-                let gutter = crate::ui::layout::ordinary_page_inset(width, size);
-                node.padding.left = px(gutter);
-                node.padding.right = px(gutter);
-            }),
+            super::catalog_scroll_style(),
             ui_widget::EnhancedScroll,
             crate::ui::layout::ShellScrollEnd(24.0),
         ))
@@ -46,7 +40,7 @@ pub(crate) fn build(world: &mut World, parent: Entity, args: &PageArgs) -> Entit
             ChildOf(scroll),
             ClassList::new("ordinary-song-detail-navigation"),
             Node::default(),
-            children![super::catalog_back(&i18n, &icons)],
+            children![super::super::catalog_header::back(&i18n, &icons)],
         ))
         .id();
     let body = world.spawn((ChildOf(scroll), Node::default())).id();

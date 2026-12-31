@@ -138,34 +138,6 @@ fn cli_ux_unavailable_suggests_service_status() {
 }
 
 #[test]
-fn agent_login_start_exposes_public_receipt_in_json() {
-    use lianyin_local_ipc::contract::CommercialCommand;
-    let data = json!({"attempt_id":"attempt-a", "user_code":"ABCD-EFGH", "verification_uri":"https://example.test/device", "verification_uri_complete":null, "expires_at":1234, "poll_interval_seconds":5});
-    let command = CliCommand::Commercial(CommercialCommand::LoginStart);
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    assert_eq!(
-        write_response(
-            &mut stdout,
-            &mut stderr,
-            &CliResponse::success("fixture", data.clone()),
-            true,
-            Some(&command),
-            &Context::default()
-        ),
-        0
-    );
-    let response: CliResponse = serde_json::from_slice(&stdout).unwrap();
-    assert_eq!(response.data.unwrap(), data);
-    assert!(stderr.is_empty());
-    let human = rendered(&command, data);
-    assert!(
-        human.contains("ABCD-EFGH") && human.contains("account login wait"),
-        "{human}"
-    );
-}
-
-#[test]
 fn cli_ux_invalid_output_keeps_the_requested_settings_in_selection_hint() {
     use lianyin_local_ipc::contract::OutputCommand;
     let command = CliCommand::Output(OutputCommand::SetDelay {
@@ -405,18 +377,20 @@ fn cli_ux_region_list_displays_output_names_and_unknown_ids() {
 
 #[test]
 fn cli_ux_detailed_status_distinguishes_audio_path_and_excluded_outputs() {
-    use lianyin_share::structs::player_state::{ExcludedDeviceInfo, ExclusionReason, PlayerState, ZoneSyncSnapshot};
-    let snapshot = ZoneSyncSnapshot {
+    use lianyin_share::structs::player_state::{
+        ExcludedDeviceInfo, ExclusionReason, OutputFeedback, PlayerState, PreciseSyncFailure, ZoneSyncSnapshot,
+    };
+    let mut snapshot = ZoneSyncSnapshot {
+        execution_active: true,
         participants: vec!["speaker-a".into()],
         excluded_devices: vec![
             ExcludedDeviceInfo {
                 device_id: "speaker-b".into(),
                 reason: ExclusionReason::Unavailable,
+                feedback: Some(OutputFeedback::HeadphonesDisconnected),
+                resume_version: None,
             },
-            ExcludedDeviceInfo {
-                device_id: "speaker-c".into(),
-                reason: ExclusionReason::PermissionRevoked,
-            },
+            ExcludedDeviceInfo::new("speaker-c".into(), ExclusionReason::PermissionRevoked),
         ],
         ..Default::default()
     };
@@ -429,18 +403,16 @@ fn cli_ux_detailed_status_distinguishes_audio_path_and_excluded_outputs() {
             "rate_hz":48000,"channels":2,"sample_format":"i16\u{1b}\n","resampled":true,"channel_conversion":false
         }}]
     });
-    let output = rendered_in(
-        &CliCommand::Playback(PlaybackCommand::Status { zone: None, host: None }),
-        data,
-        &Context {
-            details: true,
-            ..Default::default()
-        },
-    );
+    let command = CliCommand::Playback(PlaybackCommand::Status { zone: None, host: None });
+    let ctx = Context {
+        details: true,
+        ..Default::default()
+    };
+    let output = rendered_in(&command, data, &ctx);
     assert!(
         output
             .lines()
-            .any(|line| line.contains("speaker-b") && line.contains("unavailable")),
+            .any(|line| line.contains("speaker-b") && line.contains("headphones disconnected")),
         "{output}"
     );
     assert!(
@@ -454,6 +426,20 @@ fn cli_ux_detailed_status_distinguishes_audio_path_and_excluded_outputs() {
         output.contains("speaker-a · i16 · 48000 Hz · 2 ch · resampled"),
         "{output}"
     );
+
+    snapshot.sync_failure = Some(PreciseSyncFailure::TeardownUnproven);
+    snapshot.excluded_devices[1].feedback = Some(OutputFeedback::Recovering);
+    let failed = rendered_in(
+        &command,
+        json!({"player": PlayerState::default(), "sync": snapshot}),
+        &ctx,
+    );
+    assert!(failed.contains("output shutdown unconfirmed"), "{failed}");
+    assert!(
+        failed.contains("headphones disconnected, permission revoked"),
+        "{failed}"
+    );
+    assert!(failed.contains("Excluded: speaker-c · permission revoked"), "{failed}");
 }
 
 #[test]
@@ -515,6 +501,19 @@ fn cli_playback_volume_uses_the_gui_percentage_scale() {
 #[test]
 fn account_summary_uses_the_managers_next_action() {
     use lianyin_local_ipc::contract::CommercialCommand;
+    let signed_out = rendered(
+        &CliCommand::Commercial(CommercialCommand::Status),
+        json!({
+            "session": "signed_out", "access": "local_only", "tier": "none", "trial_expires_at": null,
+            "current_device_enabled": false, "device_quota": null,
+            "online_required_for_account_actions": false, "has_local_account_scope": false, "primary_action": "sign_in"
+        }),
+    );
+    assert!(
+        signed_out.contains("node discover") && signed_out.contains("account activate --via"),
+        "{signed_out}"
+    );
+    assert!(!signed_out.contains("account login"));
     let output = rendered(
         &CliCommand::Commercial(CommercialCommand::Status),
         json!({
@@ -1513,11 +1512,12 @@ fn cli_ux_zone_members_show_known_names_and_keep_ids_available() {
             playback_state: PlaybackState::Stopped,
             current_track: None,
             volume: 0.5,
-            devices: vec![],
+            devices: vec!["speaker".into()],
             output_device_names: Default::default(),
             sort_order: 0,
         },
         output_levels: Default::default(),
+        output_channels: serde_json::from_value(serde_json::json!({"speaker":{"1":["L","R"],"2":["FC"]}})).unwrap(),
         output_device_names: Default::default(),
         members: vec![
             ZoneClientMembership {
@@ -1540,6 +1540,10 @@ fn cli_ux_zone_members_show_known_names_and_keep_ids_available() {
     ctx.member_names.insert(known.to_string(), "Laptop".into());
     let result = serde_json::to_value(details).unwrap();
     let summary = rendered_in(&command, result.clone(), &ctx);
+    assert!(
+        summary.contains("speaker") && summary.contains("1 ← L + R") && summary.contains("2 ← FC"),
+        "{summary}"
+    );
     assert!(summary.contains("Laptop · read only"), "{summary}");
     assert!(!summary.contains(&membership.to_string()), "{summary}");
     assert!(summary.contains(&unknown.to_string()), "{summary}");

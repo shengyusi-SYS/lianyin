@@ -1,9 +1,27 @@
 use std::{
     fmt,
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
 pub type FrontendWakeCallback = Arc<dyn Fn() -> Result<(), String> + Send + Sync + 'static>;
+
+/// One activation from the OS. An empty request just brings the window forward.
+/// Mobile document providers can reject some items before we have local paths.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct ForegroundActivation {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<PathBuf>,
+    #[serde(default)]
+    pub skipped_files: usize,
+}
+
+impl ForegroundActivation {
+    /// Even a completely unreadable selection needs a visible error.
+    pub fn is_window_only(&self) -> bool {
+        self.files.is_empty() && self.skipped_files == 0
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct FrontendWakeHandle {

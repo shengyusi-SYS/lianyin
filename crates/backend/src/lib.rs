@@ -49,7 +49,7 @@ pub mod pending_requests {
     }
 }
 pub(crate) mod platform;
-mod playlist_import;
+mod playlist_file;
 pub mod queue_working_order;
 #[cfg(not(feature = "local-preview"))]
 mod relationship_transition;

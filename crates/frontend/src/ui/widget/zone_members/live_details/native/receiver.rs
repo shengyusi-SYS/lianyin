@@ -16,14 +16,14 @@ pub(super) fn sync(world: &mut World, root: Entity, state: &DetailOutputs, i18n:
         .get::<ZoneDetailBaseline>(state.owner)
         .is_some_and(|b| b.snapshot.caller_capabilities.allows(Permissions::ZONE_OVERLAY));
     if !eligible(state.host, allowed, state.enabled) {
-        display(world, root, false);
+        ds::set_flex_visible(world, root, false);
         if world.get::<Panel>(root).is_some() {
-            surface::prepare_subtree_removal(world, root);
+            ds::leave_dialog_subtree(world, root);
             world.entity_mut(root).despawn_children().remove::<Panel>();
         }
         return;
     }
-    display(world, root, true);
+    ds::set_flex_visible(world, root, true);
     if world.get::<Panel>(root).is_some() {
         return;
     }
@@ -48,7 +48,7 @@ fn mount(world: &mut World, root: Entity, zone: ZoneTarget, i18n: &I18n) {
             ds::labelled_button(i18n.t("receiver-copy"), ButtonKind::Ghost, icon),
         ))
         .id();
-    display(world, details, false);
+    focus::set_flex(world, details, false, toggle);
     world.entity_mut(root).insert(Panel {
         zone,
         details,
@@ -105,7 +105,7 @@ fn send(world: &mut World, root: Entity, action: ReceiverAction, copy_requested:
     panel.busy = true;
     let zone_id = panel.zone.clone();
     let toggle = panel.toggle;
-    disabled(world, toggle, true);
+    ds::set_disabled(world, toggle, true);
     world.trigger(AsyncTask::spawn(async move |ivk| {
         let result = ivk
             .local_audio_receiver(LocalAudioReceiverInvoke {
@@ -124,7 +124,7 @@ fn send(world: &mut World, root: Entity, action: ReceiverAction, copy_requested:
             panel.busy = false;
             let (label, details) = (panel.label, panel.details);
             let Ok(connection) = result else {
-                disabled(world, toggle, false);
+                ds::set_disabled(world, toggle, false);
                 let message = world.resource::<I18n>().t("receiver-error");
                 world.trigger(ShowToast::warning(message));
                 return;
@@ -138,14 +138,10 @@ fn send(world: &mut World, root: Entity, action: ReceiverAction, copy_requested:
             if copy_requested && !active {
                 world.trigger(ShowToast::warning(i18n.t("receiver-error")));
             }
-            disabled(world, toggle, false);
-            if active {
-                world.entity_mut(toggle).insert(Checked);
-            } else {
-                world.entity_mut(toggle).remove::<Checked>();
-            }
+            ds::set_disabled(world, toggle, false);
+            ds::set_checked(world, toggle, active);
             set_text(world, label, address);
-            display(world, details, active);
+            focus::set_flex(world, details, active, toggle);
         });
         Ok(cq)
     }));
@@ -158,7 +154,9 @@ mod tests {
 
     #[tokio::test]
     async fn local_audio_receiver_dialog_lifetime_is_independent_of_reception() {
+        use bevy::input_focus::{FocusCause, InputFocus};
         let mut app = app();
+        app.init_resource::<InputFocus>();
         let target = request().target;
         let i18n = app.world().resource::<I18n>().clone();
         let mut active = None;
@@ -199,6 +197,9 @@ mod tests {
             }
             if active.is_some() {
                 let entity = button(app.world_mut(), &i18n.t("receiver-copy"));
+                app.world_mut()
+                    .resource_mut::<InputFocus>()
+                    .set(entity, FocusCause::Navigated);
                 app.world_mut().trigger(TapActivate { entity });
                 let (run, mut rx) = task(&mut app);
                 let Ivk::LocalAudioReceiver(reply, params) = rx.recv().await.unwrap() else {
@@ -208,6 +209,7 @@ mod tests {
                 reply.send(Ok(None)).unwrap();
                 run.await.unwrap().unwrap().apply(app.world_mut());
                 assert!(app.world().get::<Checked>(toggle).is_none());
+                assert_eq!(app.world().resource::<InputFocus>().get(), Some(toggle));
             }
             app.world_mut().entity_mut(root).despawn();
         }

@@ -40,13 +40,7 @@ impl Plugin for WidgetLibItemPlugin {
             };
             commands.insert_resource(widget_dir_item);
         })
-        .init_resource::<cover::LibItemCoverChannel>()
-        .add_systems(
-            Update,
-            (cover::spawn_cover_load_tasks, cover::handle_cover_load_results).chain(),
-        )
-        .add_observer(actions::open_lib_item)
-        .add_observer(cover::on_covers_downloaded);
+        .add_observer(actions::open_lib_item);
         info!("WidgetLibItemPlugin initialized");
     }
 }

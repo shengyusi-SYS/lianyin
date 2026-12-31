@@ -81,6 +81,9 @@ impl Handler {
             audio_retention: settings.audio_retention,
             main_shared: db.find_default_library()?.is_some_and(|library| library.private.shared),
             skip_lossy_upscales: settings.skip_lossy_upscales,
+            automatic_auxiliary_fetch: settings.automatic_auxiliary_fetch,
+            retain_referenced_covers: settings.retain_referenced_covers,
+            catalog_update_policy: settings.catalog_update_policy,
             cleanup_libraries: db
                 .get_list_library(None, &lianyin_share::structs::invoke::ParentFilter::Any)?
                 .into_iter()

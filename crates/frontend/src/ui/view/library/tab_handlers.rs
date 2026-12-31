@@ -5,7 +5,7 @@ use crate::{
         popup::PopupLayer,
         ui_event::{
             ConfirmDeleteLibrary, LibScrapeReadyChanged, LibraryScrapeStatsProgressEvent, OpenDeleteLibraryDialog,
-            OpenLocalLibraryActionsDialog, RemoteSharedLibrariesChanged, WarningEvent,
+            OpenLocalLibraryActionsDialog, WarningEvent,
         },
         uses::scan_count::{UiFolderScan, UiRootStats, apply_root_stats},
         widget::lib_item::UiLibraryItem,
@@ -138,26 +138,6 @@ pub(super) fn build_scan_summary_warning_event(result: &RescanAllLibrariesReturn
     }
 }
 
-pub(super) fn on_remote_libs_changed(ev: On<RemoteSharedLibrariesChanged>, mut data: ResMut<RemoteLibraryTabData>) {
-    let tabs =
-        ev.0.iter()
-            .map(|content| {
-                (
-                    content.endpoint_id.clone(),
-                    content.display_name.clone(),
-                    content.items.clone(),
-                )
-            })
-            .collect();
-    if data.tabs != tabs {
-        data.tabs = tabs;
-        let allowed: std::collections::HashSet<_> = data.tabs.iter().map(|(id, _, _)| id.clone()).collect();
-        data.confirmed_empty.retain(|id| allowed.contains(id));
-        data.offline.retain(|id| allowed.contains(id));
-        data.read_failed.retain(|id| allowed.contains(id));
-    }
-}
-
 /// 音乐库 Tab 切换：本地／收藏使用保存的根库，之后按设备浏览远程来源
 #[derive(Component)]
 struct RemoteLibraryName;
@@ -216,11 +196,10 @@ pub(super) fn display_location(world: &mut World, frame: Entity, bar: Entity, in
             super::super::browse_refresh::selection_changed(world, owner);
         }
     }
-    let focus = crate::ui::widget::section_tabs::indexed_tab_focus(world, bar, index);
+    let focus = ui_widget::tab_focus(world, bar, index);
     if index == LIVE_TAB {
         world.entity_mut(frame).remove::<UiLibList>();
-        let (section, new) =
-            crate::ui::widget::section_tabs::show_retained_section(world, viewport, super::LibrarySection::Live, focus);
+        let (section, new) = ui_widget::show_retained_section(world, viewport, super::LibrarySection::Live, focus);
         if new {
             super::super::resources::mount_live(world, section);
         } else {
@@ -229,7 +208,7 @@ pub(super) fn display_location(world: &mut World, frame: Entity, bar: Entity, in
     } else if index < SHARED_TAB {
         world.entity_mut(frame).insert(UiLibList);
         let key = super::LibrarySection::saved(index == super::FAVORITES_TAB);
-        let (section, _) = crate::ui::widget::section_tabs::show_retained_section(world, viewport, key, focus);
+        let (section, _) = ui_widget::show_retained_section(world, viewport, key, focus);
         super::library_rows(world, section, index);
         if let Some(owner) = owner {
             super::super::browse_refresh::request_local(world, owner);
@@ -239,27 +218,28 @@ pub(super) fn display_location(world: &mut World, frame: Entity, bar: Entity, in
         let endpoint = super::peer_view(super::active_view(world)).map(str::to_owned);
         // Only the selected device needs a view. Returning to the directory
         // keeps its rows and releases the old device's controls.
-        crate::ui::widget::section_tabs::prune_retained_sections(
+        ui_widget::prune_retained_sections(
             world,
             viewport,
             |key| !matches!(key, super::LibrarySection::Remote(id) if Some(id) != endpoint.as_ref()),
             focus,
         );
         if let Some(endpoint) = endpoint {
-            let data = world.resource::<RemoteLibraryTabData>();
-            let catalog = data
-                .tabs
-                .iter()
-                .find(|(id, _, _)| id == &endpoint && !data.confirmed_empty.contains(id))
-                .map(|(_, name, libraries)| (name.clone(), libraries.clone()));
-            let notice = if data.offline.contains(&endpoint) {
-                Some(RemoteLibraryNotice::Offline)
-            } else if data.read_failed.contains(&endpoint) {
-                Some(RemoteLibraryNotice::Failed)
-            } else {
-                None
-            };
-            render_remote_libraries(world, viewport, focus, &endpoint, catalog, notice);
+            world.resource_scope(|world, data: Mut<RemoteLibraryTabData>| {
+                let catalog = data
+                    .tabs
+                    .iter()
+                    .find(|(id, _, _)| id == &endpoint && !data.confirmed_empty.contains(id))
+                    .map(|(_, name, libraries)| (name.as_str(), libraries.as_slice()));
+                let notice = if data.offline.contains(&endpoint) {
+                    Some(RemoteLibraryNotice::Offline)
+                } else if data.read_failed.contains(&endpoint) {
+                    Some(RemoteLibraryNotice::Failed)
+                } else {
+                    None
+                };
+                render_remote_libraries(world, viewport, focus, &endpoint, catalog, notice);
+            });
             if changed && let Some(owner) = owner {
                 super::super::browse_refresh::request_remote(world, owner);
             }
@@ -279,10 +259,10 @@ fn render_remote_libraries(
     viewport: Entity,
     focus: Entity,
     endpoint: &str,
-    catalog: Option<(String, Vec<Library>)>,
+    catalog: Option<(&str, &[Library])>,
     notice: Option<RemoteLibraryNotice>,
 ) {
-    let (section, new) = crate::ui::widget::section_tabs::show_retained_section(
+    let (section, new) = ui_widget::show_retained_section(
         world,
         viewport,
         super::LibrarySection::Remote(endpoint.to_owned()),
@@ -322,21 +302,10 @@ fn render_remote_libraries(
         let mut args = FluentArgs::new();
         args.set("name", name);
         let caption = i18n.t_args("library-remote-empty", &args);
-        if world.get::<super::LocalLibraryEmpty>(rows).is_some() {
-            let label = world
-                .get::<Children>(rows)
-                .and_then(|children| children.first())
-                .and_then(|empty| world.get::<Children>(*empty))
-                .and_then(|children| children.iter().find(|child| world.get::<Text>(*child).is_some()));
-            if let Some(label) = label {
-                super::super::browse_refresh::patch_remote_empty_caption(world, label, caption);
-            }
+        if let Some(panel) = super::empty_state::current(world, rows) {
+            super::super::browse_refresh::patch_remote_empty_caption(world, panel, caption);
         } else {
-            world
-                .entity_mut(rows)
-                .despawn_children()
-                .insert(super::LocalLibraryEmpty);
-            super::shared_status::spawn_panel(
+            let panel = super::shared_status::spawn_panel(
                 world,
                 rows,
                 super::super::browse_refresh::remote_empty_caption(
@@ -346,14 +315,20 @@ fn render_remote_libraries(
                     &i18n,
                     unread,
                 ),
+                if unread {
+                    super::shared_status::ReadStatus::Loading
+                } else {
+                    super::shared_status::ReadStatus::Empty
+                },
                 owner.map(|owner| (owner, i18n.t("catalog-detail-retry"))),
             );
+            super::empty_state::show(world, rows, panel);
         }
         return;
     }
     let icons = world.resource::<ResSvgIcons>().icons.clone();
     let mut children_query = world.query::<&Children>();
-    super::sync_library_cards(world, rows, &libraries, |world, library, existing| {
+    super::sync_library_cards(world, rows, libraries, |world, library, existing| {
         if let Some(card) = existing {
             let changed = world
                 .get::<UiLibraryItem>(card)
@@ -431,10 +406,9 @@ fn sync_remote_library_notice(world: &mut World, rows: Entity, viewport: Entity,
             super::shared_status::ReadStatus::Failed,
         ),
     };
-    let panel = super::shared_status::spawn_panel(world, container, Text::new(caption), retry);
+    let panel = super::shared_status::spawn_panel(world, container, Text::new(caption), status, retry);
     world.entity_mut(panel).insert(notice);
     world.entity_mut(container).insert_children(1, &[panel]);
-    super::shared_status::update_controls(world, panel, status);
 }
 
 /// 远程库卡片（点击进入详情页）
@@ -477,8 +451,7 @@ pub(crate) fn remote_library_card(
             (
                 Name::new("remote_library_details"),
                 Node::default(),
-                ds::icon_button_root(action_label, ButtonKind::Ghost),
-                children![ds::button_icon(icons.more())],
+                ds::icon_button_bundle(action_label, icons.more(), ButtonKind::Ghost),
                 observe(crate::ui::widget::catalog_update_dialog::open_remote_library_actions),
             ),
         ),
@@ -510,7 +483,12 @@ fn submit_remove_library_dialog(
 }
 
 pub(super) fn on_open_local_library_actions_dialog(ev: On<OpenLocalLibraryActionsDialog>, mut commands: Commands) {
-    crate::ui::widget::catalog_update_dialog::open_local_library_dialog(&mut commands, &ev);
+    crate::ui::widget::catalog_update_dialog::open_local_library_dialog(
+        &mut commands,
+        ev.opener,
+        ev.library_id.clone(),
+        ev.library_name.clone(),
+    );
 }
 
 pub(super) fn on_open_delete_library_dialog(
@@ -544,7 +522,7 @@ pub(super) fn on_open_delete_library_dialog(
         popup_layer,
         title.as_str(),
         420.0,
-        icons.icons.x(),
+        (i18n.t("close"), icons.icons.x()),
         SpawnWith(move |body: &mut ChildSpawner| {
             body.spawn((
                 Text::new(confirm_text.clone()),
@@ -1050,23 +1028,19 @@ pub(crate) fn on_library_scrape_stats_progress(
 mod tests {
     use super::*;
 
-    fn remote_update(ids: &[&str]) -> RemoteSharedLibrariesChanged {
-        RemoteSharedLibrariesChanged(
-            ids.iter()
-                .map(|id| lianyin_share::structs::emit::RemoteEndpointContent {
-                    endpoint_id: (*id).to_string(),
-                    display_name: format!("Source {id}"),
-                    items: vec![Library {
-                        meta: lianyin_share::structs::library::LibraryMeta {
-                            id: format!("library-{id}"),
-                            name: format!("Library {id}"),
-                            ..default()
-                        },
-                        ..default()
-                    }],
-                })
-                .collect(),
-        )
+    fn publish_library(world: &mut World, id: &str, name: &str) {
+        super::super::apply_remote_read(
+            world,
+            id,
+            Ok(vec![Library {
+                meta: lianyin_share::structs::library::LibraryMeta {
+                    id: format!("library-{id}"),
+                    name: name.into(),
+                    ..default()
+                },
+                ..default()
+            }]),
+        );
     }
 
     fn library_tabs_app() -> (App, Entity) {
@@ -1091,7 +1065,9 @@ mod tests {
             .query_filtered::<Entity, With<super::super::LibraryTabBar>>()
             .single(app.world())
             .unwrap();
-        app.world_mut().trigger(remote_update(&["a", "b"]));
+        super::super::sync_remote_sources(app.world_mut(), &[("a", "Source a"), ("b", "Source b")]);
+        publish_library(app.world_mut(), "a", "Library a");
+        publish_library(app.world_mut(), "b", "Library b");
         app.update();
         (app, owner)
     }
@@ -1170,12 +1146,9 @@ mod tests {
         assert!(moving > 1000. && moving < 1120.);
         select_library_view(&mut app, "b");
         assert_eq!(super::super::ensure_viewport(app.world_mut(), frame), viewport);
-        let b = crate::ui::widget::section_tabs::find_retained_section(
-            app.world(),
-            viewport,
-            &super::super::LibrarySection::Remote("b".into()),
-        )
-        .unwrap();
+        let b =
+            ui_widget::find_retained_section(app.world(), viewport, &super::super::LibrarySection::Remote("b".into()))
+                .unwrap();
         assert_eq!(app.world().get::<Node>(b).unwrap().display, Display::Flex);
         for _ in 0..60 {
             app.update();
@@ -1231,7 +1204,7 @@ mod tests {
         crate::router_setup::test_support::settle_navigation(&mut app);
         libs_command(CommandQueue::default(), roots).apply(app.world_mut());
         assert_eq!(ids(&mut app), ["favorite"]);
-        app.world_mut().trigger(remote_update(&["b", "a"]));
+        super::super::sync_remote_sources(app.world_mut(), &[("b", "Source b"), ("a", "Source a")]);
         app.update();
         assert_eq!(
             app.world().resource::<ActiveLibraryTab>().index,
@@ -1267,10 +1240,8 @@ mod tests {
         select_library_view(&mut app, "a");
         let mut items = app.world_mut().query::<(Entity, &UiLibraryItem)>();
         let original = items.single(app.world()).unwrap().0;
-        let mut changed = remote_update(&["b", "a"]);
-        changed.0[1].display_name = "Renamed A".into();
-        changed.0[1].items[0].meta.name = "Updated library".into();
-        app.world_mut().trigger(changed);
+        super::super::sync_remote_sources(app.world_mut(), &[("b", "Source b"), ("a", "Renamed A")]);
+        publish_library(app.world_mut(), "a", "Updated library");
         app.update();
         assert_eq!(tab_buttons(&app, bar)[SHARED_TAB], shared);
         assert_eq!(super::super::active_view(app.world()), Some("a"));
@@ -1279,7 +1250,7 @@ mod tests {
         assert_eq!(card.endpoint_id.as_deref(), Some("a"));
         assert_eq!(card.meta.name, "Updated library");
 
-        app.world_mut().trigger(remote_update(&["b"]));
+        super::super::sync_remote_sources(app.world_mut(), &[("b", "Source b")]);
         app.update();
         assert_eq!(super::super::active_view(app.world()), Some("a"));
         assert!(items.iter(app.world()).next().is_none());

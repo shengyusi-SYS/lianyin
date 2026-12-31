@@ -3,16 +3,13 @@ mod sharing;
 pub(crate) use sharing::on_ml_share_toggle;
 
 use bevy::{
-    asset::RenderAssetUsages,
     ecs::spawn::{Spawn, SpawnableList},
     ecs::world::CommandQueue,
     prelude::*,
-    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
     ui::{FlexWrap, InteractionDisabled},
     ui_widgets::Activate,
 };
 use lianyin_share::structs::{
-    filesystem::{BrowserFilter, BrowserSelectionMode},
     invoke::{
         CloneFromFavoriteInvoke, CloneRemoteMusiclistInvoke, ExportMusiclistM3u8ErrorKind, ExportMusiclistM3u8Invoke,
         ExportMusiclistM3u8Return, FavoriteRemoteMusiclistInvoke, GetMusiclistInvoke, GetRemoteMusiclistDetailInvoke,
@@ -25,8 +22,8 @@ use lianyin_share::structs::{
     },
 };
 use std::collections::{HashMap, HashSet};
+use ui_widget::controls::toast::ShowToast;
 use ui_widget::design_system::{ButtonKind, labelled_button};
-use ui_widget::{ThemeBackgroundColor, ThemeBorderColor, ThemeTextColor, controls::toast::ShowToast, tokens};
 
 use crate::{
     plugin::{AsyncTask, svg_icon::ResSvgIcons},
@@ -37,9 +34,10 @@ use crate::{
             favorite_sync_projection::{
                 FavoriteContentSyncProjection, favorite_content_sync_projection, track_resolution_is_complete,
             },
+            form::{self, cover_field, missing_value, readonly_field, readonly_field_content},
         },
         widget::folder_browser::{BrowserSelected, OpenPathBrowser, PathBrowserPurpose},
-        widget::pooled_card_grid::{PooledCardCover, PooledCardCoverFallback, RemoteCoverContext},
+        widget::pooled_card_grid::RemoteCoverContext,
     },
 };
 
@@ -73,34 +71,6 @@ pub(crate) struct LoadedRemoteMusiclistDetail {
     pub(crate) revision_id: String,
     pub(crate) resolved_cover_hash: String,
 }
-
-#[derive(Component)]
-struct DetailNameInput;
-
-#[derive(Component)]
-struct DetailDescriptionInput;
-
-#[derive(Component)]
-struct DetailNoteInput;
-
-#[derive(Component)]
-struct DetailCoverSelectButton;
-
-#[derive(Component, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PendingMusiclistCoverPath(String);
-
-#[derive(Component)]
-pub(crate) struct MusiclistCoverPreview {
-    musiclist_id: String,
-}
-
-#[derive(Component)]
-pub(crate) struct PendingMusiclistCoverPreview {
-    path: String,
-    image: Handle<Image>,
-}
-
-const MUSICLIST_COVER_PREVIEW_MAX_DIMENSION: u32 = 512;
 
 #[derive(Component)]
 pub(crate) struct MusiclistDetailDialogTabBar;
@@ -263,25 +233,6 @@ fn export_button_observer(musiclist_id: String, i18n: crate::i18n::I18n, _is_and
     )
 }
 
-fn cover_select_button_observer(musiclist_id: String) -> impl Bundle {
-    bevy::ui_widgets::observe(move |_ev: On<Activate>, mut commands: Commands| {
-        commands.trigger(OpenPathBrowser {
-            purpose: PathBrowserPurpose::MusiclistCover {
-                musiclist_id: musiclist_id.clone(),
-            },
-            mode: BrowserSelectionMode::File,
-            filter: Some(BrowserFilter {
-                allowed_extensions: vec![
-                    "jpg".to_string(),
-                    "jpeg".to_string(),
-                    "png".to_string(),
-                    "webp".to_string(),
-                ],
-            }),
-        });
-    })
-}
-
 #[derive(Resource, Default)]
 pub(crate) struct MusiclistDetailActionState {
     in_flight: HashSet<DetailDialogActionKey>,
@@ -301,133 +252,84 @@ pub(crate) fn remote_clone_notice(i18n: &crate::i18n::I18n, complete: bool) -> S
     }
 }
 
-// The existing content component owns the draft across section rebuilds.
-fn read_detail_draft(world: &World, content: Entity) -> Option<DetailDialogData> {
-    let mut data = world.get::<MusiclistDetailDialogContent>(content)?.data.clone();
-    let musiclist = match &mut data {
-        DetailDialogData::Local { musiclist, .. } | DetailDialogData::Favorited { musiclist } => musiclist,
-        DetailDialogData::Remote { .. } => return Some(data),
-    };
-    let mut descendants = vec![content];
-    while let Some(entity) = descendants.pop() {
-        if let Some(children) = world.get::<Children>(entity) {
-            descendants.extend(children.iter());
-        }
-        if let Some(value) = world.get::<ui_widget::TextInputValue>(entity) {
-            if world.get::<DetailNameInput>(entity).is_some() {
-                musiclist.name = value.0.clone();
-            } else if world.get::<DetailDescriptionInput>(entity).is_some() {
-                musiclist.description = value.0.clone();
-            } else if world.get::<DetailNoteInput>(entity).is_some() {
-                musiclist.note = value.0.clone();
-            }
-        }
-    }
-    Some(data)
-}
-
-fn normalized_detail_draft(
-    data: &DetailDialogData,
-) -> Option<Result<MusicList, lianyin_share::user_text::UserTextValidationError>> {
-    Some(match data {
+// Keep the mounted editors as the only draft, including during a pending save.
+fn read_detail_draft(world: &World, content: Entity) -> Option<(&MusicList, form::Draft<&str>)> {
+    let data = &world.get::<MusiclistDetailDialogContent>(content)?.data;
+    let mut fields = form::read(world, content);
+    let original = match data {
         DetailDialogData::Local {
             musiclist, can_rename, ..
-        } => apply_edit_inputs(
-            musiclist.clone(),
-            can_rename.then(|| musiclist.name.clone()),
-            Some(musiclist.description.clone()),
-            Some(musiclist.note.clone()),
-        ),
-        DetailDialogData::Favorited { musiclist } => apply_note_input(musiclist.clone(), Some(musiclist.note.clone())),
+        } => {
+            if !can_rename {
+                fields.name = None;
+            }
+            musiclist
+        }
+        DetailDialogData::Favorited { musiclist } => {
+            fields = form::Draft {
+                note: fields.note,
+                ..default()
+            };
+            musiclist
+        }
         DetailDialogData::Remote { .. } => return None,
-    })
+    };
+    Some((original, fields))
 }
 
-fn detail_content_for_button(world: &World, button: Entity) -> Option<Entity> {
-    let mut dialog = button;
-    while world.get::<ui_widget::DialogOverlay>(dialog).is_none() {
-        dialog = world.get::<ChildOf>(dialog)?.parent();
+fn update_payload(original: &MusicList, fields: &form::Draft<String>) -> UpdateMusiclistInvoke {
+    let mut musiclist = original.clone();
+    if let Some(name) = &fields.name {
+        musiclist.name.clone_from(name);
     }
-    let mut descendants = vec![dialog];
-    while let Some(entity) = descendants.pop() {
-        if world.get::<MusiclistDetailDialogContent>(entity).is_some() {
-            return Some(entity);
-        }
-        if let Some(children) = world.get::<Children>(entity) {
-            descendants.extend(children.iter());
-        }
+    if let Some(description) = &fields.description {
+        musiclist.description.clone_from(description);
     }
-    None
+    if let Some(note) = &fields.note {
+        musiclist.note.clone_from(note);
+    }
+    UpdateMusiclistInvoke {
+        musiclist,
+        cover_upload_path: fields.cover.clone(),
+    }
 }
 
-fn submit_detail_save(world: &mut World, button: Entity, i18n: crate::i18n::I18n) {
-    let Some(content) = detail_content_for_button(world, button) else {
+fn submit_detail_save(world: &mut World, content: Entity, button: Entity, i18n: crate::i18n::I18n) {
+    let Some((original, fields)) = read_detail_draft(world, content) else {
         return;
     };
-    let Some(data) = read_detail_draft(world, content) else {
+    let Ok(submitted) = fields.normalized() else {
+        crate::ui::widget::user_text_input::show_invalid_warning(&mut world.commands(), &i18n);
         return;
     };
-    let Some(updated) = normalized_detail_draft(&data) else {
-        return;
-    };
-    let updated = match updated {
-        Ok(updated) => updated,
-        Err(_) => {
-            crate::ui::widget::user_text_input::show_invalid_warning(&mut world.commands(), &i18n);
-            return;
-        }
-    };
-    let cover = world
-        .get::<PendingMusiclistCoverPath>(content)
-        .map(|path| path.0.clone());
-    let Some(mut draft) = world.get_mut::<MusiclistDetailDialogContent>(content) else {
-        return;
-    };
-    draft.data = data;
+    let payload = update_payload(original, &submitted);
     let Some(guard) = try_begin_save_musiclist(
         &mut world.resource_mut::<MusiclistDetailSaveState>(),
-        updated.id.clone(),
+        payload.musiclist.id.clone(),
         button,
     ) else {
         return;
     };
-    world.entity_mut(button).insert(InteractionDisabled);
+    form::set_pending(world, button, true);
     world
         .commands()
-        .trigger(save_musiclist_task(updated, cover, guard, i18n));
+        .trigger(save_musiclist_task(content, payload, submitted, guard, i18n));
 }
 
 fn detail_save_button_observer(i18n: crate::i18n::I18n) -> impl Bundle {
-    bevy::ui_widgets::observe(move |event: On<Activate>, mut commands: Commands| {
-        let button = event.entity;
-        let i18n = i18n.clone();
-        commands.queue(move |world: &mut World| submit_detail_save(world, button, i18n));
-    })
-}
-
-fn apply_edit_inputs(
-    mut musiclist: MusicList,
-    name: Option<String>,
-    description: Option<String>,
-    note: Option<String>,
-) -> Result<MusicList, lianyin_share::user_text::UserTextValidationError> {
-    if let Some(name) = name {
-        musiclist.name = lianyin_share::user_text::normalize_required_name(&name)?;
-    }
-    if let Some(description) = description {
-        musiclist.description = lianyin_share::user_text::normalize_description(&description)?;
-    }
-    apply_note_input(musiclist, note)
-}
-
-fn apply_note_input(
-    mut musiclist: MusicList,
-    note: Option<String>,
-) -> Result<MusicList, lianyin_share::user_text::UserTextValidationError> {
-    if let Some(note) = note {
-        musiclist.note = lianyin_share::user_text::normalize_note(&note)?;
-    }
-    Ok(musiclist)
+    bevy::ui_widgets::observe(
+        move |event: On<Activate>,
+              mut commands: Commands,
+              dialog: ui_widget::DialogForm,
+              contents: Query<(), With<MusiclistDetailDialogContent>>| {
+            let button = event.entity;
+            let Some(content) = dialog.field(button, |entity| contents.contains(*entity)) else {
+                return;
+            };
+            let i18n = i18n.clone();
+            commands.queue(move |world: &mut World| submit_detail_save(world, content, button, i18n));
+        },
+    )
 }
 
 fn try_begin_save_musiclist(
@@ -465,15 +367,7 @@ fn finish_save_state_if_current(world: &mut World, guard: &MusiclistDetailSaveGu
     is_current
 }
 
-fn submitted_draft_is_current(
-    world: &mut World,
-    button: Entity,
-    submitted: &MusicList,
-    submitted_cover: Option<&str>,
-) -> bool {
-    let Some(content) = detail_content_for_button(world, button) else {
-        return false;
-    };
+fn submitted_draft_is_current(world: &mut World, content: Entity, submitted: &form::Draft<String>) -> bool {
     // The picker is a sibling under PopupLayer; its unfinished choice is not yet a draft field.
     if world
         .query_filtered::<Option<&Visibility>, With<crate::ui::widget::folder_browser::FolderBrowserOverlay>>()
@@ -482,20 +376,8 @@ fn submitted_draft_is_current(
     {
         return false;
     }
-    let cover = world
-        .get::<PendingMusiclistCoverPath>(content)
-        .map(|path| path.0.as_str());
-    cover == submitted_cover
-        && read_detail_draft(world, content)
-            .as_ref()
-            .and_then(normalized_detail_draft)
-            .is_some_and(|result| {
-                result.is_ok_and(|current| {
-                    current.name == submitted.name
-                        && current.description == submitted.description
-                        && current.note == submitted.note
-                })
-            })
+    read_detail_draft(world, content)
+        .is_some_and(|(_, fields)| fields.normalized().is_ok_and(|current| current == *submitted))
 }
 
 fn finish_save_musiclist_success(world: &mut World, guard: MusiclistDetailSaveGuard, close_dialog: bool) {
@@ -513,7 +395,7 @@ fn finish_save_musiclist_success(world: &mut World, guard: MusiclistDetailSaveGu
                 entity: guard.button_entity,
             });
         } else {
-            world.entity_mut(guard.button_entity).remove::<InteractionDisabled>();
+            form::set_pending(world, guard.button_entity, false);
             let message = world
                 .resource::<crate::i18n::I18n>()
                 .t("musiclist-detail-save-continue");
@@ -526,9 +408,7 @@ fn finish_save_musiclist_failure(world: &mut World, guard: MusiclistDetailSaveGu
     if !finish_save_state_if_current(world, &guard) {
         return;
     }
-    if let Ok(mut entity) = world.get_entity_mut(guard.button_entity) {
-        entity.remove::<InteractionDisabled>();
-    }
+    form::set_pending(world, guard.button_entity, false);
     world
         .commands()
         .trigger(ShowToast::warning(i18n.t("musiclist-detail-save-failed")).duration_ms(5000));
@@ -699,104 +579,6 @@ pub(crate) fn on_export_directory_selected(
     ));
 }
 
-fn load_musiclist_cover_preview(path: &str) -> anyhow::Result<Image> {
-    let data = std::fs::read(path).map_err(|_| anyhow::anyhow!("failed to read selected cover preview"))?;
-    let mut decoded =
-        image::load_from_memory(&data).map_err(|_| anyhow::anyhow!("failed to decode selected cover preview"))?;
-    let (width, height) = (decoded.width(), decoded.height());
-    if width.max(height) > MUSICLIST_COVER_PREVIEW_MAX_DIMENSION {
-        decoded = decoded.resize(
-            MUSICLIST_COVER_PREVIEW_MAX_DIMENSION,
-            MUSICLIST_COVER_PREVIEW_MAX_DIMENSION,
-            image::imageops::FilterType::Lanczos3,
-        );
-    }
-    let rgba = decoded.into_rgba8();
-    let (width, height) = rgba.dimensions();
-    Ok(Image::new(
-        Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        rgba.into_raw(),
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::RENDER_WORLD,
-    ))
-}
-
-fn musiclist_cover_preview_task(content_entity: Entity, preview_entity: Entity, path: String) -> AsyncTask {
-    AsyncTask::spawn(async move |_ivk| {
-        let load_path = path.clone();
-        let image = tokio::task::spawn_blocking(move || load_musiclist_cover_preview(&load_path))
-            .await
-            .map_err(|_| anyhow::anyhow!("selected cover preview task failed"))??;
-        let mut cq = CommandQueue::default();
-        cq.push(move |world: &mut World| {
-            let is_current = world
-                .get::<PendingMusiclistCoverPath>(content_entity)
-                .is_some_and(|pending| pending.0 == path);
-            if !is_current || world.get::<ImageNode>(preview_entity).is_none() {
-                return;
-            }
-
-            let Some(mut images) = world.get_resource_mut::<Assets<Image>>() else {
-                return;
-            };
-            let handle = images.add(image);
-            if let Some(mut image_node) = world.get_mut::<ImageNode>(preview_entity) {
-                image_node.image = handle.clone();
-            }
-            world.entity_mut(content_entity).insert(PendingMusiclistCoverPreview {
-                path: path.clone(),
-                image: handle,
-            });
-            world.entity_mut(preview_entity).remove::<PooledCardCover>();
-
-            let fallback_entities = world
-                .get::<Children>(preview_entity)
-                .map(|children| children.iter().collect::<Vec<_>>())
-                .unwrap_or_default();
-            for child in fallback_entities {
-                if world.get::<PooledCardCoverFallback>(child).is_some() {
-                    world.entity_mut(child).insert(Visibility::Hidden);
-                }
-            }
-        });
-        Ok(cq)
-    })
-}
-
-pub(crate) fn on_musiclist_cover_selected(
-    ev: On<BrowserSelected>,
-    mut commands: Commands,
-    contents: Query<(Entity, &MusiclistDetailDialogContent)>,
-    previews: Query<(Entity, &MusiclistCoverPreview)>,
-) {
-    let BrowserSelected::File {
-        purpose: PathBrowserPurpose::MusiclistCover { musiclist_id },
-        path,
-    } = &*ev
-    else {
-        return;
-    };
-    for (entity, content) in &contents {
-        let DetailDialogData::Local { musiclist, .. } = &content.data else {
-            continue;
-        };
-        if musiclist.id == *musiclist_id {
-            commands.entity(entity).insert(PendingMusiclistCoverPath(path.clone()));
-            if let Some((preview_entity, _)) = previews
-                .iter()
-                .find(|(_, preview)| preview.musiclist_id == *musiclist_id)
-            {
-                commands.trigger(musiclist_cover_preview_task(entity, preview_entity, path.clone()));
-            }
-        }
-    }
-}
-
 fn apply_remote_clone_detail_completion(
     world: &mut World,
     button_entity: Entity,
@@ -837,25 +619,18 @@ fn containing_dialog(
 }
 
 fn save_musiclist_task(
-    musiclist: MusicList,
-    cover_upload_path: Option<String>,
+    content: Entity,
+    payload: UpdateMusiclistInvoke,
+    submitted: form::Draft<String>,
     guard: MusiclistDetailSaveGuard,
     i18n: crate::i18n::I18n,
 ) -> AsyncTask {
     AsyncTask::spawn(async move |ivk| {
-        let submitted = musiclist.clone();
-        let submitted_cover = cover_upload_path.clone();
-        let result = ivk
-            .update_musiclist(UpdateMusiclistInvoke {
-                musiclist,
-                cover_upload_path,
-            })
-            .await;
+        let result = ivk.update_musiclist(payload).await;
         let mut cq = CommandQueue::default();
         cq.push(move |world: &mut World| match result {
             Ok(()) => {
-                let close_dialog =
-                    submitted_draft_is_current(world, guard.button_entity, &submitted, submitted_cover.as_deref());
+                let close_dialog = submitted_draft_is_current(world, content, &submitted);
                 finish_save_musiclist_success(world, guard, close_dialog);
             }
             Err(error) => {
@@ -1025,14 +800,6 @@ fn remote_musiclist_action_task(
     })
 }
 
-fn missing_value(i18n: &crate::i18n::I18n, value: &str) -> String {
-    if value.trim().is_empty() {
-        i18n.t("musiclist-empty-value")
-    } else {
-        value.to_string()
-    }
-}
-
 fn short_revision(revision: &str) -> String {
     revision
         .strip_prefix("sha256:")
@@ -1042,194 +809,8 @@ fn short_revision(revision: &str) -> String {
         .collect()
 }
 
-fn readonly_field(label: String, value: String) -> impl Bundle {
-    readonly_field_content(label, Text::new(value))
-}
-
 fn readonly_source_field(label: String, source: crate::ui::source_label::SourceLabel, fallback: String) -> impl Bundle {
     readonly_field_content(label, (source, Text::new(fallback)))
-}
-
-fn readonly_field_content(label: String, value: impl Bundle) -> impl Bundle {
-    (
-        Node {
-            flex_direction: FlexDirection::Column,
-            row_gap: Val::Px(4.0),
-            column_gap: Val::Px(4.0),
-            ..default()
-        },
-        children![
-            (
-                Text::new(label),
-                TextFont {
-                    font_size: bevy::text::FontSize::Px(12.0),
-                    weight: bevy::text::FontWeight::SEMIBOLD,
-                    ..default()
-                },
-                ThemeTextColor(tokens::TEXT_SECONDARY),
-            ),
-            (
-                value,
-                (
-                    TextFont {
-                        font_size: bevy::text::FontSize::Px(14.0),
-                        ..default()
-                    },
-                    bevy::text::LineHeight::RelativeToFont(1.625),
-                ),
-                ThemeTextColor(tokens::TEXT_PRIMARY),
-            ),
-        ],
-    )
-}
-
-pub(crate) fn dialog_field_with_hint(label: String, hint: String, input: impl Bundle) -> impl Bundle {
-    (
-        Node {
-            flex_direction: FlexDirection::Column,
-            row_gap: Val::Px(6.0),
-            column_gap: Val::Px(6.0),
-            ..default()
-        },
-        children![
-            (
-                Text::new(label),
-                TextFont {
-                    font_size: bevy::text::FontSize::Px(12.0),
-                    weight: bevy::text::FontWeight::SEMIBOLD,
-                    ..default()
-                },
-                ThemeTextColor(tokens::TEXT_SECONDARY),
-            ),
-            input,
-            (
-                Text::new(hint),
-                (
-                    TextFont {
-                        font_size: bevy::text::FontSize::Px(12.0),
-                        ..default()
-                    },
-                    bevy::text::LineHeight::RelativeToFont(1.625),
-                ),
-                ThemeTextColor(tokens::TEXT_SECONDARY),
-            ),
-        ],
-    )
-}
-
-fn cover_field(
-    label: String,
-    button: Option<(String, String)>,
-    cover_hash: String,
-    remote_context: Option<RemoteCoverContext>,
-    pending_preview: Option<Handle<Image>>,
-    icons: crate::plugin::svg_icon::SvgIconsArc,
-) -> impl Bundle {
-    let preview_musiclist_id = button.as_ref().map(|(_, musiclist_id)| musiclist_id.clone());
-    (
-        Node {
-            flex_direction: FlexDirection::Column,
-            row_gap: Val::Px(6.0),
-            column_gap: Val::Px(6.0),
-            ..default()
-        },
-        Children::spawn(SpawnWith(move |parent: &mut ChildSpawner| {
-            parent.spawn((
-                Text::new(label),
-                TextFont {
-                    font_size: bevy::text::FontSize::Px(12.0),
-                    weight: bevy::text::FontWeight::SEMIBOLD,
-                    ..default()
-                },
-                ThemeTextColor(tokens::TEXT_SECONDARY),
-            ));
-            parent
-                .spawn((Node {
-                    align_items: AlignItems::Center,
-                    row_gap: Val::Px(12.0),
-                    column_gap: Val::Px(12.0),
-                    ..default()
-                },))
-                .with_children(|row| {
-                    row.spawn((
-                        Node {
-                            width: Val::Px(64.0),
-                            height: Val::Px(64.0),
-                            border_radius: BorderRadius::all(Val::Px(12.0)),
-                            overflow: Overflow::hidden(),
-                            align_items: AlignItems::Center,
-                            justify_content: JustifyContent::Center,
-                            flex_shrink: 0.0,
-                            ..default()
-                        },
-                        ThemeBackgroundColor(tokens::BG_TERTIARY),
-                        Children::spawn(SpawnWith({
-                            let icons = icons.clone();
-                            let cover_hash = cover_hash.clone();
-                            let remote_context = remote_context.clone();
-                            let preview_musiclist_id = preview_musiclist_id.clone();
-                            let pending_preview = pending_preview.clone();
-                            move |cover_spawner: &mut ChildSpawner| {
-                                let mut image_node = ImageNode::default();
-                                if let Some(handle) = pending_preview.clone() {
-                                    image_node.image = handle;
-                                }
-                                let mut cover_entity = cover_spawner.spawn((
-                                    image_node,
-                                    Node {
-                                        width: Val::Percent(100.0),
-                                        height: Val::Percent(100.0),
-                                        border: UiRect::all(Val::Px(1.0)),
-                                        border_radius: BorderRadius::all(Val::Px(8.0)),
-                                        overflow: Overflow::clip(),
-                                        justify_content: JustifyContent::Center,
-                                        align_items: AlignItems::Center,
-                                        ..Default::default()
-                                    },
-                                    ThemeBorderColor(tokens::BORDER),
-                                    children![(
-                                        PooledCardCoverFallback,
-                                        if pending_preview.is_some() {
-                                            Visibility::Hidden
-                                        } else {
-                                            Visibility::Inherited
-                                        },
-                                        icons.list(),
-                                        Node {
-                                            width: Val::Px(24.0),
-                                            height: Val::Px(24.0),
-                                            ..Default::default()
-                                        },
-                                        ThemeTextColor(tokens::TEXT_SECONDARY),
-                                    )],
-                                ));
-                                let cover_entity_id = cover_entity.id();
-                                cover_entity.insert(PooledCardCover {
-                                    cover_hash: cover_hash.clone(),
-                                    entity: cover_entity_id,
-                                    loaded: cover_hash.is_empty() || pending_preview.is_some(),
-                                    remote_context: remote_context.clone(),
-                                });
-                                if let Some(musiclist_id) = preview_musiclist_id.clone() {
-                                    cover_entity.insert(MusiclistCoverPreview { musiclist_id });
-                                }
-                            }
-                        })),
-                    ));
-                    if let Some((label, musiclist_id)) = button {
-                        row.spawn((
-                            labelled_button(label, ButtonKind::Secondary, None),
-                            DetailCoverSelectButton,
-                            cover_select_button_observer(musiclist_id),
-                        ));
-                    }
-                });
-        })),
-    )
-}
-
-fn local_detail_cover_hash(musiclist: &MusicList) -> String {
-    musiclist.cover.clone()
 }
 
 fn favorited_detail_cover_hash(musiclist: &MusicList) -> String {
@@ -1261,97 +842,6 @@ fn footer_action_group(children: impl SpawnableList<ChildOf> + Send + Sync + 'st
             ..Default::default()
         },
         Children::spawn(children),
-    )
-}
-
-fn editable_basic_section(
-    musiclist: MusicList,
-    display_name: String,
-    i18n: crate::i18n::I18n,
-    icons: crate::plugin::svg_icon::SvgIconsArc,
-    can_rename: bool,
-    can_edit_public_fields: bool,
-    cover_hash: String,
-    remote_context: Option<RemoteCoverContext>,
-    pending_preview: Option<Handle<Image>>,
-) -> impl Bundle {
-    let field_name = i18n.t("musiclist-field-name");
-    let name_placeholder = i18n.t("musiclist-name-placeholder");
-    let field_desc = i18n.t("musiclist-field-description");
-    let desc_placeholder = i18n.t("musiclist-description-placeholder");
-    let field_note = i18n.t("musiclist-field-note");
-    let note_placeholder = i18n.t("musiclist-note-placeholder");
-    let note_hint = i18n.t("musiclist-note-private-hint");
-    let cover_label = i18n.t("musiclist-cover");
-    let select_image_label = i18n.t("musiclist-select-image");
-
-    (
-        Node {
-            flex_direction: FlexDirection::Column,
-            row_gap: Val::Px(12.0),
-            column_gap: Val::Px(12.0),
-            ..default()
-        },
-        Children::spawn(SpawnWith(move |parent: &mut ChildSpawner| {
-            if can_rename {
-                parent.spawn(ui_widget::dialog_field(
-                    field_name.as_str(),
-                    (
-                        DetailNameInput,
-                        ui_widget::text_input_with_props(ui_widget::TextInputProps {
-                            placeholder: name_placeholder,
-                            initial_value: musiclist.name.clone(),
-                            ..crate::ui::widget::user_text_input::required_name()
-                        }),
-                    ),
-                ));
-            } else {
-                parent.spawn(readonly_field(field_name, missing_value(&i18n, &display_name)));
-            }
-            parent.spawn(cover_field(
-                cover_label,
-                can_edit_public_fields.then(|| (select_image_label, musiclist.id.clone())),
-                cover_hash.clone(),
-                remote_context.clone(),
-                pending_preview.clone(),
-                icons.clone(),
-            ));
-            if can_edit_public_fields {
-                let desc_hint = i18n.t(if crate::local_preview(parent.world_mut()) {
-                    "musiclist-description-full-edition-hint"
-                } else {
-                    "musiclist-description-public-hint"
-                });
-                parent.spawn(dialog_field_with_hint(
-                    field_desc,
-                    desc_hint,
-                    (
-                        DetailDescriptionInput,
-                        ui_widget::text_input_with_props(ui_widget::TextInputProps {
-                            placeholder: desc_placeholder,
-                            initial_value: musiclist.description.clone(),
-                            min_rows: Some(3),
-                            ..crate::ui::widget::user_text_input::description()
-                        }),
-                    ),
-                ));
-            } else {
-                parent.spawn(readonly_field(field_desc, missing_value(&i18n, &musiclist.description)));
-            }
-            parent.spawn(dialog_field_with_hint(
-                field_note,
-                note_hint,
-                (
-                    DetailNoteInput,
-                    ui_widget::text_input_with_props(ui_widget::TextInputProps {
-                        placeholder: note_placeholder,
-                        initial_value: musiclist.note,
-                        min_rows: Some(3),
-                        ..crate::ui::widget::user_text_input::note()
-                    }),
-                ),
-            ));
-        })),
     )
 }
 
@@ -1391,11 +881,7 @@ fn sharing_section(musiclist: MusicList, allow_share: bool, i18n: crate::i18n::I
                 children![
                     (
                         Text::new(export_hint),
-                        TextFont {
-                            font_size: bevy::text::FontSize::Px(12.0),
-                            ..default()
-                        },
-                        ThemeTextColor(tokens::TEXT_TERTIARY),
+                        bevy_flair::prelude::ClassList::new("ordinary-action-caption"),
                     ),
                     (
                         ExportMusiclistButton,
@@ -1620,14 +1106,13 @@ fn remote_basic_section(
         children![
             readonly_field(i18n.t("musiclist-field-name"), missing_value(&i18n, &name)),
             cover_field(
-                i18n.t("musiclist-cover"),
-                None,
+                &i18n,
+                false,
                 resolved_cover_hash,
                 Some(RemoteCoverContext {
                     endpoint_id,
                     remote_library_id: remote_musiclist_id,
                 }),
-                None,
                 icons,
             ),
             readonly_field(
@@ -1640,37 +1125,25 @@ fn remote_basic_section(
     )
 }
 
-fn spawn_tab_bar(body: &mut ChildSpawner, labels: &[String]) -> Entity {
-    let label_refs: Vec<&str> = labels.iter().map(|label| label.as_str()).collect();
-    body.spawn((MusiclistDetailDialogTabBar, ui_widget::tab_bar(&label_refs, 0)))
-        .id()
-}
-
-fn spawn_dialog_section(body: &mut ChildSpawner, _section: DetailSection, bundle: impl Bundle) {
+fn spawn_dialog_section(body: &mut ChildSpawner, bundle: impl Bundle) {
     body.spawn((MusiclistDetailDialogSection, bundle));
 }
 
-fn show_detail_section(
-    world: &mut World,
-    content: Entity,
-    focus: Entity,
-    data: DetailDialogData,
-    section: DetailSection,
-    i18n: crate::i18n::I18n,
-    icons: crate::plugin::svg_icon::SvgIconsArc,
-) {
-    let (pane, created) = crate::ui::widget::section_tabs::show_retained_section(world, content, section, focus);
-    if created {
-        let preview = world.get::<PendingMusiclistCoverPath>(content).and_then(|path| {
-            world
-                .get::<PendingMusiclistCoverPreview>(content)
-                .filter(|preview| preview.path == path.0)
-                .map(|preview| preview.image.clone())
-        });
-        world
-            .entity_mut(pane)
-            .with_children(|body| spawn_selected_dialog_section(body, data, section, i18n, icons, preview));
+fn show_detail_section(world: &mut World, content: Entity, focus: Entity, section: DetailSection) {
+    let (pane, created) = ui_widget::show_retained_section(world, content, section, focus);
+    if !created {
+        return;
     }
+    let data = world
+        .get::<MusiclistDetailDialogContent>(content)
+        .expect("mounted detail content")
+        .data
+        .clone();
+    let i18n = world.resource::<crate::i18n::I18n>().clone();
+    let icons = world.resource::<ResSvgIcons>().icons.clone();
+    world
+        .entity_mut(pane)
+        .with_children(|body| spawn_selected_dialog_section(body, data, section, i18n, icons));
 }
 
 fn spawn_selected_dialog_section(
@@ -1679,7 +1152,6 @@ fn spawn_selected_dialog_section(
     section: DetailSection,
     i18n: crate::i18n::I18n,
     icons: crate::plugin::svg_icon::SvgIconsArc,
-    pending_preview: Option<Handle<Image>>,
 ) {
     match (data, section) {
         (
@@ -1690,53 +1162,53 @@ fn spawn_selected_dialog_section(
                 ..
             },
             DetailSection::Basic,
-        ) => spawn_dialog_section(
-            body,
-            DetailSection::Basic,
-            editable_basic_section(
-                musiclist.clone(),
+        ) => {
+            let fixed_name = (!can_rename).then(|| {
                 crate::ui::display_name::musiclist_display_name(
                     &i18n,
                     &musiclist,
                     name_owner.as_deref().map(|owner| (owner, musiclist.id.as_str())),
-                ),
-                i18n,
-                icons,
-                can_rename,
-                true,
-                local_detail_cover_hash(&musiclist),
-                None,
-                pending_preview,
-            ),
-        ),
+                )
+            });
+            spawn_dialog_section(body, form::local_editor(musiclist, fixed_name, i18n, icons));
+        }
         (DetailDialogData::Local { musiclist, .. }, DetailSection::Sharing) => {
             let allow_share = !crate::local_preview(body.world_mut()) && musiclist.can_be_shared();
+            spawn_dialog_section(body, sharing_section(musiclist, allow_share, i18n));
+        }
+        (DetailDialogData::Favorited { musiclist }, DetailSection::Basic) => {
+            let name = crate::ui::display_name::musiclist_display_name(&i18n, &musiclist, None);
             spawn_dialog_section(
                 body,
-                DetailSection::Sharing,
-                sharing_section(musiclist, allow_share, i18n),
+                (
+                    Node {
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(12.0),
+                        ..default()
+                    },
+                    children![
+                        readonly_field(i18n.t("musiclist-field-name"), missing_value(&i18n, &name)),
+                        cover_field(
+                            &i18n,
+                            false,
+                            favorited_detail_cover_hash(&musiclist),
+                            favorited_detail_remote_context(&musiclist),
+                            icons
+                        ),
+                        readonly_field(
+                            i18n.t("musiclist-field-description"),
+                            missing_value(&i18n, &musiclist.description)
+                        ),
+                        form::note_field(&i18n, musiclist.note),
+                    ],
+                ),
             );
         }
-        (DetailDialogData::Favorited { musiclist }, DetailSection::Basic) => spawn_dialog_section(
-            body,
-            DetailSection::Basic,
-            editable_basic_section(
-                musiclist.clone(),
-                crate::ui::display_name::musiclist_display_name(&i18n, &musiclist, None),
-                i18n,
-                icons,
-                false,
-                false,
-                favorited_detail_cover_hash(&musiclist),
-                favorited_detail_remote_context(&musiclist),
-                None,
-            ),
-        ),
         (DetailDialogData::Favorited { musiclist }, DetailSection::Favorite) => {
-            spawn_dialog_section(body, DetailSection::Favorite, favorite_section(musiclist, i18n));
+            spawn_dialog_section(body, favorite_section(musiclist, i18n));
         }
         (DetailDialogData::Favorited { musiclist }, DetailSection::Sharing) => {
-            spawn_dialog_section(body, DetailSection::Sharing, sharing_section(musiclist, false, i18n));
+            spawn_dialog_section(body, sharing_section(musiclist, false, i18n));
         }
         (
             DetailDialogData::Remote {
@@ -1750,7 +1222,6 @@ fn spawn_selected_dialog_section(
             DetailSection::Basic,
         ) => spawn_dialog_section(
             body,
-            DetailSection::Basic,
             remote_basic_section(
                 endpoint_id,
                 display_name,
@@ -1822,58 +1293,34 @@ fn apply_favorited_detail_refresh_if_current(
     let Some((content_entity, tab_bar_entity)) = target else {
         return false;
     };
-    let favorite_tab_is_active = world
-        .get::<ui_widget::TabBar>(tab_bar_entity)
-        .is_some_and(|tab_bar| tab_bar.active_index == 2);
-    let refreshed_data = DetailDialogData::Favorited {
-        musiclist: refreshed_musiclist,
-    };
     let Some(mut content) = world.get_mut::<MusiclistDetailDialogContent>(content_entity) else {
         return false;
     };
-    let changed = match &content.data {
-        DetailDialogData::Favorited { musiclist } => match &refreshed_data {
-            DetailDialogData::Favorited { musiclist: refreshed } => musiclist != refreshed,
-            _ => true,
-        },
-        _ => true,
+    let DetailDialogData::Favorited { musiclist } = &content.data else {
+        return false;
     };
-    content.data = refreshed_data.clone();
-    if !changed {
+    if musiclist == &refreshed_musiclist {
         return true;
     }
-    for section in [DetailSection::Sharing, DetailSection::Favorite] {
-        if let Some(pane) = crate::ui::widget::section_tabs::find_retained_section(world, content_entity, &section) {
-            let focus = crate::ui::widget::section_tabs::indexed_tab_focus(
-                world,
-                tab_bar_entity,
-                if section == DetailSection::Sharing { 1 } else { 2 },
-            );
-            ui_widget::focus::leave_subtree(world, pane, focus);
-            world.despawn(pane);
+    let source_changed = musiclist.source_data != refreshed_musiclist.source_data;
+    content.data = DetailDialogData::Favorited {
+        musiclist: refreshed_musiclist,
+    };
+    // The sharing pane only exports by ID. A sync changes the favorite facts,
+    // never the sharing actions or the user's draft on the basic pane.
+    if source_changed
+        && let Some(pane) = ui_widget::find_retained_section(world, content_entity, &DetailSection::Favorite)
+    {
+        let focus = ui_widget::tab_focus(world, tab_bar_entity, DetailSection::Favorite as usize);
+        let visible = world
+            .get::<Node>(pane)
+            .is_some_and(|node| node.display != Display::None);
+        ui_widget::focus::leave_subtree(world, pane, focus);
+        world.despawn(pane);
+        if visible {
+            show_detail_section(world, content_entity, focus, DetailSection::Favorite);
         }
     }
-
-    if favorite_tab_is_active {
-        let Some(i18n) = world.get_resource::<crate::i18n::I18n>().cloned() else {
-            return true;
-        };
-        let Some(icons) = world.get_resource::<ResSvgIcons>().map(|icons| icons.icons.clone()) else {
-            return true;
-        };
-        let focus = crate::ui::widget::section_tabs::indexed_tab_focus(world, tab_bar_entity, 2);
-        show_detail_section(
-            world,
-            content_entity,
-            focus,
-            refreshed_data,
-            DetailSection::Favorite,
-            i18n,
-            icons,
-        );
-        world.flush();
-    }
-
     true
 }
 
@@ -1918,118 +1365,55 @@ fn show_detail_dialog(world: &mut World, data: DetailDialogData, existing: Optio
     let clone_label = i18n.t("musiclist-clone");
     let favorite_action_label = i18n.t("musiclist-favorite");
     let save_note_label = i18n.t("musiclist-save-note");
-    let local_data = data.clone();
-    let body_i18n = i18n.clone();
-    let footer_i18n = i18n.clone();
-    let close_icon = icons.x();
-    let body = SpawnWith(move |body: &mut ChildSpawner| match local_data.clone() {
-        DetailDialogData::Local {
-            musiclist,
-            can_rename,
-            can_delete,
-            name_owner,
-        } => {
-            let tab_bar = spawn_tab_bar(body, &[basic_label.clone(), sharing_label.clone()]);
-            let data = DetailDialogData::Local {
-                musiclist,
-                can_rename,
-                can_delete,
-                name_owner,
-            };
-            body.spawn((
+    let footer_i18n = i18n;
+    let close_button = (close_label.clone(), icons.x());
+    let body_data = data.clone();
+    let body = SpawnWith(move |body: &mut ChildSpawner| {
+        use DetailSection::{Basic, Favorite, Sharing};
+        let sections: &'static [_] = match &body_data {
+            DetailDialogData::Local { .. } => &[Basic, Sharing],
+            DetailDialogData::Favorited { .. } => &[Basic, Sharing, Favorite],
+            DetailDialogData::Remote { .. } => &[Basic],
+        };
+        let labels = [basic_label.as_str(), sharing_label.as_str(), favorite_label.as_str()];
+        let tab_bar = body
+            .spawn((
+                MusiclistDetailDialogTabBar,
+                ui_widget::tab_bar(&labels[..sections.len()], 0),
+            ))
+            .id();
+        let viewport = body.target_entity();
+        let content = body
+            .spawn((
                 MusiclistDetailDialogContent {
                     tab_bar,
-                    data: data.clone(),
+                    data: body_data,
                 },
                 Node {
                     flex_direction: FlexDirection::Column,
                     ..default()
                 },
-                Children::spawn(SpawnWith(move |content: &mut ChildSpawner| {
-                    let viewport = content.target_entity();
-                    show_detail_section(
-                        content.world_mut(),
-                        viewport,
-                        tab_bar,
-                        data,
-                        DetailSection::Basic,
-                        body_i18n.clone(),
-                        icons.clone(),
-                    );
-                })),
-            ));
-        }
-        DetailDialogData::Favorited { musiclist } => {
-            let tab_bar = spawn_tab_bar(
-                body,
-                &[basic_label.clone(), sharing_label.clone(), favorite_label.clone()],
-            );
-            let data = DetailDialogData::Favorited { musiclist };
-            body.spawn((
-                MusiclistDetailDialogContent {
-                    tab_bar,
-                    data: data.clone(),
-                },
-                Node {
-                    flex_direction: FlexDirection::Column,
-                    ..default()
-                },
-                Children::spawn(SpawnWith(move |content: &mut ChildSpawner| {
-                    let viewport = content.target_entity();
-                    show_detail_section(
-                        content.world_mut(),
-                        viewport,
-                        tab_bar,
-                        data,
-                        DetailSection::Basic,
-                        body_i18n.clone(),
-                        icons.clone(),
-                    );
-                })),
-            ));
-        }
-        DetailDialogData::Remote {
-            endpoint_id,
-            display_name,
-            remote_musiclist_id,
-            musiclist,
-            revision_id,
-            resolved_cover_hash,
-        } => {
-            let tab_bar = spawn_tab_bar(body, std::slice::from_ref(&basic_label));
-            let data = DetailDialogData::Remote {
-                endpoint_id,
-                display_name,
-                remote_musiclist_id,
-                musiclist,
-                revision_id,
-                resolved_cover_hash,
-            };
-            body.spawn((
-                MusiclistDetailDialogContent {
-                    tab_bar,
-                    data: data.clone(),
-                },
-                Node {
-                    flex_direction: FlexDirection::Column,
-                    ..default()
-                },
-                Children::spawn(SpawnWith(move |content: &mut ChildSpawner| {
-                    let viewport = content.target_entity();
-                    show_detail_section(
-                        content.world_mut(),
-                        viewport,
-                        tab_bar,
-                        data,
-                        DetailSection::Basic,
-                        body_i18n.clone(),
-                        icons.clone(),
-                    );
-                })),
-            ));
-        }
+            ))
+            .id();
+        let world = body.world_mut();
+        world
+            .entity_mut(tab_bar)
+            .observe(move |ev: On<ui_widget::TabChanged>, mut commands: Commands| {
+                let Some(&section) = sections.get(ev.index) else {
+                    return;
+                };
+                commands.queue(move |world: &mut World| {
+                    if world.get::<MusiclistDetailDialogContent>(content).is_none() {
+                        return;
+                    }
+                    crate::ui::catalog_refresh::reset_scroll_viewport(world, viewport);
+                    let focus = ui_widget::tab_focus(world, tab_bar, section as usize);
+                    show_detail_section(world, content, focus, section);
+                });
+            });
+        show_detail_section(world, content, tab_bar, Basic);
     });
-    let footer = SpawnWith(move |footer: &mut ChildSpawner| match data.clone() {
+    let footer = SpawnWith(move |footer: &mut ChildSpawner| match data {
         DetailDialogData::Local {
             musiclist, can_delete, ..
         } => {
@@ -2089,6 +1473,7 @@ fn show_detail_dialog(world: &mut World, data: DetailDialogData, existing: Optio
                         ui_widget::design_system::ButtonKind::Primary,
                         None,
                     ),
+                    form::Submit::default(),
                     detail_save_button_observer(footer_i18n.clone()),
                 )),
             )));
@@ -2111,6 +1496,7 @@ fn show_detail_dialog(world: &mut World, data: DetailDialogData, existing: Optio
                         ui_widget::design_system::ButtonKind::Primary,
                         None,
                     ),
+                    form::Submit::default(),
                     detail_save_button_observer(footer_i18n.clone()),
                 )),
             )));
@@ -2231,43 +1617,11 @@ fn show_detail_dialog(world: &mut World, data: DetailDialogData, existing: Optio
             title.as_str(),
             680.0,
             720.0,
-            close_icon,
+            close_button,
             body,
             footer,
         );
     }
-}
-
-pub(crate) fn on_musiclist_detail_tab_changed(ev: On<ui_widget::TabChanged>, mut commands: Commands) {
-    let (tab_bar, index) = (ev.tab_bar_entity, ev.index);
-    commands.queue(move |world: &mut World| {
-        if world.get::<MusiclistDetailDialogTabBar>(tab_bar).is_none() {
-            return;
-        }
-        let targets: Vec<Entity> = world
-            .query::<(Entity, &MusiclistDetailDialogContent)>()
-            .iter(world)
-            .filter_map(|(entity, content)| (content.tab_bar == tab_bar).then_some(entity))
-            .collect();
-        let i18n = world.resource::<crate::i18n::I18n>().clone();
-        let icons = world.resource::<ResSvgIcons>().icons.clone();
-        for content in targets {
-            let Some(data) = read_detail_draft(world, content) else {
-                continue;
-            };
-            let section = match (&data, index) {
-                (_, 0) => DetailSection::Basic,
-                (DetailDialogData::Local { .. } | DetailDialogData::Favorited { .. }, 1) => DetailSection::Sharing,
-                (DetailDialogData::Favorited { .. }, 2) => DetailSection::Favorite,
-                _ => continue,
-            };
-            if let Some(parent) = world.get::<ChildOf>(content).map(ChildOf::parent) {
-                crate::ui::catalog_refresh::reset_scroll_viewport(world, parent);
-            }
-            let focus = crate::ui::widget::section_tabs::indexed_tab_focus(world, tab_bar, index);
-            show_detail_section(world, content, focus, data, section, i18n.clone(), icons.clone());
-        }
-    });
 }
 
 pub(crate) fn on_open_musiclist_detail_dialog(
@@ -2304,18 +1658,19 @@ mod tests {
     };
     use ui_widget::controls::toast::{ShowToast, ToastLevel};
 
+    use super::form::{
+        DetailCoverSelectButton, DetailDescriptionInput, DetailNameInput, DetailNoteInput, MusiclistCoverPreview,
+        load_musiclist_cover_preview, on_musiclist_cover_selected,
+    };
     use super::{
-        DetailCoverSelectButton, DetailDescriptionInput, DetailDialogActionKey, DetailDialogData, DetailNameInput,
-        DetailNoteInput, ExportClickAction, ExportMusiclistButton, LoadedRemoteMusiclistDetail, MusiclistCoverPreview,
+        DetailDialogActionKey, DetailDialogData, ExportClickAction, ExportMusiclistButton, LoadedRemoteMusiclistDetail,
         MusiclistDetailActionState, MusiclistDetailDialogContent, MusiclistDetailDialogSection,
         MusiclistDetailDialogState, MusiclistDetailDialogTabBar, MusiclistDetailDialogTarget, MusiclistDetailSaveGuard,
         MusiclistDetailSaveInFlight, MusiclistDetailSaveState, MusiclistDetailUnfavoriteGuard,
-        OpenMusiclistDetailDialog, PendingMusiclistCoverPath, apply_edit_inputs, apply_export_completion,
-        apply_favorited_detail_refresh_if_current, apply_note_input, clone_from_favorite_task,
-        cover_select_button_observer, export_button_observer, export_click_action, favorite_refresh_value_key,
+        OpenMusiclistDetailDialog, apply_export_completion, apply_favorited_detail_refresh_if_current,
+        clone_from_favorite_task, export_button_observer, export_click_action, favorite_refresh_value_key,
         finish_detail_action, finish_save_musiclist_failure, finish_save_musiclist_success,
-        finish_unfavorite_musiclist_success, load_musiclist_cover_preview, on_musiclist_detail_tab_changed,
-        on_open_musiclist_detail_dialog, save_musiclist_task, short_revision, spawn_detail_dialog,
+        finish_unfavorite_musiclist_success, on_open_musiclist_detail_dialog, short_revision, spawn_detail_dialog,
         sync_favorited_detail_task, try_begin_detail_action, try_begin_save_musiclist,
     };
     use crate::{
@@ -2689,9 +2044,8 @@ mod tests {
     }
 
     #[test]
-    fn active_favorite_section_rebuilds_with_refreshed_partial_counts() {
+    fn favorite_refresh_updates_partial_counts_without_removing_the_export_action() {
         let mut app = dialog_test_app();
-        app.add_observer(on_musiclist_detail_tab_changed);
         app.insert_resource(MusiclistDetailDialogState { generation: 5 });
         spawn_detail_dialog(
             app.world_mut(),
@@ -2737,6 +2091,28 @@ mod tests {
         args.set("total", 6_i64);
         let partial = i18n.t_args("musiclist-sync-state-partial", &args);
         assert!(texts_below::<MusiclistDetailDialogSection>(&mut app).contains(&partial));
+
+        app.world_mut()
+            .get_mut::<ui_widget::TabBar>(tab_bar)
+            .unwrap()
+            .active_index = 1;
+        app.world_mut().trigger(ui_widget::TabChanged {
+            tab_bar_entity: tab_bar,
+            index: 1,
+        });
+        app.update();
+        let export = app
+            .world_mut()
+            .query_filtered::<Entity, With<ExportMusiclistButton>>()
+            .single(app.world())
+            .unwrap();
+        assert!(apply_favorited_detail_refresh_if_current(
+            app.world_mut(),
+            "favorite-a",
+            5,
+            favorited_musiclist("favorite-a", ContentSyncState::Synced, None),
+        ));
+        assert!(app.world().get::<ExportMusiclistButton>(export).is_some());
     }
 
     fn dialog_test_app() -> App {
@@ -2883,7 +2259,6 @@ mod tests {
     #[test]
     fn default_favorites_rename_ui_default_local_keeps_sharing_and_export_available() {
         let mut app = dialog_test_app();
-        app.add_observer(on_musiclist_detail_tab_changed);
         spawn_detail_dialog(
             app.world_mut(),
             DetailDialogData::Local {
@@ -3508,7 +2883,6 @@ mod tests {
     #[test]
     fn favorited_update_and_unfavorite_actions_only_appear_in_favorite_tab() {
         let mut app = dialog_test_app();
-        app.add_observer(on_musiclist_detail_tab_changed);
         let i18n = app.world().resource::<crate::i18n::I18n>().clone();
         let update = i18n.t("musiclist-sync");
         let unfavorite = i18n.t("musiclist-unfavorite");
@@ -3571,7 +2945,6 @@ mod tests {
             local_preview: true,
             ..default()
         });
-        app.add_observer(on_musiclist_detail_tab_changed);
         spawn_detail_dialog(app.world_mut(), local_dialog_data("Local collection"));
         app.update();
         let world = app.world_mut();
@@ -3592,7 +2965,6 @@ mod tests {
     #[test]
     fn switching_detail_tab_keeps_the_previous_section_hidden() {
         let mut app = dialog_test_app();
-        app.add_observer(on_musiclist_detail_tab_changed);
         spawn_detail_dialog(app.world_mut(), local_dialog_data("Original name"));
         app.update();
 
@@ -3607,10 +2979,9 @@ mod tests {
         });
         app.update();
 
-        let mut sections = app.world_mut().query::<(
-            &crate::ui::widget::section_tabs::RetainedSection<super::DetailSection>,
-            &Node,
-        )>();
+        let mut sections = app
+            .world_mut()
+            .query::<(&ui_widget::RetainedSection<super::DetailSection>, &Node)>();
         assert_eq!(sections.iter(app.world()).count(), 2);
         assert!(
             sections
@@ -3627,9 +2998,9 @@ mod tests {
     }
 
     #[test]
-    fn switching_back_to_basic_rebuilds_inputs_from_current_draft() {
+    fn switching_back_to_basic_keeps_the_original_editor_and_draft() {
         let mut app = dialog_test_app();
-        app.add_observer(on_musiclist_detail_tab_changed);
+        app.add_plugins(ui_widget::TabBarPlugin);
         spawn_detail_dialog(app.world_mut(), local_dialog_data("Original name"));
         app.update();
 
@@ -3650,25 +3021,22 @@ mod tests {
             .0 = "Unconfirmed edit".to_string();
 
         for index in [1, 0] {
-            app.world_mut().commands().trigger(ui_widget::TabChanged {
-                tab_bar_entity: tab_bar,
-                index,
-            });
+            let entity = ui_widget::tab_button(app.world(), tab_bar, index).unwrap();
+            app.world_mut().trigger(ui_widget::TapActivate { entity });
             app.update();
+            assert_eq!(
+                app.world().get::<ui_widget::TabBar>(tab_bar).unwrap().active_index,
+                index
+            );
         }
 
-        let name = app
-            .world_mut()
-            .query_filtered::<&ui_widget::TextInputValue, With<DetailNameInput>>()
-            .single(app.world())
-            .expect("rebuilt basic section should have one name input");
+        let name = app.world().get::<ui_widget::TextInputValue>(input).unwrap();
         assert_eq!(name.0, "Unconfirmed edit");
     }
 
     #[test]
     fn switching_detail_tab_resets_dialog_body_scroll_to_top() {
         let mut app = dialog_test_app();
-        app.add_observer(on_musiclist_detail_tab_changed);
         spawn_detail_dialog(app.world_mut(), local_dialog_data("Original name"));
         app.update();
 
@@ -3702,46 +3070,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_edit_inputs_rejects_blank_name() {
-        let musiclist = MusicList {
-            name: "Existing".to_string(),
-            description: "old".to_string(),
-            note: "old note".to_string(),
-            ..MusicList::default()
-        };
-
-        let updated = apply_edit_inputs(
-            musiclist,
-            Some(String::new()),
-            Some("new description".to_string()),
-            Some("new note".to_string()),
-        );
-
-        assert!(matches!(
-            updated,
-            Err(lianyin_share::user_text::UserTextValidationError::Empty)
-        ));
-    }
-
-    #[test]
-    fn apply_note_input_updates_only_note() {
-        let musiclist = MusicList {
-            name: "Existing name".to_string(),
-            description: "Existing description".to_string(),
-            note: "old note".to_string(),
-            cover: "existing-cover".to_string(),
-            ..MusicList::default()
-        };
-
-        let updated = apply_note_input(musiclist, Some("new note".to_string())).expect("valid note");
-
-        assert_eq!(updated.name, "Existing name");
-        assert_eq!(updated.description, "Existing description");
-        assert_eq!(updated.cover, "existing-cover");
-        assert_eq!(updated.note, "new note");
-    }
-
-    #[test]
     fn favorited_save_note_payload_does_not_change_readonly_remote_fields() {
         let musiclist = MusicList {
             id: "favorite-local".to_string(),
@@ -3756,18 +3084,34 @@ mod tests {
             ..MusicList::default()
         };
 
-        let updated =
-            apply_note_input(musiclist.clone(), Some("new private note".to_string())).expect("valid private note");
-
-        assert_eq!(updated.name, musiclist.name);
-        assert_eq!(updated.description, musiclist.description);
-        assert_eq!(updated.cover, musiclist.cover);
-        assert_eq!(updated.shared, musiclist.shared);
-        assert_eq!(updated.source_mode, musiclist.source_mode);
-        assert_eq!(updated.source_data, musiclist.source_data);
-        assert_eq!(updated.baseline_revision, musiclist.baseline_revision);
-        assert_eq!(updated.music_count, musiclist.music_count);
-        assert_eq!(updated.note, "new private note");
+        let mut app = dialog_test_app();
+        spawn_detail_dialog(
+            app.world_mut(),
+            DetailDialogData::Favorited {
+                musiclist: musiclist.clone(),
+            },
+        );
+        app.update();
+        let world = app.world_mut();
+        let content = world
+            .query_filtered::<Entity, With<MusiclistDetailDialogContent>>()
+            .single(world)
+            .unwrap();
+        let note = world
+            .query_filtered::<Entity, With<DetailNoteInput>>()
+            .single(world)
+            .unwrap();
+        world.get_mut::<ui_widget::TextInputValue>(note).unwrap().0 = "new private note".into();
+        let (original, fields) = super::read_detail_draft(world, content).unwrap();
+        let updated = super::update_payload(original, &fields.normalized().unwrap());
+        assert_eq!(
+            updated.musiclist,
+            MusicList {
+                note: "new private note".into(),
+                ..musiclist
+            }
+        );
+        assert!(updated.cover_upload_path.is_none());
     }
 
     #[test]
@@ -4496,7 +3840,6 @@ mod tests {
     fn musiclist_export_ui_favorited_uses_basic_sharing_favorite_and_exact_hint() {
         let mut app = dialog_test_app();
         app.insert_resource(build_i18n("zh-CN"));
-        app.add_observer(on_musiclist_detail_tab_changed);
         spawn_detail_dialog(
             app.world_mut(),
             DetailDialogData::Favorited {
@@ -4572,7 +3915,6 @@ mod tests {
     fn assert_detail_has_export_entry(data: DetailDialogData, sharing_index: usize) {
         let mut app = dialog_test_app();
         app.init_resource::<MusiclistDetailActionState>();
-        app.add_observer(on_musiclist_detail_tab_changed);
         spawn_detail_dialog(app.world_mut(), data);
         app.update();
         let tab_bar = app
@@ -4625,37 +3967,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn musiclist_cover_picker_opens_file_browser_with_supported_extensions() {
-        let mut app = App::new();
-        app.init_resource::<BrowserRequests>()
-            .add_observer(capture_browser_request);
-        let button = app
-            .world_mut()
-            .spawn((
-                DetailCoverSelectButton,
-                cover_select_button_observer("musiclist-cover".to_string()),
-            ))
-            .id();
-
-        app.world_mut().trigger(Activate { entity: button });
-        app.update();
-
-        assert_eq!(
-            app.world().resource::<BrowserRequests>().0,
-            vec![(
-                PathBrowserPurpose::MusiclistCover {
-                    musiclist_id: "musiclist-cover".to_string(),
-                },
-                BrowserSelectionMode::File,
-                Some(vec![
-                    "jpg".to_string(),
-                    "jpeg".to_string(),
-                    "png".to_string(),
-                    "webp".to_string()
-                ]),
-            )]
-        );
+    fn cover_preview(app: &mut App) -> Entity {
+        app.world_mut()
+            .query_filtered::<Entity, With<MusiclistCoverPreview>>()
+            .single(app.world())
+            .unwrap()
     }
 
     #[test]
@@ -4686,7 +4002,7 @@ mod tests {
         .init_resource::<crate::plugin::ui_redraw_burst::UiRedrawBurst>()
         .add_message::<bevy::window::RequestRedraw>()
         .add_observer(capture_async_task)
-        .add_observer(super::on_musiclist_cover_selected);
+        .add_observer(on_musiclist_cover_selected);
         crate::plugin::async_task::install_deferred_tasks(&mut app);
         spawn_detail_dialog(app.world_mut(), local_dialog_data("Original"));
         app.update();
@@ -4706,6 +4022,7 @@ mod tests {
             .query_filtered::<Entity, With<DetailCoverSelectButton>>()
             .single(app.world())
             .unwrap();
+        let preview = cover_preview(&mut app);
         for deliver in [false, true] {
             app.world_mut().trigger(Activate { entity: cover });
             app.update();
@@ -4730,9 +4047,7 @@ mod tests {
             if deliver {
                 // Only the typed result is substituted; both real dialogs and close paths remain in use.
                 app.world_mut().trigger(BrowserSelected::File {
-                    purpose: PathBrowserPurpose::MusiclistCover {
-                        musiclist_id: "local-list".into(),
-                    },
+                    purpose: PathBrowserPurpose::MusiclistCover { preview },
                     path: "/fixture/selected.png".into(),
                 });
                 app.world_mut().trigger(CloseFolderBrowser);
@@ -4756,58 +4071,13 @@ mod tests {
                 1
             );
         }
-        let content = app
-            .world_mut()
-            .query::<&PendingMusiclistCoverPath>()
-            .single(app.world())
-            .unwrap();
-        assert_eq!(content.0, "/fixture/selected.png");
-    }
-
-    #[test]
-    fn musiclist_cover_picker_keeps_only_matching_selected_file() {
-        let mut app = App::new();
-        app.init_resource::<CapturedAsyncTasks>()
-            .add_observer(super::on_musiclist_cover_selected)
-            .add_observer(capture_async_task);
-        let tab_bar = app.world_mut().spawn_empty().id();
-        let content = app
-            .world_mut()
-            .spawn(MusiclistDetailDialogContent {
-                tab_bar,
-                data: local_dialog_data("Cover target"),
-            })
-            .id();
-
-        app.world_mut().trigger(BrowserSelected::Directory {
-            purpose: PathBrowserPurpose::MusiclistCover {
-                musiclist_id: "local-list".to_string(),
-            },
-            path: "/tmp/wrong-directory".to_string(),
-        });
-        app.world_mut().trigger(BrowserSelected::File {
-            purpose: PathBrowserPurpose::MusiclistCover {
-                musiclist_id: "another-list".to_string(),
-            },
-            path: "/tmp/wrong-id.png".to_string(),
-        });
-        app.update();
-        assert!(app.world().get::<PendingMusiclistCoverPath>(content).is_none());
-
-        app.world_mut().trigger(BrowserSelected::File {
-            purpose: PathBrowserPurpose::MusiclistCover {
-                musiclist_id: "local-list".to_string(),
-            },
-            path: "/tmp/selected.png".to_string(),
-        });
-        app.update();
         assert_eq!(
             app.world()
-                .get::<PendingMusiclistCoverPath>(content)
-                .map(|path| path.0.as_str()),
-            Some("/tmp/selected.png")
+                .get::<MusiclistCoverPreview>(preview)
+                .unwrap()
+                .selected_path(),
+            Some("/fixture/selected.png")
         );
-        assert!(app.world().resource::<CapturedAsyncTasks>().0.is_empty());
     }
 
     #[tokio::test]
@@ -4822,8 +4092,7 @@ mod tests {
                 .init_resource::<crate::plugin::ui_redraw_burst::UiRedrawBurst>()
                 .add_message::<bevy::window::RequestRedraw>()
                 .add_observer(capture_async_task)
-                .add_observer(super::on_musiclist_cover_selected)
-                .add_observer(on_musiclist_detail_tab_changed);
+                .add_observer(on_musiclist_cover_selected);
             crate::plugin::async_task::install_deferred_tasks(&mut app);
             spawn_detail_dialog(app.world_mut(), local_dialog_data("Original"));
             app.update();
@@ -4870,10 +4139,9 @@ mod tests {
                 app.world_mut().get_mut::<ui_widget::TextInputValue>(name).unwrap().0 = "New unsaved name".into();
                 None
             } else {
+                let preview = cover_preview(&mut app);
                 app.world_mut().trigger(BrowserSelected::File {
-                    purpose: PathBrowserPurpose::MusiclistCover {
-                        musiclist_id: "local-list".into(),
-                    },
+                    purpose: PathBrowserPurpose::MusiclistCover { preview },
                     path: "/fixture/new-cover.png".into(),
                 });
                 app.update();
@@ -4918,26 +4186,26 @@ mod tests {
                 index: 0,
             });
             app.update();
-            let rebuilt_name = app
+            let retained_name = app
                 .world_mut()
                 .query_filtered::<&ui_widget::TextInputValue, With<DetailNameInput>>()
                 .single(app.world())
                 .unwrap();
             assert_eq!(
-                rebuilt_name.0,
+                retained_name.0,
                 if change == "name" {
                     "New unsaved name"
                 } else {
                     "Submitted name"
                 },
-                "Tab rebuild must retain the current draft after save completion"
+                "Switching tabs must retain the draft after save completion"
             );
             app.world_mut().trigger(ui_widget::TabChanged {
                 tab_bar_entity: tab,
                 index: 1,
             });
             app.update();
-            // Save from Sharing, where the name inputs are absent, using the current draft.
+            // Saving from Sharing must read the hidden editor.
             app.world_mut().trigger(Activate { entity: save });
             app.update();
             let mut task = app.world_mut().resource_mut::<CapturedAsyncTasks>().0.pop().unwrap();
@@ -4982,6 +4250,7 @@ mod tests {
         spawn_detail_dialog(app.world_mut(), local_dialog_data("Cover target"));
         app.update();
 
+        let preview_entity = cover_preview(&mut app);
         let cover_button = app
             .world_mut()
             .query_filtered::<Entity, With<DetailCoverSelectButton>>()
@@ -4993,7 +4262,7 @@ mod tests {
             app.world().resource::<BrowserRequests>().0,
             vec![(
                 PathBrowserPurpose::MusiclistCover {
-                    musiclist_id: "local-list".to_string(),
+                    preview: preview_entity
                 },
                 BrowserSelectionMode::File,
                 Some(vec![
@@ -5012,17 +4281,12 @@ mod tests {
             .into_owned();
         app.world_mut().trigger(BrowserSelected::File {
             purpose: PathBrowserPurpose::MusiclistCover {
-                musiclist_id: "local-list".to_string(),
+                preview: preview_entity,
             },
             path: preview_path.clone(),
         });
         app.update();
 
-        let preview_entity = app
-            .world_mut()
-            .query_filtered::<Entity, With<MusiclistCoverPreview>>()
-            .single(app.world())
-            .expect("actual dialog cover preview");
         let mut preview_task = app
             .world_mut()
             .resource_mut::<CapturedAsyncTasks>()
@@ -5051,6 +4315,10 @@ mod tests {
             .expect("decoded preview image");
         assert_eq!(preview_image.width(), 256);
         assert_eq!(preview_image.height(), 256);
+        assert_eq!(
+            app.world().get::<ImageNode>(preview_entity).unwrap().rect,
+            Some(Rect::new(0.0, 0.0, 256.0, 256.0))
+        );
 
         let tab_bar = app
             .world_mut()
@@ -5067,17 +4335,10 @@ mod tests {
             index: 0,
         });
         app.update();
-        let rebuilt_preview = app
-            .world_mut()
-            .query_filtered::<&ImageNode, With<MusiclistCoverPreview>>()
-            .single(app.world())
-            .expect("rebuilt dialog cover preview");
-        assert!(
-            app.world()
-                .resource::<Assets<Image>>()
-                .get(&rebuilt_preview.image)
-                .is_some(),
-            "selected preview should survive switching tabs"
+        assert_eq!(
+            cover_preview(&mut app),
+            preview_entity,
+            "switching sections retains the loaded preview"
         );
 
         let footer = app
@@ -5125,77 +4386,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn musiclist_detail_save_sends_selected_cover_path() {
-        let guard = MusiclistDetailSaveGuard {
-            musiclist_id: "musiclist-cover".to_string(),
-            button_entity: Entity::from_bits(41),
-            token: 1,
-        };
-        let mut task = save_musiclist_task(
-            MusicList {
-                id: "musiclist-cover".to_string(),
-                ..MusicList::default()
-            },
-            Some("/tmp/selected.png".to_string()),
-            guard,
-            build_i18n("en"),
-        );
-        let run = task.0.take().expect("save task body");
-        let (ivk_tx, mut ivk_rx) = tokio::sync::mpsc::channel(1);
-        let responder = tokio::spawn(async move {
-            match ivk_rx.recv().await.expect("update musiclist invoke") {
-                Ivk::UpdateMusiclist(reply, params) => {
-                    assert_eq!(params.musiclist.id, "musiclist-cover");
-                    assert_eq!(params.cover_upload_path.as_deref(), Some("/tmp/selected.png"));
-                    reply.send(Ok(())).expect("reply update result");
-                }
-                _ => panic!("expected update musiclist invoke"),
-            }
-        });
-
-        let _ = run(InvokeSender { ivk_tx }).await.expect("save command queue");
-        responder.await.expect("update responder");
-
-        let mut task = save_musiclist_task(
-            MusicList {
-                id: "musiclist-without-cover".to_string(),
-                ..MusicList::default()
-            },
-            None,
-            MusiclistDetailSaveGuard {
-                musiclist_id: "musiclist-without-cover".to_string(),
-                button_entity: Entity::from_bits(42),
-                token: 2,
-            },
-            build_i18n("en"),
-        );
-        let run = task.0.take().expect("save task body without cover");
-        let (ivk_tx, mut ivk_rx) = tokio::sync::mpsc::channel(1);
-        let responder = tokio::spawn(async move {
-            match ivk_rx.recv().await.expect("update musiclist invoke") {
-                Ivk::UpdateMusiclist(reply, params) => {
-                    assert_eq!(params.musiclist.id, "musiclist-without-cover");
-                    assert_eq!(params.cover_upload_path, None);
-                    reply.send(Ok(())).expect("reply update result");
-                }
-                _ => panic!("expected update musiclist invoke"),
-            }
-        });
-
-        let _ = run(InvokeSender { ivk_tx })
-            .await
-            .expect("save command queue without cover");
-        responder.await.expect("update responder");
-    }
-
-    #[tokio::test]
     async fn musiclist_export_ui_desktop_click_selection_and_completion_use_actual_observers() {
         let mut app = dialog_test_app();
         app.init_resource::<MusiclistDetailActionState>()
             .init_resource::<CapturedAsyncTasks>()
             .init_resource::<BrowserRequests>()
             .init_resource::<ToastMessages>()
-            .add_observer(on_musiclist_detail_tab_changed)
             .add_observer(super::on_export_directory_selected)
             .add_observer(capture_async_task)
             .add_observer(capture_browser_request)
@@ -5534,7 +4730,6 @@ mod tests {
             .init_resource::<ToastMessages>()
             .add_observer(capture_async_task)
             .add_observer(super::on_ml_share_toggle)
-            .add_observer(on_musiclist_detail_tab_changed)
             .add_observer(|event: On<ShowToast>, mut toasts: ResMut<ToastMessages>| {
                 toasts.0.push(event.message.clone())
             });

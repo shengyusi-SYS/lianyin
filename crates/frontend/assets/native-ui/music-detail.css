@@ -29,12 +29,11 @@
 .ordinary-track-page .ordinary-track-credits { gap: 4px; }
 .ordinary-track-credit-row { max-width: 100%; min-width: 0px; flex-wrap: wrap; align-items: center; row-gap: 4px; column-gap: 6px; }
 .ly-ordinary .button.ordinary-track-credit-link {
-  height: auto; min-height: 36px; max-width: 100%; justify-content: flex-start; padding: 4px 8px; gap: 4px; border-width: 0px;
+  height: auto; min-height: var(--ly-action-height); max-width: 100%; justify-content: flex-start; padding: 4px 8px; gap: 4px; border-width: 0px;
 }
 .ordinary-track-credit-link .button-label { text-align: left; }
 .ly-ordinary .ordinary-track-credit-link .button-icon { width: 14px; height: 14px; color: var(--ly-muted); }
 .ordinary-track-actions { grid-column: 2; align-self: start; min-width: 0px; flex-wrap: wrap; row-gap: 4px; column-gap: 8px; }
-.ly-ordinary .ordinary-track-actions > .button { min-height: 36px; border-width: 0px; }
 .ordinary-track-identity.has-actions .ordinary-track-cover { grid-row: span 2; }
 .ordinary-track-identity.has-actions .ordinary-track-identity-copy { align-self: end; }
 
@@ -101,8 +100,6 @@
   .ordinary-track-identity.has-actions .ordinary-track-cover { grid-row: span 1; align-self: start; }
   .ordinary-track-identity.has-actions .ordinary-track-identity-copy { align-self: center; }
   .ordinary-track-actions { grid-column: 1 / -1; }
-  .ly-ordinary .ordinary-track-actions > .button, .ly-ordinary .button.ordinary-track-credit-link { min-height: 44px; }
-  .ly-ordinary .ly-select-bounded.ordinary-track-selector { min-height: 44px; }
   .ordinary-track-page .ordinary-track-sections { gap: 12px; }
   .ordinary-track-page .ordinary-track-section { gap: 10px; padding: 12px; }
 }

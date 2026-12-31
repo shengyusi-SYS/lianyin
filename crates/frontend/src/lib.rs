@@ -7,12 +7,14 @@ use bevy::{
     window::PrimaryWindow,
 };
 
+use crate::plugin::open_files::ForegroundInbox;
 use crate::plugin::window_power::initial_winit_settings;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::plugin::window_power::{
     FrontendUpdateDiagnostics, initial_desktop_window_power_state, initial_desktop_window_power_timing,
     log_frontend_update_count_per_5s,
 };
+#[cfg(any(target_os = "android", target_os = "ios"))]
 use lianyin_share::frontend_wake::FrontendWakeHandle;
 use lianyin_share::startup_diagnostics::{
     StartupOutcomeClass, StartupPhase, enable_startup_tracing, startup_milestone, trace_startup_milestone,
@@ -114,20 +116,15 @@ pub(crate) fn local_preview(world: &World) -> bool {
         .is_some_and(|options| options.local_preview)
 }
 
-#[derive(Clone)]
 pub struct FrontendStartupInput {
     pub exit: Option<crate::host_exit::ExitControl>,
     pub logging: Option<lianyin_logging::LogControl>,
     pub mode: FrontendStartupMode,
     pub bootstrap_client: Option<BootstrapClient>,
     pub startup_recovery_client: Option<StartupRecoveryClient>,
-    pub foreground_activation_rx: Option<crossbeam_channel::Receiver<()>>,
-    pub foreground_activation_wake: Option<FrontendWakeHandle>,
+    pub foreground: Option<ForegroundInbox>,
     pub startup_options: FrontendStartupOptions,
 }
-
-#[derive(Resource, Clone)]
-pub struct ForegroundActivationReceiver(pub crossbeam_channel::Receiver<()>);
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
 #[derive(Resource)]
@@ -384,6 +381,11 @@ fn run_inner(
         file_path: crate::runtime_assets::desktop_asset_root()
             .to_string_lossy()
             .into_owned(),
+        #[cfg(all(feature = "ui-debug", debug_assertions, not(target_os = "ios")))]
+        watch_for_changes_override: fixture
+            .as_ref()
+            .is_some_and(|fixture| !fixture.watch_assets)
+            .then_some(false),
         ..default()
     });
 
@@ -433,11 +435,14 @@ fn run_inner(
         mode,
         bootstrap_client,
         startup_recovery_client,
-        foreground_activation_rx,
-        foreground_activation_wake,
+        foreground,
         startup_options,
     } = startup;
     let start_hidden = should_start_window_hidden(startup_options, &mode);
+    let ui_wake = foreground
+        .as_ref()
+        .map(ForegroundInbox::wake_handle)
+        .unwrap_or_default();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let initial_gui_lifecycle_state = match &mode {
         FrontendStartupMode::SetupHost if bootstrap_client.is_some() => lifecycle::GuiLifecycleState::SetupHost,
@@ -449,8 +454,7 @@ fn run_inner(
     };
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let desktop_wake_bus =
-        plugin::desktop_wake::DesktopWakeBus::new(foreground_activation_wake.clone().unwrap_or_default());
+    let desktop_wake_bus = plugin::desktop_wake::DesktopWakeBus::new(ui_wake);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let terminal_exit_wake_handle = desktop_wake_bus.handle();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -474,8 +478,6 @@ fn run_inner(
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let desktop_emit_bridge_health = plugin::desktop_wake::DesktopEmitBridgeHealthShared::default();
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let mobile_ui_wake = foreground_activation_wake.unwrap_or_default();
     let (playback_ingress, emt_rx) = playback_ingress::spawn(
         &rt,
         emt_rx,
@@ -486,7 +488,7 @@ fn run_inner(
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             ui_wake: None,
             #[cfg(any(target_os = "android", target_os = "ios"))]
-            ui_wake: Some(mobile_ui_wake.clone()),
+            ui_wake: Some(ui_wake.clone()),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             wake: Some(plugin::desktop_wake::LatestPlaybackWake::new(
                 desktop_wake_bus.handle(),
@@ -602,11 +604,12 @@ fn run_inner(
     if let Some(client) = startup_recovery_client {
         app.insert_resource(StartupRecoveryClientResource(client));
     }
-    if let Some(rx) = foreground_activation_rx {
-        app.insert_resource(ForegroundActivationReceiver(rx));
+    if let Some(inbox) = foreground {
+        app.insert_resource(inbox)
+            .add_systems(Update, ui::foreground_activation::receive);
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    app.insert_resource(MobileUiWake(mobile_ui_wake))
+    app.insert_resource(MobileUiWake(ui_wake))
         .add_systems(Startup, register_mobile_ui_wake);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -830,7 +833,6 @@ fn spawn_main_ui_camera(mut commands: Commands) {
         Msaa::Off,
         IsDefaultUiCamera,
         bevy::camera::CompositingSpace::Srgb,
-        ui::view::player::scene::PlayerUiCamera,
         Name::new("main_ui_camera"),
     ));
 }
@@ -907,51 +909,6 @@ fn startup_entities_receive_semantic_names_without_overwriting_existing_name() {
             .map(Name::as_str),
         Some("existing_primary_window")
     );
-}
-
-#[cfg(test)]
-#[test]
-fn pooled_card_grid_external_refreshes_after_expand() {
-    crate::ui::widget::pooled_card_grid::tests::pooled_card_grid_external_refreshes_after_expand();
-}
-
-#[cfg(test)]
-#[test]
-fn pooled_card_grid_external_recomputes_on_geometry_change() {
-    crate::ui::widget::pooled_card_grid::tests::pooled_card_grid_external_recomputes_on_geometry_change();
-}
-
-#[cfg(test)]
-#[test]
-fn pooled_card_grid_self_owned_path_still_reuses_visible_range() {
-    crate::ui::widget::pooled_card_grid::tests::pooled_card_grid_self_owned_path_still_reuses_visible_range();
-}
-
-#[cfg(test)]
-#[test]
-fn widget_lib_item_skips_cover_load_when_hash_empty() {
-    crate::ui::widget::pooled_card_grid::tests::widget_lib_item_skips_cover_load_when_hash_empty();
-}
-
-#[cfg(test)]
-#[test]
-fn app_winit_settings_use_unified_power_baseline() {
-    let settings = crate::plugin::window_power::desktop_winit_settings();
-
-    assert_eq!(
-        settings.focused_mode,
-        bevy::winit::UpdateMode::reactive(std::time::Duration::from_secs_f32(1.0 / 30.0))
-    );
-    assert_eq!(
-        settings.unfocused_mode,
-        bevy::winit::UpdateMode::reactive_low_power(std::time::Duration::from_secs(60))
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn library_folder_card_requests_remote_cover_only_with_source() {
-    crate::ui::widget::pooled_card_grid::tests::library_folder_card_requests_remote_cover_only_with_source();
 }
 
 // App-specific projection supplied to the shared development BRP helper.

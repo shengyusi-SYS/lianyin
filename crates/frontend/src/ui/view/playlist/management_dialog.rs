@@ -8,11 +8,10 @@ use crate::{
     ui::player_state_cache::PlayerStateCache,
 };
 use bevy::{
-    a11y::AccessibilityNode,
     picking::events::{PointerDragDrop, PointerDragEnter, PointerDragLeave, PointerDragOver, PointerDragStart},
     prelude::*,
     ui::ComputedUiRenderTargetInfo,
-    ui_widgets::{Activate, RequestClose, observe},
+    ui_widgets::{RequestClose, observe},
 };
 use bevy_flair::prelude::ClassList;
 use lianyin_share::structs::{
@@ -21,17 +20,16 @@ use lianyin_share::structs::{
 };
 use ui_widget::{
     ThemeBackgroundColor, ThemeBorderColor, ThemeTextColor,
-    design_system::{self as ds, ButtonKind, button_icon, icon_button_root, labelled_button},
+    design_system::{self as ds, ButtonKind, icon_button_bundle, labelled_button},
     tokens,
 };
 
 #[derive(Component)]
-pub(super) struct QueueSelectButton;
+pub(super) struct QueueSelectButton(Entity);
 #[derive(Component, Clone)]
 pub(super) struct Management {
     page: Entity,
     host_page: Entity,
-    selector: Entity,
     selected: String,
     queue: String,
     target: ZoneTarget,
@@ -40,7 +38,7 @@ pub(super) struct Management {
     expected_name: Option<String>,
     conflict_name: Option<String>,
     authority_revision: u64,
-    playlists: Vec<ZoneQueueInfo>,
+    playlists: std::sync::Arc<[ZoneQueueInfo]>,
     playing: Option<String>,
     busy: bool,
     workspace_revision: u64,
@@ -55,10 +53,14 @@ enum FooterPresentation {
     ConfirmOthers,
     ConfirmOne { id: String, name: String },
 }
-#[derive(Component)]
-struct SelectedMark;
-#[derive(Component)]
-struct EditingRow;
+/// Only present while this row shows its regular controls. An editor owns
+/// its subtree until the rename is committed or cancelled.
+#[derive(Component, Clone, Copy)]
+struct QueueRowControls {
+    mark: Entity,
+    label: Entity,
+    actions: Option<(Entity, Entity)>,
+}
 #[derive(Component)]
 struct PlaybackMark {
     dialog: Entity,
@@ -71,11 +73,6 @@ struct QueueRow {
 }
 #[derive(Component)]
 struct QueueDragHandle(QueueRow);
-#[derive(Component)]
-pub(super) struct NameInput {
-    dialog: Entity,
-    id: String,
-}
 #[derive(Event)]
 struct Action {
     dialog: Entity,
@@ -166,7 +163,6 @@ pub(super) fn open(
     let state = Management {
         page,
         host_page,
-        selector,
         pending_removal: confirm_delete.then(|| Removal::One(selected.clone())),
         selected,
         queue: source.queue_id.clone(),
@@ -193,65 +189,30 @@ pub(super) fn open(
         let close_label = i18n.t("close");
         let heading = title.clone();
         let close_icon = icons.x();
-        let result = world.spawn_scene(ds::modal(
-            "queue-management".into(),
+        let Some(ds::MountedDialog { root, slots: shell, .. }) = crate::ui::popup::mount_standard_dialog(
+            world,
+            popup,
             selector,
+            "queue-management",
+            title,
+            "ordinary-queue-management",
             bsn_list! {
-                @ds::dialog_shell(bsn_list! {
-                    Text(heading) ClassList::new("ly-dialog-title")
-                        template(|_| Ok(bevy::input_focus::AutoFocus))
-                    --
-                    @ds::icon_button(close_label, bsn_list! { @ds::svg_icon(close_icon) }, ButtonKind::Ghost)
-                        Name::new("ordinary-queue-dialog-close")
-                        on(|event: On<Activate>, mut commands: Commands| {
-                            commands.trigger(RequestClose { source: event.entity });
-                        })
-                }, (), ())
+                Text(heading) ClassList::new("ly-dialog-title") template(|_| Ok(bevy::input_focus::AutoFocus))
+                --
+                @ds::modal_close_button(close_label, close_icon) Name::new("ordinary-queue-dialog-close")
             },
-        ));
-        let root = match result {
-            Ok(entity) => entity.id(),
-            Err(error) => {
-                tracing::error!(?error, "Could not mount queue management dialog");
-                return;
-            }
+        ) else {
+            return;
         };
-        let panel = world
-            .get::<ds::ModalParts>(root)
-            .expect("modal supplies its panel")
-            .dialog;
-        let shell = world
-            .get::<Children>(panel)
-            .and_then(|children| children.iter().find_map(|entity| world.get::<ds::DialogShell>(entity)))
-            .cloned()
-            .expect("queue management supplies its dialog shell");
-        world
-            .entity_mut(panel)
-            .insert(ClassList::new("dialog ly-standard-dialog ordinary-queue-management"));
-        if let Some(mut accessible) = world.get_mut::<AccessibilityNode>(panel) {
-            accessible.set_label(title);
-        }
-        world
-            .entity_mut(shell.header)
-            .insert(ClassList::new("ly-dialog-header ly-standard-dialog-header"));
-        world
-            .entity_mut(shell.body)
-            .insert(ClassList::new("ly-dialog-body ordinary-queue-management-rows"))
+        crate::ui::popup::dialog_slot(world, shell.body, "ordinary-queue-management-rows")
             .with_children(|rows| spawn_rows(rows, root, &state, &icons, &i18n));
         if state.edit_available {
-            world.entity_mut(shell.footer).insert((
-                ClassList::new("ly-dialog-footer ordinary-queue-management-footer"),
-                ThemeBorderColor(tokens::DIALOG_BORDER),
-            ));
+            crate::ui::popup::dialog_slot(world, shell.footer, "ordinary-queue-management-footer")
+                .insert(ThemeBorderColor(tokens::DIALOG_BORDER));
         }
-        world.entity_mut(root).insert((
-            ChildOf(popup),
-            super::PlaylistDropdownPanel,
-            crate::ui::layout::OrdinarySkinScope,
-            ClassList::new("barrier ly-standard-dialog-overlay"),
-            state,
-            shell,
-        ));
+        world
+            .entity_mut(root)
+            .insert((super::PlaylistDropdownPanel, state, shell));
         rebuild_footer(world, root);
     });
 }
@@ -373,9 +334,90 @@ fn rebuild_footer(world: &mut World, dialog: Entity) {
 }
 
 impl Management {
+    fn owns_source(&self, world: &World) -> bool {
+        world
+            .get::<PlaylistPageSourceContext>(self.page)
+            .is_some_and(|context| {
+                context.queue_id == self.queue
+                    && context.source_target == self.target
+                    && context.authority_revision == self.authority_revision
+            })
+    }
+
     pub(super) fn blocks_selection(&self, page: Entity) -> bool {
         self.page == page && (self.busy || self.editing.is_some())
     }
+}
+
+fn choose(ev: On<ui_widget::TapActivate>, mut commands: Commands) {
+    let button = ev.entity;
+    commands.queue(move |world: &mut World| {
+        let Some(row) = world
+            .get::<QueueSelectButton>(button)
+            .and_then(|choice| world.get::<QueueRow>(choice.0))
+        else {
+            return;
+        };
+        let dialog = row.dialog;
+        let Some(state) = world.get::<Management>(dialog) else {
+            return;
+        };
+        // The whole dialog has one current owner, including after the selected
+        // queue is deleted and its replacement page adopts the retained rows.
+        if !state.owns_source(world)
+            || world
+                .get::<PlaylistCurrentSort>(state.page)
+                .is_none_or(|sort| sort.playlist_id != state.selected)
+        {
+            return;
+        }
+        if super::selector::select_queue(world, state.page, row.id.clone()) {
+            close(&mut world.commands(), dialog);
+        }
+    });
+}
+
+fn selection_button(parent: &mut ChildSpawner, label: String) -> Entity {
+    let (button, hovered, tab, mut classes) = ds::button_root(ButtonKind::Ghost);
+    classes.add("ordinary-queue-management-choice");
+    let button = parent
+        .spawn((
+            button,
+            hovered,
+            tab,
+            classes,
+            QueueSelectButton(parent.target_entity()),
+            Name::new("queue_select"),
+            Node {
+                align_items: AlignItems::Center,
+                padding: UiRect::all(Val::Px(8.0)),
+                flex_grow: 1.0,
+                flex_basis: Val::Percent(0.0),
+                min_width: Val::ZERO,
+                min_height: px(44),
+                overflow: Overflow::hidden(),
+                ..default()
+            },
+            observe(choose),
+        ))
+        .id();
+    parent
+        .world_mut()
+        .spawn((
+            ChildOf(button),
+            Text::new(label),
+            Node {
+                min_width: Val::ZERO,
+                ..default()
+            },
+            TextFont {
+                font_size: bevy::text::FontSize::Px(14.0),
+                ..default()
+            },
+            TextLayout::no_wrap(),
+            ThemeTextColor(tokens::TEXT_PRIMARY),
+        ))
+        .id()
 }
 
 fn spawn_row(
@@ -418,51 +460,40 @@ fn spawn_row(
         .with_children(|r| {
             if state.edit_available {
                 r.spawn((
-                    icon_button_root(i18n.t("playlist-manage-reorder"), ButtonKind::Ghost),
+                    icon_button_bundle(
+                        i18n.t("playlist-manage-reorder"),
+                        icons.grip_vertical(),
+                        ButtonKind::Ghost,
+                    ),
                     Node {
                         min_width: px(44),
                         min_height: px(44),
                         ..default()
                     },
-                    children![button_icon(icons.grip_vertical())],
                     QueueDragHandle(row.clone()),
                     Name::new("queue_drag_handle"),
                     observe(on_drag_start),
                 ));
             }
             let selected = id == state.selected;
-            r.spawn((
-                Node {
-                    width: Val::Px(16.0),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                children![(
-                    SelectedMark,
+            let mark = r
+                .spawn((
                     icons.check(),
                     ThemeTextColor(tokens::ACCENT),
                     Node {
-                        width: Val::Px(16.0),
-                        height: Val::Px(16.0),
+                        width: px(16),
+                        height: px(16),
+                        flex_shrink: 0.0,
                         ..default()
                     },
                     if selected {
                         Visibility::Inherited
                     } else {
                         Visibility::Hidden
-                    }
-                )],
-            ));
-            r.spawn(super::selector::selection_button(
-                meta.name.clone(),
-                id.clone(),
-                state.selector,
-                state.page,
-                state.selected.clone(),
-                state.queue.clone(),
-                state.target.zone_id.clone(),
-                state.authority_revision,
-            ));
+                    },
+                ))
+                .id();
+            let label = selection_button(r, meta.name.clone());
             r.spawn((
                 PlaybackMark { dialog, id: id.clone() },
                 icons.volume_2(),
@@ -479,38 +510,49 @@ fn spawn_row(
                     Visibility::Hidden
                 },
             ));
-            if !state.edit_available {
-                return;
-            }
-            let edit_id = id.clone();
-            let mut args = fluent_bundle::FluentArgs::new();
-            args.set("name", meta.name.as_str());
-            r.spawn((
-                icon_button_root(i18n.t_args("playlist-manage-rename", &args), ButtonKind::Ghost),
-                Name::new("queue_rename"),
-                Node::default(),
-                children![button_icon(icons.pencil())],
-                observe(move |_: On<ui_widget::TapActivate>, mut commands: Commands| {
-                    let id = edit_id.clone();
-                    commands.queue(move |world: &mut World| begin_edit(world, dialog, id));
-                }),
-            ));
-            r.spawn((
-                icon_button_root(i18n.t_args("playlist-manage-remove", &args), ButtonKind::Destructive),
-                Name::new("queue_remove"),
-                Node::default(),
-                children![button_icon(icons.x())],
-                observe(move |_: On<ui_widget::TapActivate>, mut commands: Commands| {
-                    let id = id.clone();
-                    commands.queue(move |world: &mut World| request_removal(world, dialog, Removal::One(id)));
-                }),
-            ));
+            let actions = state.edit_available.then(|| {
+                let owner = r.target_entity();
+                let mut args = fluent_bundle::FluentArgs::new();
+                args.set("name", meta.name.as_str());
+                let rename = r
+                    .spawn((
+                        icon_button_bundle(
+                            i18n.t_args("playlist-manage-rename", &args),
+                            icons.pencil(),
+                            ButtonKind::Ghost,
+                        ),
+                        Name::new("queue_rename"),
+                        observe(move |_: On<ui_widget::TapActivate>, mut commands: Commands| {
+                            commands.queue(move |world: &mut World| begin_edit(world, owner));
+                        }),
+                    ))
+                    .id();
+                let remove = r
+                    .spawn((
+                        icon_button_bundle(
+                            i18n.t_args("playlist-manage-remove", &args),
+                            icons.x(),
+                            ButtonKind::Destructive,
+                        ),
+                        Name::new("queue_remove"),
+                        observe(move |_: On<ui_widget::TapActivate>, mut commands: Commands| {
+                            let id = id.clone();
+                            commands.queue(move |world: &mut World| request_removal(world, dialog, Removal::One(id)));
+                        }),
+                    ))
+                    .id();
+                (rename, remove)
+            });
+            let owner = r.target_entity();
+            r.world_mut()
+                .entity_mut(owner)
+                .insert(QueueRowControls { mark, label, actions });
         })
         .id()
 }
 
 fn spawn_rows(parent: &mut ChildSpawner, dialog: Entity, state: &Management, icons: &SvgIconsArc, i18n: &I18n) {
-    for meta in &state.playlists {
+    for meta in state.playlists.iter() {
         spawn_row(parent, dialog, state, meta, icons, i18n);
     }
 }
@@ -663,14 +705,17 @@ fn valid(world: &World, state: &Management) -> bool {
             .is_some_and(|owner| owner.host_page == state.host_page)
 }
 
-fn begin_edit(world: &mut World, dialog: Entity, id: String) {
-    let Some(state) = world.get::<Management>(dialog).cloned() else {
+fn begin_edit(world: &mut World, row: Entity) {
+    let Some(QueueRow { dialog, id }) = world.get::<QueueRow>(row).cloned() else {
+        return;
+    };
+    let Some(state) = world.get::<Management>(dialog) else {
         return;
     };
     if state.busy
         || !state.edit_available
         || state.editing.is_some()
-        || !valid(world, &state)
+        || !valid(world, state)
         || world
             .get::<PlaylistCurrentSort>(state.page)
             .is_none_or(|current| !current.write_gate.is_ready())
@@ -680,37 +725,29 @@ fn begin_edit(world: &mut World, dialog: Entity, id: String) {
     let Some(meta) = state.playlists.iter().find(|meta| meta.id == id) else {
         return;
     };
-    let row = world.query::<(Entity, &QueueRow)>().iter(world).find_map(|(e, row)| {
-        (row.dialog == dialog && row.id == id && world.get::<bevy::ui_widgets::Button>(e).is_none()).then_some(e)
-    });
-    let Some(row) = row else {
-        return;
-    };
+    let name = meta.name.clone();
     if let Some(mut state) = world.get_mut::<Management>(dialog) {
-        state.editing = Some(id.clone());
-        state.expected_name = Some(meta.name.trim().to_owned());
+        state.editing = Some(id);
+        state.expected_name = Some(name.trim().to_owned());
         state.conflict_name = None;
     }
-    let name = meta.name.clone();
     let save = world.resource::<I18n>().t("save");
     let cancel = world.resource::<I18n>().t("cancel");
-    world.entity_mut(row).insert(EditingRow).despawn_children();
+    world.entity_mut(row).remove::<QueueRowControls>().despawn_children();
     world.entity_mut(row).with_children(|r| {
-        r.spawn((
-            NameInput { dialog, id: id.clone() },
-            ui_widget::text_input_with_props(ui_widget::TextInputProps {
+        let input = r
+            .spawn(ui_widget::dialog_input(ui_widget::TextInputProps {
                 initial_value: name,
                 width: Val::Percent(60.0),
-                min_width: Val::Px(0.0),
                 ..crate::ui::widget::user_text_input::required_name()
-            }),
-        ));
+            }))
+            .id();
         r.spawn((
             ui_widget::design_system::touch_button((save).into(), ui_widget::design_system::ButtonKind::Ghost, None),
             (
                 Name::new("queue_rename_save"),
                 observe(move |_: On<ui_widget::TapActivate>, mut commands: Commands| {
-                    commands.queue(move |world: &mut World| submit_name(world, dialog));
+                    commands.queue(move |world: &mut World| submit_name(world, dialog, input));
                 }),
             ),
         ));
@@ -731,16 +768,11 @@ fn begin_edit(world: &mut World, dialog: Entity, id: String) {
     });
 }
 
-fn submit_name(world: &mut World, dialog: Entity) {
-    let input = world
-        .query::<(&NameInput, &ui_widget::TextInputValue)>()
-        .iter(world)
-        .find(|(input, _)| input.dialog == dialog)
-        .map(|(input, value)| (input.id.clone(), value.0.clone()));
-    let Some((id, name)) = input else {
+fn submit_name(world: &mut World, dialog: Entity, input: Entity) {
+    let Some(value) = world.get::<ui_widget::TextInputValue>(input) else {
         return;
     };
-    let Ok(name) = lianyin_share::user_text::normalize_required_name(&name) else {
+    let Ok(name) = lianyin_share::user_text::normalize_required_name(&value.0) else {
         let message = world.resource::<I18n>().t("input-validation-invalid");
         world.trigger(ui_widget::ShowToast::warning(message));
         return;
@@ -748,6 +780,7 @@ fn submit_name(world: &mut World, dialog: Entity) {
     let Some(state) = world.get::<Management>(dialog) else {
         return;
     };
+    let Some(id) = state.editing.clone() else { return };
     let Some(expected_name) = state.conflict_name.as_ref().or(state.expected_name.as_ref()).cloned() else {
         return;
     };
@@ -762,64 +795,47 @@ fn submit_name(world: &mut World, dialog: Entity) {
 }
 
 fn rebuild(world: &mut World, dialog: Entity) {
-    let Some(mut state) = world.get::<Management>(dialog).cloned() else {
+    let Some(mut state) = world.get_mut::<Management>(dialog) else {
         return;
     };
-    // Metadata refresh may replace the title button. Capture its current entity
-    // for the existing selection submission identity check.
-    if let Some(selector) = world
-        .query::<(Entity, &PlaylistSelectorBtn)>()
-        .iter(world)
-        .find_map(|(e, selector)| (selector.container_id == state.page).then_some(e))
-    {
-        state.selector = selector;
-    }
-    let Some(rows) = world.get::<ds::DialogShell>(dialog).map(|shell| shell.body) else {
-        return;
-    };
-    if let Some(mut modal) = world.get_mut::<ds::DismissibleModal>(dialog)
-        && modal.return_focus != state.selector
-    {
-        modal.return_focus = state.selector;
-    }
-    let queue_ids: std::collections::HashSet<_> = state.playlists.iter().map(|queue| &queue.id).collect();
-    let editing_removed = state.editing.as_ref().is_some_and(|id| !queue_ids.contains(id));
+    let editing_removed = state
+        .editing
+        .as_ref()
+        .is_some_and(|id| !state.playlists.iter().any(|meta| meta.id == *id));
     if editing_removed {
         state.editing = None;
         state.expected_name = None;
         state.conflict_name = None;
     }
+    let state = state.clone();
+    let Some(rows) = world.get::<ds::DialogShell>(dialog).map(|shell| shell.body) else {
+        return;
+    };
     let icons = world.resource::<crate::plugin::svg_icon::ResSvgIcons>().icons.clone();
     let i18n = world.resource::<I18n>().clone();
-    world.entity_mut(dialog).insert(state.clone());
     if editing_removed {
         world.trigger(super::warning_event("playlist-rename-target-removed"));
     }
-    let children: Vec<_> = world
-        .get::<Children>(rows)
-        .map(|children| children.iter().collect())
-        .unwrap_or_default();
     let mut retained = std::collections::HashMap::new();
     let mut tail = None;
-    for child in children {
+    for child in world
+        .get::<Children>(rows)
+        .into_iter()
+        .flat_map(|children| children.iter())
+    {
         if let Some(row) = world.get::<QueueRow>(child) {
-            let id = row.id.clone();
-            let was_editing = world.get::<EditingRow>(child).is_some();
-            if !queue_ids.contains(&id) || (was_editing && state.editing.as_ref() != Some(&id)) {
-                world.entity_mut(child).despawn();
-            } else {
-                retained.insert(id, child);
-            }
+            retained.insert(row.id.clone(), child);
         } else {
             tail = Some(child);
         }
     }
     let mut order = Vec::with_capacity(state.playlists.len() + 1);
-    let mut hierarchy = world.query::<&Children>();
-    for meta in &state.playlists {
+    for meta in state.playlists.iter() {
         let row = match retained.remove(&meta.id) {
-            Some(row) => row,
-            None => {
+            Some(row) if world.get::<QueueRowControls>(row).is_some() || state.editing.as_ref() == Some(&meta.id) => {
+                row
+            }
+            _ => {
                 let mut row = Entity::PLACEHOLDER;
                 world
                     .entity_mut(rows)
@@ -839,39 +855,24 @@ fn rebuild(world: &mut World, dialog: Entity) {
         {
             world.entity_mut(row).insert(ThemeBackgroundColor(background));
         }
-        let descendants: Vec<_> = hierarchy.query(world).iter_descendants::<Children>(row).collect();
-        for entity in descendants {
-            if world.get::<SelectedMark>(entity).is_some() {
-                let visibility = if selected {
+        if let Some(controls) = world.get::<QueueRowControls>(row).copied() {
+            if let Some(mut visibility) = world.get_mut::<Visibility>(controls.mark) {
+                visibility.set_if_neq(if selected {
                     Visibility::Inherited
                 } else {
                     Visibility::Hidden
-                };
-                if world.get::<Visibility>(entity) != Some(&visibility) {
-                    world.entity_mut(entity).insert(visibility);
-                }
+                });
             }
-            if world.get::<QueueSelectButton>(entity).is_some() {
-                let binding = super::selector::SelectionButtonBinding {
-                    meta_id: meta.id.clone(),
-                    selector_entity: state.selector,
-                    container_id: state.page,
-                    owner_playlist_id: state.selected.clone(),
-                    owner_queue_id: state.queue.clone(),
-                    owner_source_zone_id: state.target.zone_id.clone(),
-                    owner_authority_revision: state.authority_revision,
-                };
-                if world.get::<super::selector::SelectionButtonBinding>(entity) != Some(&binding) {
-                    world.entity_mut(entity).insert(binding);
-                }
-                let texts: Vec<_> = world
-                    .get::<Children>(entity)
-                    .map(|children| children.iter().collect())
-                    .unwrap_or_default();
-                for text in texts {
-                    if let Some(mut value) = world.get_mut::<Text>(text) {
-                        if value.0 != meta.name {
-                            value.0 = meta.name.clone();
+            if let Some(mut label) = world.get_mut::<Text>(controls.label)
+                && label.0 != meta.name
+            {
+                label.0.clone_from(&meta.name);
+                if let Some((rename, remove)) = controls.actions {
+                    let mut args = fluent_bundle::FluentArgs::new();
+                    args.set("name", meta.name.as_str());
+                    for (button, key) in [(rename, "playlist-manage-rename"), (remove, "playlist-manage-remove")] {
+                        if let Some(mut accessible) = world.get_mut::<bevy::a11y::AccessibilityNode>(button) {
+                            accessible.set_label(i18n.t_args(key, &args));
                         }
                     }
                 }
@@ -880,12 +881,7 @@ fn rebuild(world: &mut World, dialog: Entity) {
         order.push(row);
     }
     order.extend(tail);
-    let unchanged = world
-        .get::<Children>(rows)
-        .is_some_and(|children| children.iter().eq(order.iter().copied()));
-    if !unchanged {
-        world.entity_mut(rows).replace_children(&order);
-    }
+    ui_widget::retained::sync_with(world, rows, &order, ds::leave_dialog_subtree);
     rebuild_footer(world, dialog);
 }
 
@@ -1001,13 +997,7 @@ fn on_action(ev: On<Action>, mut commands: Commands) {
                 // Settle the original page's write even after close, Back or Zone change.
                 // Queue management affects metadata as well as tracks, so reuse the
                 // existing deferred canonical reload instead of the track-only refresh.
-                let same_owner = world
-                    .get::<PlaylistPageSourceContext>(state.page)
-                    .is_some_and(|context| {
-                        context.queue_id == state.queue
-                            && context.source_target == state.target
-                            && context.authority_revision == state.authority_revision
-                    });
+                let same_owner = state.owns_source(world);
                 let refresh = same_owner
                     .then(|| {
                         world
@@ -1081,7 +1071,7 @@ fn on_action(ev: On<Action>, mut commands: Commands) {
 }
 
 fn maintain(
-    dialogs: Query<(Entity, &Management, &Visibility)>,
+    mut dialogs: Query<(Entity, &mut Management, &mut ds::DismissibleModal, &Visibility)>,
     pages: Query<(
         Option<&PlaylistPageSourceContext>,
         Option<&PlaylistCurrentSort>,
@@ -1094,7 +1084,7 @@ fn maintain(
     cache: Option<Res<PlayerStateCache>>,
     mut commands: Commands,
 ) {
-    for (dialog, state, visibility) in &dialogs {
+    for (dialog, mut state, mut modal, visibility) in &mut dialogs {
         if *visibility == Visibility::Hidden {
             continue;
         }
@@ -1147,7 +1137,7 @@ fn maintain(
                     if let Some(mut state) = world.get_mut::<Management>(dialog) {
                         state.page = page;
                         state.host_page = host_page;
-                        state.playlists.clear();
+                        state.playlists = Default::default();
                         state.selected.clear();
                         state.queue.clear();
                         state.pending_removal = None;
@@ -1165,14 +1155,19 @@ fn maintain(
         {
             continue;
         }
-        let selector = selectors
-            .iter()
-            .find_map(|(e, s)| (s.container_id == page).then_some(e));
+        // A replacement title button only changes where focus returns.
+        if selectors
+            .get(modal.return_focus)
+            .ok()
+            .is_none_or(|(_, s)| s.container_id != page)
+            && let Some((selector, _)) = selectors.iter().find(|(_, s)| s.container_id == page)
+        {
+            modal.return_focus = selector;
+        }
         if page != state.page
-            || selector.is_some_and(|selector| selector != state.selector)
             || current.playlist_id != state.selected
-            || all.queues != state.playlists
             || all.revision != state.workspace_revision
+            || all.queues != state.playlists
         {
             let playlists = all.queues.clone();
             let workspace_revision = all.revision;
@@ -1185,9 +1180,6 @@ fn maintain(
                     }
                     current.page = page;
                     current.host_page = host_page;
-                    if let Some(selector) = selector {
-                        current.selector = selector;
-                    }
                     current.playlists = playlists;
                     current.workspace_revision = workspace_revision;
                     current.selected = selected;
@@ -1196,6 +1188,9 @@ fn maintain(
                 }
                 rebuild(world, dialog);
             });
+        } else if !std::sync::Arc::ptr_eq(&all.queues, &state.playlists) {
+            // Reopening the same snapshot need not interrupt editing or repeat a deep comparison.
+            state.playlists = all.queues.clone();
         }
     }
 }

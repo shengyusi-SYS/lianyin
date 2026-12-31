@@ -84,6 +84,7 @@ pub(crate) fn update_bottom_bar_visibility(
     mut anchor: Query<&mut OrdinaryZoneAnchor>,
     mut nodes: Query<&mut Node>,
     mut classes: Query<&mut ClassList>,
+    panes: Query<&ShellGlassPane>,
     added: Query<(), Added<UiControlBar>>,
 ) {
     let inline = metrics.inline;
@@ -119,6 +120,9 @@ pub(crate) fn update_bottom_bar_visibility(
         return;
     };
     let mut decorate = |entity, pane: Option<ShellGlassPane>| {
+        if panes.get(entity).ok().copied() == pane {
+            return;
+        }
         if let Some(pane) = pane {
             commands.entity(entity).insert(pane);
         } else {
@@ -178,11 +182,7 @@ pub(crate) fn update_bottom_bar_visibility(
         };
     }
     if let Ok(mut classes) = classes.get_mut(nav) {
-        if inline {
-            classes.add("inline");
-        } else {
-            classes.remove("inline");
-        }
+        ui_widget::design_system::set_class(&mut classes, "inline", inline);
     }
     if let Ok(mut value) = anchor.single_mut() {
         *value = if metrics.width < 768. {

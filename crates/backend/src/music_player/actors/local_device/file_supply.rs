@@ -2,11 +2,7 @@
 use super::*;
 
 mod executor;
-use crate::music_player::audio_input::{
-    AudioInput,
-    buffered::BufferedInput,
-    decode::{FileSessionReuse, PlaybackFileSession, SourceMetadata, prepare_audio_source_in_session},
-};
+use crate::music_player::audio_input::{AudioInput, buffered::BufferedInput, decode::PlaybackFileSession};
 use crate::music_player::quality::progress::ProgressWindow;
 use crate::music_player::sync::file_overlay::FileOutputMixer;
 use crate::music_player::types::{FileSupplyInput, PreciseExecutionMapping};
@@ -112,12 +108,16 @@ impl OutputFile {
         let Some((rate, channels)) = metadata.sample_rate_hz.zip(metadata.channels) else {
             return Err(PreciseAttachError::CapabilityMismatch);
         };
-        let preparation = call!(device, |reply| LocalDeviceMessage::BeginFileOutputPreparation {
-            binding: binding.clone(),
-            execution,
-            reuse_output_from,
-            reply,
-        })
+        let preparation = ractor::call_t!(
+            device,
+            |reply| LocalDeviceMessage::BeginFileOutputPreparation {
+                binding: binding.clone(),
+                execution,
+                reuse_output_from,
+                reply,
+            },
+            crate::music_player::sync::queue_depth::PRECISE_PREPARE_BUDGET_MS
+        )
         .map_err(|_| PreciseAttachError::LeaseExpired)??;
         let Some(preparation) = preparation else {
             // Attach still checks the source and format of this already attached execution.
@@ -126,7 +126,14 @@ impl OutputFile {
         let file = tokio::select! {
             biased;
             _ = preparation.cancel.cancelled() => return Err(PreciseAttachError::LeaseExpired),
-            result = Self::prepare(identity, rate, channels, binding, &preparation, preopened) => result?,
+            result = tokio::time::timeout(
+                crate::music_player::selection::SOURCE_PREPARATION_TIMEOUT,
+                Self::prepare(identity, rate, channels, binding, &preparation, preopened),
+            ) => result.map_err(|_| PreciseAttachError::Source(PlaybackSourceFailure {
+                stage: PlaybackSourceStage::Preparation,
+                scope: PlaybackSourceScope::Decode,
+                cause: PlaybackSourceCause::TransportTimeout,
+            }))??,
         };
         preparation.cancel_on_drop.disarm();
         Ok(Some(Box::new(file)))
@@ -174,38 +181,27 @@ impl OutputFile {
         let input = match preopened {
             Some(input) => input,
             None => {
-                prepare_audio_source_in_session(
-                    identity.source.clone(),
-                    SourceMetadata {
-                        id: identity.track_id,
-                        title: String::new(),
-                        artist: None,
-                        album: None,
-                    },
-                    Some(identity.position_ms),
-                    preparation.cancel.clone(),
-                    &preparation.tasks,
-                    Some(FileSessionReuse::AfterRetirement(&preparation.cache)),
-                )
-                .await
-                .map_err(|error| {
-                    use crate::music_player::audio_input::decode::AudioSourceError;
-                    let failure = match error {
-                        AudioSourceError::SourceFailure(failure) => failure,
-                        AudioSourceError::RemoteHead(error) => {
-                            crate::music_player::source_outcome::failure_from_error(&error).unwrap_or(unknown)
-                        }
-                        AudioSourceError::UnsupportedFormat | AudioSourceError::MissingDecoder => {
-                            PlaybackSourceFailure {
-                                cause: PlaybackSourceCause::Unsupported,
-                                ..unknown
+                identity
+                    .decode(preparation.cancel.clone(), &preparation.tasks, &preparation.cache)
+                    .await
+                    .map_err(|error| {
+                        use crate::music_player::audio_input::decode::AudioSourceError;
+                        let failure = match error {
+                            AudioSourceError::SourceFailure(failure) => failure,
+                            AudioSourceError::RemoteHead(error) => {
+                                crate::music_player::source_outcome::failure_from_error(&error).unwrap_or(unknown)
                             }
-                        }
-                        _ => unknown,
-                    };
-                    PreciseAttachError::Source(failure)
-                })?
-                .input
+                            AudioSourceError::UnsupportedFormat | AudioSourceError::MissingDecoder => {
+                                PlaybackSourceFailure {
+                                    cause: PlaybackSourceCause::Unsupported,
+                                    ..unknown
+                                }
+                            }
+                            _ => unknown,
+                        };
+                        PreciseAttachError::Source(failure)
+                    })?
+                    .input
             }
         };
         let format = SyncSampleFormat::new(rate, 32, channels);
@@ -277,10 +273,8 @@ pub(super) async fn feed(
         Some(Arc::clone(&mix_quality.signal)),
     );
     let result: anyhow::Result<()> = async {
-        let mut delivery = runtime.file_delivery(&stop)?;
+        let mut delivery = runtime.output_delivery(Some(&stop))?;
         let channels = usize::from(format.channels);
-        // Attach retained the first block; feed it under the existing start gate.
-        let mut first_block = true;
         while delivery.running() {
             let block = match input.next_block().await {
                 Ok(block) => block,
@@ -303,7 +297,27 @@ pub(super) async fn feed(
                 Err(PlaybackSourceOutcome::Cancelled) => break,
             };
             let frames = block.samples.len() / channels;
+            let first_block = last_chunk_end_us.is_none();
             let mut offset = 0;
+            // A late join keeps its original reader. Leave only the live
+            // part for mixing and Sendspin's sample-accurate start alignment.
+            if first_block
+                && let Some(now) = runtime.output_zone_now_us()
+                && let Some(position) = mapping.position_ms(now, u64::MAX)
+            {
+                let elapsed = frame_at_ms(position).saturating_sub(frame);
+                if elapsed >= frames as u64 {
+                    // Only the renderer may retire the final PCM. Peek through
+                    // the decoder's existing retained block before skipping it.
+                    if !matches!(input.prepare().await, Err(PlaybackSourceOutcome::Completed)) {
+                        frame += frames as u64;
+                        continue;
+                    }
+                } else {
+                    frame += elapsed;
+                    offset = elapsed as usize;
+                }
+            }
             let mut paced_start = None;
             while offset < frames {
                 let stamp = mapping
@@ -312,7 +326,8 @@ pub(super) async fn feed(
                 let Some((now, available)) = delivery.writable(stamp, rate, frames - offset, first_block).await? else {
                     return Ok(());
                 };
-                let paced = *paced_start.get_or_insert(now) + (offset as u64 * 1_000_000 / rate) as i64;
+                let (start, first) = *paced_start.get_or_insert((now, offset));
+                let paced = start + ((offset - first) as u64 * 1_000_000 / rate) as i64;
                 let (segment, count) = mix.next_segment(stamp, paced, &block.samples, offset..offset + available)?;
                 if !delivery.submit(segment).await? {
                     return Ok(());
@@ -322,7 +337,6 @@ pub(super) async fn feed(
                 offset += count;
                 frame += count as u64;
             }
-            first_block = false;
             mix_quality.report(false);
         }
         Ok(())
@@ -333,11 +347,7 @@ pub(super) async fn feed(
         && !stop.load(Ordering::Acquire)
     {
         tracing::debug!(%error, "file output delivery stopped");
-        runtime.record_output_failure(
-            runtime
-                .output_failure()
-                .unwrap_or(PlaybackOutputFailure::RendererTerminal),
-        );
+        runtime.record_stream_failure(PlaybackOutputFailure::RendererTerminal);
     }
 }
 
@@ -351,20 +361,21 @@ mod tests {
         synced_player::test_support::HeadlessPlayerHarness,
     };
 
-    #[tokio::test(start_paused = true)]
-    async fn file_delivery_refills_on_device_progress_while_the_timer_is_delayed() {
-        use crate::music_player::{audio_input::buffered::InputTime, types::LoadSource};
-
-        const RATE: u32 = 48_000;
-        const FRAMES: usize = 192;
-        const START: u64 = 1_000_000;
-        const LATENCY: u64 = 30_000;
-        let format = SyncSampleFormat::new(RATE, 32, 1);
+    fn file_output(
+        start: u64,
+        input: BufferedInput,
+    ) -> (
+        HeadlessPlayerHarness,
+        Arc<AttachedPcmStreamRuntime>,
+        impl Future<Output = ()>,
+    ) {
+        let format = input.format();
+        let rate = format.rate_hz();
         let execution = StreamExecutionTuple::new(uuid::Uuid::new_v4(), 1, 0);
-        let mut output = HeadlessPlayerHarness::new(
+        let output = HeadlessPlayerHarness::new(
             AudioFormat {
                 codec: Codec::Pcm,
-                sample_rate: RATE,
+                sample_rate: rate,
                 channels: 1,
                 bit_depth: 32,
                 codec_header: None,
@@ -372,48 +383,89 @@ mod tests {
             RendererQueueLimits::new(4_800, 8, 960).unwrap(),
         )
         .unwrap();
-        let runtime =
-            AttachedPcmStreamRuntime::new(execution, TransportProfileMetadata::pcm_f32le(RATE, 1), 0, format, None)
-                .with_canonical_test_player(output.player());
+        let runtime = Arc::new(
+            AttachedPcmStreamRuntime::new(execution, TransportProfileMetadata::pcm_f32le(rate, 1), 0, format, None)
+                .with_canonical_test_player(output.player()),
+        );
         runtime.file_overlays.set(FileOverlayBus::new(format)).unwrap();
         runtime.attach_receipt().release_file();
         assert_eq!(
-            output.player().arm_scheduled_start(START as i64),
+            output.player().arm_scheduled_start(start as i64),
             ScheduledArmOutcome::Armed
         );
-        let (source, input) = BufferedInput::channel(format).unwrap();
-        let samples = [0.125, 0.25, 0.375, 0.5];
-        for sample in samples {
-            source.push(vec![sample; 960], InputTime::Unobserved).await.unwrap();
-        }
-        let mut feeder = std::pin::pin!(feed(
+        let feeder = feed(
             input,
-            FileSupplyInput {
-                source: LoadSource::LocalFile {
+            FileSupplyInput::new(
+                crate::music_player::types::LoadSource::LocalFile {
                     path: "in-memory.wav".into(),
                     music_id: None,
                     acquisition: None,
                     resource: None,
                 },
-                track_id: uuid::Uuid::new_v4(),
-                position_ms: 0,
-            },
+                uuid::Uuid::new_v4(),
+                0,
+            ),
             RendererOutputScope::precise_for_test("raw-refill", "local", execution),
             PreciseExecutionMapping {
                 track_origin_position_ms: 0,
-                timeline_origin_zone_us: START as i64,
-                transport_sample_rate_hz: RATE,
+                timeline_origin_zone_us: start as i64,
+                transport_sample_rate_hz: rate,
             },
-            Arc::new(runtime),
+            Arc::clone(&runtime),
             Arc::new(AtomicBool::new(false)),
-        ));
+        );
+        (output, runtime, feeder)
+    }
+
+    #[tokio::test]
+    async fn file_delivery_late_join_retires_expired_tail_at_the_renderer() {
+        use crate::music_player::audio_input::buffered::InputTime;
+        let now = crate::music_player::sync::monotonic_clock::monotonic_usec() as u64;
+        let start = now - 1_000_000;
+        let (source, input) = BufferedInput::channel(SyncSampleFormat::new(48_000, 32, 1)).unwrap();
+        for frames in [960, 240] {
+            source.push(vec![0.25; frames], InputTime::Paced).await.unwrap();
+        }
+        source.finish(PlaybackSourceOutcome::Completed).await.unwrap();
+        let (mut output, runtime, feeder) = file_output(start, input);
+        feeder.await;
+        assert_eq!(runtime.file_end().unwrap().final_frame, 1_200);
+        assert_eq!(
+            runtime.media_boundary_us().unwrap(),
+            None,
+            "EOF alone cannot advance the renderer"
+        );
+        for callback in 0..2 {
+            let samples = output.render_at(now + callback * 10_000, 3_000, 480);
+            assert!(
+                samples.iter().all(|&sample| sample == 0.0),
+                "an expired tail stays silent"
+            );
+        }
+        assert_eq!(runtime.media_boundary_us().unwrap(), Some(start as i64 + 25_000));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn file_delivery_refills_on_device_progress_while_the_timer_is_delayed() {
+        use crate::music_player::audio_input::buffered::InputTime;
+
+        const FRAMES: usize = 192;
+        const LATENCY: u64 = 30_000;
+        let start = crate::music_player::sync::monotonic_clock::monotonic_usec() as u64 + 1_000_000;
+        let (source, input) = BufferedInput::channel(SyncSampleFormat::new(48_000, 32, 1)).unwrap();
+        let samples = [0.125, 0.25, 0.375, 0.5];
+        for sample in samples {
+            source.push(vec![sample; 960], InputTime::Unobserved).await.unwrap();
+        }
+        let (mut output, _, feeder) = file_output(start, input);
+        let mut feeder = std::pin::pin!(feeder);
         assert!(futures_util::poll!(feeder.as_mut()).is_pending());
         assert_ne!(output.player().renderer_health().unwrap().queued_frames(), 0);
-        output.render_at(START - LATENCY - 4_000, LATENCY, FRAMES);
+        output.render_at(start - LATENCY - 4_000, LATENCY, FRAMES);
         // The software device follows its own clock while the application timer
         // stays paused. A refill request can still arrive through its consumer.
         for callback in 0..20 {
-            let rendered = output.render_at(START - LATENCY + callback * 4_000, LATENCY, FRAMES);
+            let rendered = output.render_at(start - LATENCY + callback * 4_000, LATENCY, FRAMES);
             let expected = samples[callback as usize / 5];
             assert!(
                 rendered.iter().all(|&sample| sample == expected),
@@ -469,7 +521,7 @@ mod tests {
             .unwrap();
         assert_eq!(dry_count, SEGMENT);
         let stop = AtomicBool::new(false);
-        let mut delivery = runtime.file_delivery(&stop).unwrap();
+        let mut delivery = runtime.output_delivery(Some(&stop)).unwrap();
         assert!(delivery.submit(dry).await.unwrap());
         assert!(
             output

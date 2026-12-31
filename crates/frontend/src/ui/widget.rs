@@ -32,6 +32,7 @@ pub mod empty_state;
 pub(crate) mod external_library_dialog;
 pub mod folder_browser;
 pub mod lib_item;
+mod missing_covers;
 pub mod music_detail_dialog;
 pub mod music_item_menu;
 mod picker_dialog;
@@ -40,7 +41,6 @@ pub mod pooled_card_grid;
 pub mod pooled_music_list;
 pub(crate) mod queue_options;
 pub mod search_playlist_target_picker;
-pub(crate) mod section_tabs;
 pub(crate) mod setting_row;
 pub mod sort_dialog;
 pub mod statistics;
@@ -56,7 +56,6 @@ impl Plugin for WidgetPlugin {
     fn build(&self, app: &mut App) {
         zone_members::register(app);
         zone_volume::register(app);
-        section_tabs::register(app);
         app.add_plugins(lib_item::WidgetLibItemPlugin)
             .add_plugins(audio_overlay::AudioOverlayPlugin)
             .add_plugins(catalog_update_dialog::CatalogUpdateDialogPlugin)

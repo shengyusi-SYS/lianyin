@@ -8,7 +8,6 @@ pub struct Appearance {
     pub wave_speed: f32,
     pub cover_transition_seconds: f32,
     pub environment_transition_seconds: f32,
-    pub motion_fade_seconds: f32,
 }
 impl Default for Appearance {
     fn default() -> Self {
@@ -18,7 +17,6 @@ impl Default for Appearance {
             wave_speed: 0.45,
             cover_transition_seconds: 0.5,
             environment_transition_seconds: 1.25,
-            motion_fade_seconds: 0.7,
         }
     }
 }
@@ -65,7 +63,6 @@ pub(super) struct Visual {
     pub palette: Palette,
     pub clock: f32,
     pub reflection_clock: f32,
-    pub activity: f32,
     pub cover_mix: f32,
     pub text_alpha: f32,
 }
@@ -80,7 +77,6 @@ pub(super) struct Presentation {
     color_progress: f32,
     image_progress: f32,
     text_progress: f32,
-    activity_progress: f32,
 }
 impl Presentation {
     pub fn new(palette: Palette) -> Self {
@@ -90,7 +86,6 @@ impl Presentation {
                 palette,
                 clock: 0.0,
                 reflection_clock: 0.0,
-                activity: 0.0,
                 cover_mix: image_progress,
                 text_alpha: 1.0,
             },
@@ -99,7 +94,6 @@ impl Presentation {
             color_progress: 1.0,
             image_progress,
             text_progress: 1.0,
-            activity_progress: 0.0,
         }
     }
     pub fn update(
@@ -107,7 +101,6 @@ impl Presentation {
         cover_changed: bool,
         text_changed: bool,
         palette: Palette,
-        playing: bool,
         dynamic: bool,
         delta: f32,
         look: &Appearance,
@@ -143,23 +136,12 @@ impl Presentation {
         self.visual.cover_mix = ease(self.image_progress);
         self.text_progress = (self.text_progress + delta / 0.28).min(1.0);
         self.visual.text_alpha = ease(self.text_progress);
-        let target = if playing { 1.0 } else { 0.0 };
-        self.activity_progress += (target - self.activity_progress).clamp(
-            -delta / look.motion_fade_seconds.max(0.001),
-            delta / look.motion_fade_seconds.max(0.001),
-        );
-        self.visual.activity = ease(self.activity_progress);
-        // Water/reflection motion is ambient, independent of playback. Activity
-        // still eases the cover bob; only the explicit dynamic setting freezes water.
         if dynamic {
             self.visual.reflection_clock += delta;
             self.visual.clock += delta * look.wave_speed;
         }
     }
     pub fn settled(&self) -> bool {
-        self.color_progress == 1.0
-            && self.image_progress == 1.0
-            && self.text_progress == 1.0
-            && (self.activity_progress == 0.0 || self.activity_progress == 1.0)
+        self.color_progress == 1.0 && self.image_progress == 1.0 && self.text_progress == 1.0
     }
 }

@@ -19,8 +19,8 @@ use crate::music_player::sync::{
     opus::OpusOutputDecoder,
     pcm_chunk::{PcmF32Le, SyncPcmChunk},
 };
-use crate::music_player::types::{OutputRouteFailureReason, PreciseDeviceDelayUs};
-use lianyin_share::structs::audio_format::ChannelLayout;
+use crate::music_player::types::{OutputRouteFailureReason, PreciseDeviceDelayUs, PreciseOutputSettings};
+use lianyin_share::structs::audio_format::{ChannelLayout, OutputChannelMap};
 use lianyin_share::structs::request::OutputPlaybackBudget;
 use lianyin_share::structs::{sync_types::SyncSampleFormat, transport_profile::TransportProfile};
 use parking_lot::Mutex;
@@ -32,7 +32,7 @@ use sendspin::audio::{
 };
 use sendspin::sync::ClockSync;
 use std::num::NonZeroU16;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -157,10 +157,11 @@ impl Gate0PcmEnqueueOutcome {
     }
 }
 
-/// Updated once per valid block on the producer, read by the output's diagnostic task.
+/// Admission belongs to this renderer binding. Sampling diagnostics may miss a block.
 #[derive(Default)]
 pub(crate) struct RendererInputSignal {
     peak_bits_plus_one: AtomicU32,
+    accepted_end_us: AtomicI64,
     pub(super) admission: ProgressWindow<AdmissionProgress>,
     pub(super) input_finished_at: OnceLock<Instant>,
 }
@@ -188,7 +189,9 @@ impl RendererInputSignal {
     fn record_admission(&self, media_us: i64, duration_us: i64, outcome: EnqueueOutcome) -> EnqueueOutcome {
         let (queued_frames, accepted_end_us) = match outcome {
             EnqueueOutcome::Accepted { queued_frames, .. } => {
-                (queued_frames, Some(media_us.saturating_add(duration_us)))
+                let end_us = media_us.saturating_add(duration_us);
+                self.accepted_end_us.store(end_us, Ordering::Relaxed);
+                (queued_frames, Some(end_us))
             }
             EnqueueOutcome::Full { queued_frames, .. } => (queued_frames, None),
             _ => return outcome,
@@ -458,11 +461,16 @@ pub(crate) fn set_player_output_budget(player: &SyncedPlayer, budget: OutputPlay
 }
 
 impl Gate0PcmPreparer {
+    pub(crate) fn accepted_end_us(&self) -> Option<i64> {
+        let end = self.signal.accepted_end_us.load(Ordering::Relaxed);
+        (end > 0).then_some(end)
+    }
+
     pub(crate) fn input_signal(&self) -> Arc<RendererInputSignal> {
         Arc::clone(&self.signal)
     }
 
-    pub(crate) fn enqueue_file_pcm(&self, player: &SyncedPlayer, span: &PcmSpan) -> Gate0PcmEnqueueOutcome {
+    pub(crate) fn enqueue_span(&self, player: &SyncedPlayer, span: &PcmSpan) -> Gate0PcmEnqueueOutcome {
         span.enqueue_ref(player, &self.signal)
     }
 
@@ -499,7 +507,12 @@ impl Gate0PcmPreparer {
         Ok(renderer_format(rate, channels))
     }
 
-    pub(crate) fn enqueue_chunk(&self, player: &SyncedPlayer, chunk: &SyncPcmChunk) -> Gate0PcmEnqueueOutcome {
+    /// Decode once. No stream lock or borrowed packet is kept while the
+    /// output waits for capacity, including between spans of one Opus packet.
+    pub(crate) fn prepare_stream_chunk(
+        &self,
+        chunk: &SyncPcmChunk,
+    ) -> anyhow::Result<Option<impl Iterator<Item = PcmSpan> + use<>>> {
         let mut stream = self.stream.lock();
         match stream.prefix.as_ref() {
             Some(PcmPrefix::Scheduled {
@@ -509,29 +522,24 @@ impl Gate0PcmPreparer {
             }) => {
                 let stamp = chunk.start_usec();
                 if last_chunk_us.is_some_and(|last| (*origin_us..=last).contains(&stamp)) {
-                    return Gate0PcmEnqueueOutcome::AlreadyPrepared;
+                    return Ok(None);
                 }
                 if stamp < *origin_us || *eof {
-                    return Gate0PcmEnqueueOutcome::Enqueue(EnqueueOutcome::InvalidBuffer);
+                    return Err(CanonicalPcmEnqueueError(Gate0PcmEnqueueOutcome::Enqueue(
+                        EnqueueOutcome::InvalidBuffer,
+                    ))
+                    .into());
                 }
             }
             Some(PcmPrefix::Prepared { .. } | PcmPrefix::ScheduleFailed) => {
-                return Gate0PcmEnqueueOutcome::Enqueue(EnqueueOutcome::Closed);
+                return Err(CanonicalPcmEnqueueError(Gate0PcmEnqueueOutcome::Enqueue(EnqueueOutcome::Closed)).into());
             }
             None => {}
         }
-        let spans = match self.prepare_chunk(&mut stream.opus, chunk) {
-            Ok(spans) => spans,
-            Err(error) => return error,
-        };
-        let mut last = EnqueueOutcome::InvalidBuffer;
-        for span in spans {
-            last = span.enqueue(player, &self.signal);
-            if !matches!(last, EnqueueOutcome::Accepted { .. }) {
-                break;
-            }
-        }
-        Gate0PcmEnqueueOutcome::Enqueue(last)
+        Ok(Some(
+            self.prepare_chunk(&mut stream.opus, chunk)
+                .map_err(CanonicalPcmEnqueueError)?,
+        ))
     }
 
     /// Prepare one bounded relative prefix. Keep the same Opus decoder for
@@ -810,13 +818,14 @@ impl Gate0AudioPath {
         output_scope: crate::music_player::types::RendererOutputScope,
         format: AudioFormat,
         source_layout: Option<ChannelLayout>,
+        mapping: Option<&OutputChannelMap>,
         clock_sync: Arc<Mutex<ClockSync>>,
     ) -> Result<Self, OutputOpenFailure> {
         let generation = PreparedOutputLease::route_generation(&route).map_err(OutputOpenFailure::open)?;
         #[cfg(target_os = "ios")]
         lianyin_media::ios::activate_playback()
             .map_err(|error| OutputOpenFailure::open(OpenError::Backend(OutputBackendError::new(error.to_string()))))?;
-        let formats = prepare_device_format(&device, &format).map_err(OutputOpenFailure::open)?;
+        let formats = prepare_device_format(&device, &format, mapping.is_some()).map_err(OutputOpenFailure::open)?;
         let mut selected = formats.primary;
         let mut fallback = formats.fallback;
         // Both candidates have the same rate and channel layout. Keep the original
@@ -825,7 +834,7 @@ impl Gate0AudioPath {
             .map_err(|_| OutputOpenFailure::open(OpenError::UnsupportedFormat))?;
         loop {
             let (adapter, device_stream_format) =
-                adapt_output_pcm(&format, source_layout, selected.config(), formats.layout)
+                adapt_output_pcm(&format, source_layout, selected.config(), formats.layout, mapping)
                     .map_err(OutputOpenFailure::open)?;
             let config =
                 sendspin::audio::SyncedPlayerConfig::new(device.clone()).with_negotiated_output(selected, adapter);
@@ -878,27 +887,27 @@ impl Gate0AudioPath {
         format: AudioFormat,
         source_layout: Option<ChannelLayout>,
         clock_sync: Arc<Mutex<ClockSync>>,
-        device_delay: PreciseDeviceDelayUs,
+        settings: &PreciseOutputSettings,
     ) -> Result<Self, Gate0OutputEstablishmentFailure> {
-        let path = Self::open(route, device, output_scope, format, source_layout, clock_sync)?;
+        let path = Self::open(
+            route,
+            device,
+            output_scope,
+            format,
+            source_layout,
+            settings.channel_map.as_ref(),
+            clock_sync,
+        )?;
         apply_establishment_delay(
             path,
-            device_delay,
+            settings.device_delay,
             |candidate, delay_ms| candidate.set_device_delay(delay_ms).map(|_| ()),
             Gate0AudioPath::teardown,
         )
     }
 
-    pub(crate) fn enqueue_chunk(&self, chunk: &SyncPcmChunk) -> Gate0PcmEnqueueOutcome {
-        self.pcm.enqueue_chunk(self.output.player(), chunk)
-    }
-
-    pub(crate) fn prepare_file_pcm(&self, pcm: MixedFilePcm) -> anyhow::Result<PcmSpan> {
-        self.pcm.prepare_file_pcm(pcm)
-    }
-
-    pub(crate) fn enqueue_file_pcm(&self, span: &PcmSpan) -> Gate0PcmEnqueueOutcome {
-        self.pcm.enqueue_file_pcm(self.output.player(), span)
+    pub(crate) fn pcm_preparer(&self) -> &Gate0PcmPreparer {
+        &self.pcm
     }
 
     pub(crate) fn prepare_prefix(
@@ -924,12 +933,6 @@ impl Gate0AudioPath {
 
     pub(crate) fn finish_input(&self) -> Gate0PcmEnqueueOutcome {
         self.pcm.finish_input(self.output.player())
-    }
-
-    pub(crate) fn apply_output_budget(&self, budget: OutputPlaybackBudget) -> bool {
-        let player = self.output.player();
-        set_player_output_budget(player, budget);
-        player.source_age_muted()
     }
 
     pub(crate) fn with_active_player<T>(&self, action: impl FnOnce(&SyncedPlayer) -> T) -> Option<T> {
@@ -1562,7 +1565,9 @@ mod tests {
             chunk.source_time = Some(PcmSourceTime::Advancing(index * 12_000));
             encoder
                 .push(chunk, |packet| {
-                    preparer.enqueue_chunk(&player, &packet).into_result().unwrap();
+                    for span in preparer.prepare_stream_chunk(&packet).unwrap().unwrap() {
+                        preparer.enqueue_span(&player, &span).into_result().unwrap();
+                    }
                 })
                 .unwrap();
         }

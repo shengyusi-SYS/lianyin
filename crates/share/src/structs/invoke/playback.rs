@@ -119,6 +119,8 @@ pub type SetDeviceZoneJoinPolicyReturn = crate::structs::zone_control::DeviceZon
 /// This is not a serialized remote-device response or playback-state field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackActionFailure {
+    NoReadableAudioFiles,
+    LocalHlsManifest,
     RemoteSourceConnection,
     RemoteSourceAccessDenied,
     RemoteSourceUnavailable,
@@ -128,6 +130,8 @@ pub enum PlaybackActionFailure {
 impl std::fmt::Display for PlaybackActionFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::NoReadableAudioFiles => f.write_str("no readable audio files"),
+            Self::LocalHlsManifest => f.write_str("an HLS manifest is not a song queue"),
             Self::RemoteSourceConnection => f.write_str("remote audio source connection failed"),
             Self::RemoteSourceAccessDenied => f.write_str("remote audio source access denied"),
             Self::RemoteSourceUnavailable => f.write_str("remote audio source unavailable"),
@@ -567,6 +571,13 @@ pub struct AddDeviceToZoneInvoke {
     pub device_id: DeviceId,
 }
 pub type AddDeviceToZoneReturn = crate::structs::zone_control::ZoneOutputJoinOutcome;
+
+pub struct ResumeZoneOutputInvoke {
+    pub observed_version: u64,
+    pub zone_id: ZoneId,
+    pub device_id: DeviceId,
+}
+pub type ResumeZoneOutputReturn = ();
 
 pub struct RemoveDeviceFromZoneInvoke {
     pub zone_id: ZoneId,

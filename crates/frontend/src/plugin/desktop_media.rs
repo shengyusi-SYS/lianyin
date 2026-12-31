@@ -272,7 +272,22 @@ fn on_control_authority_changed(
     state.dirty = true;
 }
 
-fn on_music_metadata_updated(_ev: On<MusicMetadataUpdated>, mut state: ResMut<DesktopMediaSyncState>) {
+fn on_music_metadata_updated(ev: On<MusicMetadataUpdated>, mut state: ResMut<DesktopMediaSyncState>) {
+    if ev.0.covers_only {
+        #[cfg(not(target_os = "windows"))]
+        let music_id = state
+            .model
+            .current_snapshot()
+            .and_then(|snapshot| snapshot.music_id.as_ref());
+        #[cfg(target_os = "windows")]
+        let music_id = state
+            .builder
+            .ready_session_key()
+            .and_then(|key| key.content_identity.music_id());
+        if music_id.is_some_and(|id| !ev.0.affects(id)) {
+            return;
+        }
+    }
     state.dirty = true;
     #[cfg(target_os = "windows")]
     {
@@ -281,8 +296,15 @@ fn on_music_metadata_updated(_ev: On<MusicMetadataUpdated>, mut state: ResMut<De
 }
 
 #[cfg(not(target_os = "windows"))]
-fn on_remote_covers_downloaded(_ev: On<RemoteCoversDownloaded>, mut state: ResMut<DesktopMediaSyncState>) {
-    state.dirty = true;
+fn on_remote_covers_downloaded(ev: On<RemoteCoversDownloaded>, mut state: ResMut<DesktopMediaSyncState>) {
+    if state
+        .model
+        .current_snapshot()
+        .and_then(|snapshot| snapshot.cover_hash.as_ref())
+        .is_some_and(|hash| ev.0.cover_hashes.contains(hash))
+    {
+        state.dirty = true;
+    }
 }
 
 #[cfg(target_os = "windows")]

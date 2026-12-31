@@ -2167,6 +2167,7 @@ fn run_desktop_probe_inner(device_id: &str, writer: &mut DesktopSnapshotWriter<'
         output_scope,
         format,
         Some(ChannelLayout::Stereo),
+        None,
         clock_sync,
     )
     .map_err(|failure| match failure {

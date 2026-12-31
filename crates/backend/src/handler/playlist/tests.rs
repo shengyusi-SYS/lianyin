@@ -730,6 +730,7 @@ impl HandlerTestContext {
             .save_zone_config(lianyin_share::structs::player_state::ZoneConfig {
                 mixing: Default::default(),
                 output_levels: Default::default(),
+                output_channels: Default::default(),
                 output_device_names: Default::default(),
                 id: id.into(),
                 name: id.into(),
@@ -2055,6 +2056,77 @@ async fn album_exact_empty_queue_snapshot_rematerialization_uses_source_identity
         expected_ids
     );
     assert_eq!(context.handler.db.get_list_music_ids(&queue.id).unwrap(), expected_ids);
+    context.cleanup().await;
+}
+
+// T2: only the remote catalog and the local workspace together distinguish
+// reopening a captured queue from requesting the library again.
+#[cfg(not(feature = "local-preview"))]
+#[tokio::test]
+#[serial]
+async fn remote_library_replay_refreshes_members_without_refreshing_an_open_queue() {
+    use crate::handler::access::tests::{AccessHandlerTestContext, approve_output_access, connect_pair};
+    use lianyin_share::structs::{library::Library, permission::UserRelation};
+
+    let _guard = handler_test_lock().lock().await;
+    let context = HandlerTestContext::new_with_playback("library-replay", true).await;
+    let zone = context.create_zone("library-zone").await;
+    let player = Arc::new(context.handler.clone());
+    let source = AccessHandlerTestContext::with_outputs("library-source", true, None).await;
+    let peer = source.handler();
+    let routers = connect_pair(&player, peer);
+    approve_output_access(&player, peer, UserRelation::Family).await;
+
+    let mut root = Library::new("root".into(), &context.temp_dir).unwrap();
+    root.private.shared = true;
+    peer.db.create_library(&root).unwrap();
+    let add_track = |title: &str, library_id: &str, number| {
+        let mut music = local_album_track(title, "artist", 1, number);
+        music.private.library_id = Some(library_id.into());
+        peer.db.batch_insert_music(vec![music]).unwrap();
+    };
+    add_track("B", "root", 2);
+    let descriptor = CompleteSourceDescriptor::RemoteLibrary {
+        endpoint_id: peer.local_endpoint_id().to_string(),
+        library_id: root.meta.id.clone(),
+        library_name: root.meta.name,
+        include_children: true,
+        play_scope: LibraryPlayScope::AllSubtree,
+        sort: SourceSortDescriptor {
+            field: SortField::Title,
+            order: SortOrder::Asc,
+        },
+        visible_tracks: Vec::new(),
+    };
+    let (queue, _) = player
+        .materialize_complete_source_queue(&zone, &descriptor)
+        .await
+        .unwrap();
+    player
+        .queue_working_order_runtime
+        .add_workspace_queue(zone.clone(), queue.id.clone(), false)
+        .await;
+    let captured = player.get_or_materialize_queue_snapshot_ids(&queue).unwrap();
+    assert_eq!(captured.len(), 1);
+
+    let mut child = Library::new("child".into(), &context.temp_dir.join("child")).unwrap();
+    child.parent_id = Some(root.meta.id);
+    peer.db.create_library(&child).unwrap();
+    add_track("A", "child", 1);
+    assert_eq!(player.get_or_materialize_queue_snapshot_ids(&queue).unwrap(), captured);
+    let (replayed, _) = player
+        .materialize_complete_source_queue(&zone, &descriptor)
+        .await
+        .unwrap();
+    assert_eq!(replayed.id, queue.id);
+    let updated = player.get_or_materialize_queue_snapshot_ids(&replayed).unwrap();
+    assert_eq!(updated.len(), 2);
+    assert_eq!(updated[1], captured[0]);
+
+    for router in routers {
+        router.shutdown().await.unwrap();
+    }
+    source.cleanup().await;
     context.cleanup().await;
 }
 

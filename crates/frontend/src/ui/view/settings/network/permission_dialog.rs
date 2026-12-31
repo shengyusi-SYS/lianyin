@@ -5,8 +5,8 @@ use crate::plugin::svg_icon::SvgIconsArc;
 use bevy::{
     ecs::{spawn::SpawnWith, world::CommandQueue},
     prelude::*,
-    ui::{Checked, InteractionDisabled},
-    ui_widgets::{Activate, Button, SelectedTab, ValueChange, observe},
+    ui::InteractionDisabled,
+    ui_widgets::{Activate, Button, ValueChange, observe},
 };
 use bevy_flair::prelude::ClassList;
 use fluent_bundle::FluentArgs;
@@ -16,84 +16,23 @@ use lianyin_share::structs::{
         ApproveAccessRequestInvoke, InvokeSenderTrait, RemoveDirectAddressInvoke, SendAccessRequestInvoke,
         SendAccessRequestReturn,
     },
-    permission::{DeviceRole, PermissionDef, PermissionManager, Permissions, UserRelation, compute_tag_permissions},
+    permission::{Permissions, UserRelation},
 };
 use ui_widget::controls::toast::ShowToast;
-use ui_widget::{SelectChanged, SelectOption, SelectProps, ThemeTextColor, design_system as ds, tokens};
+use ui_widget::{ThemeTextColor, design_system as ds, tokens};
 
 use crate::ui::popup::PopupLayer;
 
 use super::{
-    CustomPermissions, CustomToggleSummary, OpenAddDirectDialog, OpenPermissionDialog, OpenReadonlyPermissionDialog,
-    PermToggleSwitch, PermissionDialogActiveTab, PermissionDialogBodyContent, PermissionDialogDeviceBasics,
-    PermissionDialogSubmitMode, PermissionDialogTab, PermissionDialogTarget, PermissionPreviewContainer,
-    SelectedRelation, SelectedRole, network_device_type_label, network_relation_label, network_role_label,
+    OpenAddDirectDialog, OpenPermissionDialog, OpenReadonlyPermissionDialog, PermissionDialogDeviceBasics,
+    PermissionDialogSubmitMode, PermissionDialogTab, network_device_type_label,
 };
-
-#[derive(Component)]
-struct PermToggleBit(u8);
-
-#[derive(Component)]
-struct PermissionDialogTabButton(PermissionDialogTab);
+use crate::ui::widget::zone_members::invitation;
+mod editor;
+use editor::PermissionDraft;
 
 fn permission_dialog_shows_custom_relation(submit_mode: PermissionDialogSubmitMode) -> bool {
     submit_mode != PermissionDialogSubmitMode::SendAccessRequest
-}
-
-fn exposed_permission_definitions() -> Vec<PermissionDef> {
-    PermissionManager::get_definitions()
-        .into_iter()
-        .filter(|definition| {
-            matches!(
-                definition.key,
-                "LIB_READ_META"
-                    | "LIB_READ_DETAIL"
-                    | "LIB_STREAM_AUDIO"
-                    | "LIB_DOWNLOAD_ORIGINAL"
-                    | "AUDIO_SOURCE_READ"
-                    | "HW_ENUMERATE"
-                    | "HW_CONTROL"
-                    | "HW_OCCUPY"
-            )
-        })
-        .collect()
-}
-
-fn permission_is_enabled_for_display(perms: Permissions, definition: &PermissionDef) -> bool {
-    // 当前产品入口只有同时具备控制和编组权限时才能使用远端音频设备，UI 合并展示两位。
-    if definition.key == "HW_CONTROL" {
-        perms.contains(Permissions::HW_CONTROL | Permissions::SYS_GROUPING)
-    } else {
-        perms.bits() & (1u64 << definition.bit_offset) != 0
-    }
-}
-
-fn custom_permission_is_available(role: DeviceRole, current_perms: Permissions, definition: &PermissionDef) -> bool {
-    let role_allows = role.base_permissions().bits() & (1u64 << definition.bit_offset) != 0;
-    let dependency_allows = match definition.depends_on {
-        None => true,
-        Some(dependency_key) => PermissionManager::get_definitions()
-            .iter()
-            .find(|candidate| candidate.key == dependency_key)
-            .is_some_and(|dependency| current_perms.bits() & (1u64 << dependency.bit_offset) != 0),
-    };
-    role_allows && dependency_allows
-}
-
-fn normalize_custom_permissions(perms: Permissions) -> Permissions {
-    let definitions = exposed_permission_definitions();
-    let exposed_bits = definitions
-        .iter()
-        .fold(Permissions::SYS_GROUPING.bits(), |bits, definition| {
-            bits | (1u64 << definition.bit_offset)
-        });
-    let mut normalized = (perms & Permissions::from_bits_truncate(exposed_bits)).normalize();
-    if normalized.contains(Permissions::HW_CONTROL) {
-        normalized.insert(Permissions::SYS_GROUPING);
-    } else {
-        normalized.remove(Permissions::SYS_GROUPING);
-    }
-    normalized
 }
 
 fn send_access_request_warning_key(outcome: SendAccessRequestReturn) -> Option<&'static str> {
@@ -127,11 +66,9 @@ fn readonly_initial_permission_dialog_tab(basics: Option<&PermissionDialogDevice
     }
 }
 
-use crate::ui::widget::zone_members::invitation;
-
 fn collaboration_change(
     button: Entity,
-    form: &super::super::dialog_form::DialogForm,
+    form: &ui_widget::DialogForm,
     drafts: &Query<&invitation::PolicyDraft>,
     grants: &Query<&invitation::Grant>,
 ) -> Option<(Entity, lianyin_share::structs::invoke::SetZonePeerPolicyInvoke)> {
@@ -140,28 +77,13 @@ fn collaboration_change(
     invitation::changed_policy(draft, grants.get(draft.editor).ok()?).map(|change| (root, change))
 }
 
-#[cfg(test)]
-fn readonly_dialog_allows_permission_editing() -> bool {
-    false
-}
-
-#[derive(Clone)]
-struct PermissionDialogEditContext {
-    submit_mode: PermissionDialogSubmitMode,
-    default_role: DeviceRole,
-    default_relation: UserRelation,
-    initial_custom_permissions: Permissions,
-}
-
-#[derive(Clone)]
-struct PermissionDialogReadonlyContext {
-    remote_permissions: Permissions,
-}
-
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum PermissionDialogContentContext {
-    Edit(PermissionDialogEditContext),
-    Readonly(PermissionDialogReadonlyContext),
+    Edit {
+        form: Entity,
+        submit_mode: PermissionDialogSubmitMode,
+    },
+    Readonly(Permissions),
 }
 
 fn spawn_permission_dialog_content(
@@ -187,19 +109,11 @@ fn spawn_permission_dialog_content(
             }
         }
         PermissionDialogTab::Permissions => match context {
-            PermissionDialogContentContext::Edit(context) => {
-                spawn_permission_edit_tab(
-                    body,
-                    context.submit_mode,
-                    context.default_role,
-                    context.default_relation,
-                    context.initial_custom_permissions,
-                    icons,
-                    i18n,
-                );
+            PermissionDialogContentContext::Edit { form, submit_mode } => {
+                editor::spawn_editor(body, form, submit_mode, icons, &i18n);
             }
-            PermissionDialogContentContext::Readonly(context) => {
-                spawn_readonly_permission_content(body, context.remote_permissions, i18n);
+            PermissionDialogContentContext::Readonly(permissions) => {
+                editor::spawn_readonly(body, permissions, &i18n);
             }
         },
     }
@@ -212,122 +126,154 @@ struct PermissionDialogBasicsState(Option<PermissionDialogDeviceBasics>);
 #[derive(Component, Default)]
 struct PendingAddressRemovals(std::collections::HashSet<(String, u16)>);
 
-fn spawn_permission_dialog_scroll_content(
+fn spawn_permission_dialog_body(
     body: &mut ChildSpawner,
-    tab: PermissionDialogTab,
-    basics: Option<PermissionDialogDeviceBasics>,
-    context: PermissionDialogContentContext,
-    icons: SvgIconsArc,
-    i18n: crate::i18n::I18n,
-) {
-    body.spawn((
-        ui_widget::scroll_viewport_frame(),
-        ClassList::new("network-permission-frame"),
-        Children::spawn(SpawnWith(move |frame: &mut ChildSpawner| {
-            let content_basics = basics.clone();
-            let content_context = context.clone();
-            let icons_for_content = icons.clone();
-            let i18n_for_content = i18n.clone();
-            let content = frame
-                .spawn((
-                    PermissionDialogBodyContent,
-                    PermissionDialogBasicsState(basics.clone()),
-                    ClassList::new("network-permission-scroll"),
-                    Node {
-                        flex_direction: FlexDirection::Column,
-                        flex_grow: 1.0,
-                        flex_shrink: 1.0,
-                        flex_basis: Val::Percent(0.0),
-                        padding: UiRect::all(Val::Px(3.0)),
-                        overflow: Overflow {
-                            y: OverflowAxis::Scroll,
-                            ..default()
-                        },
-                        ..default()
-                    },
-                    ui_widget::EnhancedScroll,
-                    ScrollPosition(Vec2::ZERO),
-                    Children::spawn(SpawnWith(move |content: &mut ChildSpawner| {
-                        let viewport = content.target_entity();
-                        mount_retained_permission_section(
-                            content.world_mut(),
-                            viewport,
-                            viewport,
-                            tab,
-                            content_basics,
-                            content_context,
-                            icons_for_content,
-                            i18n_for_content,
-                        );
-                    })),
-                ))
-                .id();
-            frame.spawn(ui_widget::scrollbar(content));
-        })),
-    ));
-}
-
-fn mount_retained_permission_section(
-    world: &mut World,
-    viewport: Entity,
-    focus: Entity,
-    tab: PermissionDialogTab,
-    basics: Option<PermissionDialogDeviceBasics>,
-    context: PermissionDialogContentContext,
-    icons: SvgIconsArc,
-    i18n: crate::i18n::I18n,
-) {
-    let (section, created) = crate::ui::widget::section_tabs::show_retained_section(world, viewport, tab, focus);
-    if created {
-        world.get_mut::<Node>(section).unwrap().row_gap = Val::Px(12.0);
-        world.entity_mut(section).with_children(|content| {
-            spawn_permission_dialog_content(content, tab, basics, context, icons, i18n);
-        });
-    }
-}
-
-#[derive(Component)]
-struct PolicyAction(bool);
-
-fn sync_policy_actions(
-    event: On<invitation::PolicyEdited>,
-    form: super::super::dialog_form::DialogForm,
-    drafts: Query<&invitation::PolicyDraft>,
-    grants: Query<&invitation::Grant>,
-    mut actions: Query<(&PolicyAction, &mut Node)>,
-) {
-    let edited = collaboration_change(event.entity, &form, &drafts, &grants).is_some();
-    for show_on_edit in [true, false] {
-        if let Some(id) = form.field(event.entity, |id| {
-            actions.get(*id).is_ok_and(|(a, _)| a.0 == show_on_edit)
-        }) && let Ok((_, mut node)) = actions.get_mut(id)
-        {
-            node.display = if show_on_edit == edited {
-                Display::Flex
-            } else {
-                Display::None
-            };
-        }
-    }
-}
-
-fn spawn_permission_dialog_tab_buttons(
     default_title: String,
-    collaboration: bool,
-    body: &mut ChildSpawner,
-    active_tab: PermissionDialogTab,
+    tab: PermissionDialogTab,
+    basics: Option<PermissionDialogDeviceBasics>,
     context: PermissionDialogContentContext,
     icons: SvgIconsArc,
     i18n: crate::i18n::I18n,
 ) {
     let parent = body.target_entity();
     let world = body.world_mut();
-    let Ok(mut bar) = world.spawn_scene(ds::tabs(i18n.t("permission-dialog-tab-permissions"), ())) else {
+    let bar = basics
+        .as_ref()
+        .and_then(|device| spawn_permission_dialog_tab_buttons(world, parent, tab, device.collaboration, &i18n));
+    let frame = world
+        .spawn((
+            ChildOf(parent),
+            ui_widget::scroll_viewport_frame(),
+            ClassList::new("network-permission-frame"),
+        ))
+        .id();
+    let viewport = world
+        .spawn((
+            ChildOf(frame),
+            PermissionDialogBasicsState(basics),
+            ClassList::new("network-permission-scroll"),
+            Node {
+                flex_direction: FlexDirection::Column,
+                flex_grow: 1.0,
+                flex_shrink: 1.0,
+                flex_basis: Val::Percent(0.0),
+                overflow: Overflow {
+                    y: OverflowAxis::Scroll,
+                    ..default()
+                },
+                ..default()
+            },
+            ui_widget::EnhancedScroll,
+            ScrollPosition(Vec2::ZERO),
+        ))
+        .id();
+    world.spawn((ChildOf(frame), ui_widget::scrollbar(viewport)));
+
+    let collaboration_title = i18n.t("zone-collaboration");
+    let mount = move |world: &mut World, focus, tab| {
+        let (section, created) = ui_widget::show_retained_section(world, viewport, tab, focus);
+        if created {
+            let basics = world
+                .get::<PermissionDialogBasicsState>(viewport)
+                .and_then(|state| state.0.clone());
+            world.get_mut::<Node>(section).unwrap().row_gap = Val::Px(12.0);
+            world.entity_mut(section).with_children(|content| {
+                spawn_permission_dialog_content(content, tab, basics, context, icons.clone(), i18n.clone());
+            });
+        }
+    };
+    mount(world, viewport, tab);
+    let Some(bar) = bar else { return };
+    world.entity_mut(bar).observe(
+        move |event: On<ui_widget::TabChanged>,
+              mut commands: Commands,
+              form: ui_widget::DialogForm,
+              labels: Query<&ClassList, With<Text>>| {
+            let title = form.field(bar, |id| {
+                labels.get(*id).is_ok_and(|class| class.contains("ly-dialog-title"))
+            });
+            let index = event.index;
+            let mount = mount.clone();
+            let default_title = default_title.clone();
+            let collaboration_title = collaboration_title.clone();
+            commands.queue(move |world: &mut World| {
+                let Some(selected) = ui_widget::tab_button(world, bar, index) else {
+                    return;
+                };
+                let Some(&tab) = world.get::<PermissionDialogTab>(selected) else {
+                    return;
+                };
+                if world.get_entity(viewport).is_err() {
+                    return;
+                }
+                if let Some(title) = title {
+                    let label = if tab == PermissionDialogTab::Collaboration {
+                        collaboration_title
+                    } else {
+                        default_title
+                    };
+                    if let Some(mut text) = world.get_mut::<Text>(title) {
+                        text.set_if_neq(Text::new(label));
+                    }
+                }
+                crate::ui::catalog_refresh::reset_scroll_viewport(world, viewport);
+                mount(world, selected, tab);
+            });
+        },
+    );
+}
+
+#[derive(Component)]
+struct PolicySave(Entity);
+
+fn sync_policy_actions(
+    event: On<invitation::PolicyEdited>,
+    form: ui_widget::DialogForm,
+    drafts: Query<&invitation::PolicyDraft>,
+    grants: Query<&invitation::Grant>,
+    actions: Query<&PolicySave>,
+    nodes: Query<&Node>,
+    mut commands: Commands,
+    i18n: Res<crate::i18n::I18n>,
+) {
+    let Some(dismiss) = form.field(event.entity, |id| actions.contains(*id)) else {
         return;
     };
-    bar.insert((ChildOf(parent), ClassList::new("ly-tabs network-permission-tabs")));
+    let Ok(&PolicySave(save)) = actions.get(dismiss) else {
+        return;
+    };
+    let Ok(draft) = drafts.get(event.entity) else { return };
+    let Ok(grant) = grants.get(draft.editor) else { return };
+    let edited = invitation::changed_policy(draft, grant).is_some();
+    if nodes
+        .get(save)
+        .is_ok_and(|node| (node.display != Display::None) == edited)
+    {
+        return;
+    }
+    let label = i18n.t(if edited { "cancel" } else { "close" });
+    commands.queue(move |world: &mut World| {
+        ds::set_button_caption(world, dismiss, label);
+        ui_widget::focus::set_flex(world, save, edited, dismiss);
+    });
+}
+
+fn spawn_permission_dialog_tab_buttons(
+    world: &mut World,
+    parent: Entity,
+    active_tab: PermissionDialogTab,
+    collaboration: bool,
+    i18n: &crate::i18n::I18n,
+) -> Option<Entity> {
+    let mut bar = world
+        .spawn_scene(ds::tabs(
+            i18n.t("permission-dialog-tab-permissions"),
+            active_tab as usize,
+            (),
+        ))
+        .ok()?;
+    bar.insert(ChildOf(parent));
     let bar = bar.id();
-    let mut selected = None;
     for (tab, label_key) in [
         (PermissionDialogTab::Basics, "permission-dialog-tab-basics"),
         (PermissionDialogTab::Permissions, "permission-dialog-tab-permissions"),
@@ -337,70 +283,11 @@ fn spawn_permission_dialog_tab_buttons(
             continue;
         }
         let label = i18n.t(label_key);
-        let Ok(mut header) = world.spawn_scene(ds::tab(label.clone(), bsn_list! { Text(label) })) else {
-            continue;
-        };
-        header.insert((ChildOf(bar), PermissionDialogTabButton(tab)));
-        if tab == active_tab {
-            selected = Some(header.id());
+        if let Ok(mut header) = world.spawn_scene(ds::tab(tab as usize, label, ())) {
+            header.insert((ChildOf(bar), tab));
         }
     }
-    world.entity_mut(bar).insert(SelectedTab(selected)).observe(
-        move |event: On<ValueChange<Option<Entity>>>,
-              mut commands: Commands,
-              form: super::super::dialog_form::DialogForm,
-              mut labels: Query<(&ClassList, &mut Text)>,
-              mut active_q: Query<&mut PermissionDialogActiveTab>,
-              headers: Query<&PermissionDialogTabButton>,
-              content_q: Query<(Entity, &PermissionDialogBasicsState), With<PermissionDialogBodyContent>>| {
-            let Some(selected) = event.value else { return };
-            let Ok(PermissionDialogTabButton(tab)) = headers.get(selected) else {
-                return;
-            };
-            let Ok(mut active) = active_q.single_mut() else { return };
-            if active.0 == *tab {
-                return;
-            }
-            let Ok((content_entity, basics_state)) = content_q.single() else {
-                return;
-            };
-            let tab = *tab;
-            active.0 = tab;
-            let zones = tab == PermissionDialogTab::Collaboration;
-            if let Some(id) = form.field(selected, |id| {
-                labels
-                    .get(*id)
-                    .is_ok_and(|(class, _)| class.contains("ly-dialog-title"))
-            }) && let Ok((_, mut title)) = labels.get_mut(id)
-            {
-                title.0 = if zones {
-                    i18n.t("zone-collaboration")
-                } else {
-                    default_title.clone()
-                };
-            }
-            commands.entity(event.source).insert(SelectedTab(Some(selected)));
-            let basics = basics_state.0.clone();
-            let context = context.clone();
-            let icons = icons.clone();
-            let i18n = i18n.clone();
-            commands.queue(move |world: &mut World| {
-                if world.get_entity(content_entity).is_ok() {
-                    crate::ui::catalog_refresh::reset_scroll_viewport(world, content_entity);
-                    mount_retained_permission_section(
-                        world,
-                        content_entity,
-                        selected,
-                        tab,
-                        basics,
-                        context,
-                        icons,
-                        i18n,
-                    );
-                }
-            });
-        },
-    );
+    Some(bar)
 }
 
 fn spawn_permission_dialog_basics_tab(
@@ -422,18 +309,17 @@ fn spawn_permission_dialog_basics_tab(
             ..default()
         },
         Children::spawn(SpawnWith(move |s: &mut ChildSpawner| {
-            s.spawn(permission_basics_row(
+            permission_basics_row(
+                s,
                 i18n.t("permission-dialog-basics-device-type"),
                 network_device_type_label(&i18n, basics.device_type),
-            ));
-            s.spawn(permission_basics_row(
-                i18n.t("permission-dialog-basics-status"),
-                i18n.t(status_key),
-            ));
-            s.spawn(permission_basics_row(
+            );
+            permission_basics_row(s, i18n.t("permission-dialog-basics-status"), i18n.t(status_key));
+            permission_basics_row(
+                s,
                 i18n.t("permission-dialog-basics-endpoint"),
                 shorten_endpoint_id(&basics.endpoint_id),
-            ));
+            );
             s.spawn((
                 Node::default(),
                 ClassList::new("network-permission-inset"),
@@ -510,23 +396,28 @@ fn permission_dialog_primary_action_key(submit_mode: PermissionDialogSubmitMode)
     }
 }
 
-fn permission_basics_row(label: String, value: String) -> impl Bundle {
-    (
-        ClassList::new("network-permission-fact"),
-        Node::default(),
-        children![
-            (
-                Text::new(label),
-                ui_widget::ui_text_font(13.0),
-                ThemeTextColor(tokens::TEXT_MUTED)
-            ),
-            (
-                Text::new(value),
-                ui_widget::ui_text_font(14.0).with_font_weight(bevy::text::FontWeight::MEDIUM),
-                ThemeTextColor(tokens::TEXT_PRIMARY)
-            ),
-        ],
-    )
+fn permission_option_copy(label: String, description: String) -> impl Bundle {
+    use crate::ui::widget::setting_row::{settings_row_copy, settings_row_description, settings_row_title};
+    settings_row_copy(settings_row_title(label), settings_row_description(description))
+}
+
+fn permission_basics_row(body: &mut ChildSpawner, label: String, value: String) -> Entity {
+    let row = body
+        .spawn((ClassList::new("network-permission-fact"), Node::default()))
+        .with_child((
+            Text::new(label),
+            ui_widget::ui_text_font(13.0),
+            ThemeTextColor(tokens::TEXT_MUTED),
+        ))
+        .id();
+    body.world_mut()
+        .spawn((
+            ChildOf(row),
+            Text::new(value),
+            ui_widget::ui_text_font(14.0).with_font_weight(bevy::text::FontWeight::MEDIUM),
+            ThemeTextColor(tokens::TEXT_PRIMARY),
+        ))
+        .id()
 }
 
 #[derive(Component)]
@@ -569,8 +460,7 @@ fn direct_address_row(
                 let remove_port = address.port;
                 let failure_message = i18n.t("permission-dialog-address-remove-failed");
                 s.spawn((
-                    ds::icon_button_root(i18n.t("delete"), ds::ButtonKind::Destructive),
-                    children![ds::button_icon(icons.trash_2())],
+                    ds::icon_button_bundle(i18n.t("delete"), icons.trash_2(), ds::ButtonKind::Destructive),
                     observe(
                         move |ev: On<Activate>,
                               mut commands: Commands,
@@ -724,23 +614,11 @@ pub(crate) fn on_open_permission_dialog(
     let icons_arc = icons.icons.clone();
     let i18n = i18n.clone();
 
-    let default_role = ev.granted_role.unwrap_or(DeviceRole::Full);
-    let default_relation = ev.granted_relation.unwrap_or(UserRelation::Friend);
+    let initial = PermissionDraft::new(&ev);
     let request_id = ev.request_id;
     let submit_mode = ev.submit_mode;
     let basics = ev.basics.clone();
     let initial_tab = initial_permission_dialog_tab(submit_mode, basics.as_ref());
-    let initial_custom_permissions = normalize_custom_permissions(
-        ev.initial_permissions
-            .unwrap_or_else(|| compute_tag_permissions(default_role, UserRelation::Custom)),
-    );
-    let edit_context = PermissionDialogEditContext {
-        submit_mode,
-        default_role,
-        default_relation,
-        initial_custom_permissions,
-    };
-
     let dialog_title = i18n.t(permission_dialog_title_key(submit_mode));
     let cancel_label = i18n.t("cancel");
     let save_label = i18n.t(permission_dialog_primary_action_key(submit_mode));
@@ -757,100 +635,61 @@ pub(crate) fn on_open_permission_dialog(
         &dialog_title,
         description,
         540.0,
-        icons_arc.x(),
+        (i18n.t("close"), icons_arc.x()),
         // Body
         SpawnWith(move |body: &mut ChildSpawner| {
-            // ── 状态实体（不可见） ──
-            body.spawn((
-                Node {
-                    display: Display::None,
-                    ..default()
-                },
-                SelectedRole(default_role),
-                SelectedRelation(default_relation),
-                PermissionDialogTarget(endpoint_id.clone()),
-                CustomPermissions(initial_custom_permissions),
-                PermissionDialogActiveTab(initial_tab),
-            ));
-
-            if basics.is_some() {
-                spawn_permission_dialog_tab_buttons(
-                    default_title.clone(),
-                    basics.as_ref().is_some_and(|b| b.collaboration),
-                    body,
-                    initial_tab,
-                    PermissionDialogContentContext::Edit(edit_context.clone()),
-                    icons_for_body.clone(),
-                    i18n.clone(),
-                );
-            }
-
-            spawn_permission_dialog_scroll_content(
+            let form = body.target_entity();
+            body.world_mut().entity_mut(form).insert(initial);
+            spawn_permission_dialog_body(
                 body,
+                default_title,
                 initial_tab,
-                basics.clone(),
-                PermissionDialogContentContext::Edit(edit_context.clone()),
-                icons_for_body.clone(),
-                i18n.clone(),
+                basics,
+                PermissionDialogContentContext::Edit { form, submit_mode },
+                icons_for_body,
+                i18n,
             );
         }),
         // Footer
         SpawnWith(move |footer: &mut ChildSpawner| {
             // 取消
             footer.spawn((
-                ds::labelled_button(cancel_label.clone(), ds::ButtonKind::Ghost, None),
+                ds::labelled_button(cancel_label, ds::ButtonKind::Ghost, None),
                 observe(|ev: On<Activate>, mut commands: Commands| {
                     commands.trigger(ui_widget::RequestDialogClose { entity: ev.entity });
                 }),
             ));
             // 保存 — 从状态实体读取实际选择
             footer.spawn((
-                ui_widget::design_system::labelled_button(
-                    (save_label.clone()).into(),
-                    ui_widget::design_system::ButtonKind::Primary,
-                    None,
-                ),
+                ds::labelled_button(save_label, ds::ButtonKind::Primary, None),
                 observe(
                     move |ev: On<Activate>,
                           mut commands: Commands,
-                          form: super::super::dialog_form::DialogForm,
-                          headers: Query<&PermissionDialogTabButton>,
+                          form: ui_widget::DialogForm,
+                          headers: Query<&PermissionDialogTab>,
                           drafts: Query<&invitation::PolicyDraft>,
                           grants: Query<&invitation::Grant>,
-                          state_q: Query<(
-                        &SelectedRole,
-                        &SelectedRelation,
-                        &PermissionDialogTarget,
-                        &CustomPermissions,
-                    )>| {
+                          state_q: Query<&PermissionDraft>| {
                         let button = ev.entity;
                         let Some(state) = form.field(button, |id| state_q.contains(*id)) else {
                             return;
                         };
-                        let Ok((role, relation, target, custom_perms)) = state_q.get(state) else {
+                        let Ok(&draft) = state_q.get(state) else {
                             return;
                         };
-                        let perms = if relation.0 == UserRelation::Custom {
-                            normalize_custom_permissions(custom_perms.0)
-                        } else {
-                            compute_tag_permissions(role.0, relation.0)
-                        }
-                        .normalize();
-                        let selected_role = role.0;
-                        let selected_relation = relation.0;
-                        let eid = target.0.clone();
+                        let selected_role = draft.role;
+                        let selected_relation = draft.relation;
+                        let perms = draft.permissions();
+                        let eid = endpoint_id.clone();
                         let policy = collaboration_change(button, &form, &drafts, &grants);
                         let permission_header = form.field(button, |id| {
                             headers
                                 .get(*id)
-                                .is_ok_and(|header| header.0 == PermissionDialogTab::Permissions)
+                                .is_ok_and(|header| *header == PermissionDialogTab::Permissions)
                         });
                         let only_policy = policy.is_some()
                             && matches!(submit_mode, PermissionDialogSubmitMode::UpdatePermissions)
-                            && selected_role == default_role
-                            && selected_relation == default_relation
-                            && (selected_relation != UserRelation::Custom
-                                || custom_perms.0 == initial_custom_permissions);
+                            && draft.same_grant(initial);
                         commands.entity(button).insert(bevy::ui::InteractionDisabled);
                         commands.trigger(AsyncTask::spawn(async move |ivk| {
                             let mut saved_policy = None;
@@ -941,226 +780,6 @@ pub(crate) fn on_open_permission_dialog(
     );
 }
 
-fn spawn_permission_edit_tab(
-    body: &mut ChildSpawner,
-    submit_mode: PermissionDialogSubmitMode,
-    default_role: DeviceRole,
-    default_relation: UserRelation,
-    initial_custom_permissions: Permissions,
-    icons: SvgIconsArc,
-    i18n: crate::i18n::I18n,
-) {
-    let role_label = i18n.t(permission_dialog_role_label_key(submit_mode));
-    let relation_label = i18n.t("settings-network-permission-peer-relation");
-    body.spawn((
-        Text::new(i18n.t(permission_dialog_description_key(submit_mode))),
-        ui_widget::ui_text_font(13.0),
-        ThemeTextColor(tokens::TEXT_MUTED),
-    ));
-    let role_i18n = i18n.clone();
-    let relation_i18n = i18n.clone();
-    body.spawn((
-        ClassList::new("network-permission-selects"),
-        Node::default(),
-        children![
-            permission_selector_row(
-                role_label,
-                ui_widget::select(
-                    SelectProps {
-                        chevron: Some(icons.chevron_down().0),
-                        ..permission_options(DEVICE_ROLES, default_role, |value| network_role_label(&i18n, value))
-                    },
-                    observe(
-                        move |event: On<SelectChanged>,
-                              mut state: Query<(&mut SelectedRole, &SelectedRelation, &mut CustomPermissions)>,
-                              preview: Query<(Entity, &PermissionPreviewContainer)>,
-                              children: Query<&Children>,
-                              mut commands: Commands| {
-                            let Some(role) = selected_permission_option(DEVICE_ROLES, &event.value) else {
-                                return;
-                            };
-                            let Ok((mut current_role, relation, mut custom)) = state.single_mut() else {
-                                return;
-                            };
-                            current_role.0 = role;
-                            let permissions = current_permissions(role, relation.0, &mut custom);
-                            update_permission_preview(
-                                &mut commands,
-                                &preview,
-                                &children,
-                                role,
-                                relation.0,
-                                permissions,
-                                role_i18n.clone(),
-                            );
-                        }
-                    ),
-                ),
-            ),
-            permission_selector_row(
-                relation_label,
-                ui_widget::select(
-                    SelectProps {
-                        chevron: Some(icons.chevron_down().0),
-                        ..permission_options(
-                            &USER_RELATIONS[..if permission_dialog_shows_custom_relation(submit_mode) {
-                                4
-                            } else {
-                                3
-                            }],
-                            default_relation,
-                            |value| network_relation_label(&i18n, value),
-                        )
-                    },
-                    observe(
-                        move |event: On<SelectChanged>,
-                              mut state: Query<(&SelectedRole, &mut SelectedRelation, &mut CustomPermissions)>,
-                              preview: Query<(Entity, &PermissionPreviewContainer)>,
-                              children: Query<&Children>,
-                              mut commands: Commands| {
-                            let Some(relation) = selected_permission_option(USER_RELATIONS, &event.value) else {
-                                return;
-                            };
-                            let Ok((role, mut current_relation, mut custom)) = state.single_mut() else {
-                                return;
-                            };
-                            current_relation.0 = relation;
-                            let permissions = current_permissions(role.0, relation, &mut custom);
-                            update_permission_preview(
-                                &mut commands,
-                                &preview,
-                                &children,
-                                role.0,
-                                relation,
-                                permissions,
-                                relation_i18n.clone(),
-                            );
-                        }
-                    ),
-                ),
-            ),
-        ],
-    ));
-    let initial_perms = if default_relation == UserRelation::Custom {
-        initial_custom_permissions
-    } else {
-        compute_tag_permissions(default_role, default_relation)
-    };
-    body.spawn((
-        PermissionPreviewContainer,
-        Node {
-            flex_direction: FlexDirection::Column,
-            row_gap: Val::Px(12.0),
-            ..default()
-        },
-        Children::spawn(SpawnWith(move |s: &mut ChildSpawner| {
-            spawn_preview_content(s, default_role, default_relation, initial_perms, &i18n);
-        })),
-    ));
-}
-
-const DEVICE_ROLES: &[(&str, DeviceRole)] = &[
-    ("full", DeviceRole::Full),
-    ("library", DeviceRole::Library),
-    ("player", DeviceRole::Player),
-];
-const USER_RELATIONS: &[(&str, UserRelation)] = &[
-    ("family", UserRelation::Family),
-    ("friend", UserRelation::Friend),
-    ("guest", UserRelation::Guest),
-    ("custom", UserRelation::Custom),
-];
-
-fn permission_options<T: Copy + Eq>(options: &[(&str, T)], selected: T, label: impl Fn(T) -> String) -> SelectProps {
-    SelectProps {
-        options: options
-            .iter()
-            .map(|&(key, value)| SelectOption::new(key, label(value)))
-            .collect(),
-        selected: options
-            .iter()
-            .find(|&&(_, value)| value == selected)
-            .map(|&(key, _)| key.to_owned()),
-        ..default()
-    }
-}
-
-fn selected_permission_option<T: Copy>(options: &[(&str, T)], key: &str) -> Option<T> {
-    options
-        .iter()
-        .find(|&&(option, _)| option == key)
-        .map(|&(_, value)| value)
-}
-
-fn permission_selector_row(label: String, selector: impl Bundle) -> impl Bundle {
-    (
-        Node::default(),
-        ClassList::new("network-permission-select-row"),
-        children![
-            (
-                Text::new(label),
-                ui_widget::ui_text_font(14.0),
-                ThemeTextColor(tokens::TEXT_PRIMARY)
-            ),
-            selector,
-        ],
-    )
-}
-
-fn current_permissions(role: DeviceRole, relation: UserRelation, custom: &mut CustomPermissions) -> Permissions {
-    if relation == UserRelation::Custom {
-        custom.0 = normalize_custom_permissions(custom.0 & role.base_permissions());
-        custom.0
-    } else {
-        compute_tag_permissions(role, relation)
-    }
-}
-
-/// 为权限预览区生成内容
-fn spawn_preview_content(
-    s: &mut ChildSpawner,
-    role: DeviceRole,
-    relation: UserRelation,
-    perms: Permissions,
-    i18n: &crate::i18n::I18n,
-) {
-    let perms = if relation == UserRelation::Custom {
-        normalize_custom_permissions(perms)
-    } else {
-        perms.normalize()
-    };
-    if relation == UserRelation::Custom {
-        spawn_custom_toggle_content(s, role, perms, i18n);
-    } else {
-        spawn_static_preview_content(s, role, relation, perms, i18n);
-    }
-}
-
-/// 静态权限预览（非 Custom 模式）
-fn spawn_static_preview_content(
-    s: &mut ChildSpawner,
-    role: DeviceRole,
-    relation: UserRelation,
-    perms: Permissions,
-    i18n: &crate::i18n::I18n,
-) {
-    let mut args = FluentArgs::new();
-    args.set("role", network_role_label(i18n, role));
-    args.set("relation", network_relation_label(i18n, relation));
-    s.spawn((
-        ClassList::new("network-permission-inset"),
-        Node::default(),
-        children![
-            permission_section_heading(i18n.t_args("settings-network-permission-preview", &args)),
-            permission_basics_row(
-                i18n.t("settings-network-permission-library"),
-                perm_lib_desc(i18n, perms)
-            ),
-            permission_basics_row(i18n.t("settings-network-permission-device"), perm_hw_desc(i18n, perms)),
-        ],
-    ));
-}
-
 fn permission_section_heading(title: String) -> impl Bundle {
     (
         Text::new(title),
@@ -1169,237 +788,6 @@ fn permission_section_heading(title: String) -> impl Bundle {
     )
 }
 
-/// Custom 模式下的交互式 Toggle 列表
-fn spawn_custom_toggle_content(
-    s: &mut ChildSpawner,
-    role: DeviceRole,
-    current_perms: Permissions,
-    i18n: &crate::i18n::I18n,
-) {
-    let current_perms = normalize_custom_permissions(current_perms);
-    let defs = exposed_permission_definitions();
-    let total = custom_permission_total(role);
-    let enabled_count = custom_enabled_count(role, current_perms);
-    let reset_label = i18n.t("settings-network-permission-reset");
-    let i18n_reset = i18n.clone();
-
-    // 摘要行
-    s.spawn((
-        Node {
-            align_items: AlignItems::Center,
-            justify_content: JustifyContent::SpaceBetween,
-            margin: UiRect::bottom(Val::Px(8.0)),
-            ..default()
-        },
-        children![
-            (
-                CustomToggleSummary,
-                Text::new(format_custom_summary(i18n, enabled_count, total)),
-                TextFont {
-                    font_size: bevy::text::FontSize::Px(12.0),
-                    weight: bevy::text::FontWeight::SEMIBOLD,
-                    ..default()
-                },
-                ThemeTextColor(tokens::TEXT_PRIMARY),
-            ),
-            (
-                ui_widget::design_system::labelled_button(
-                    (reset_label).into(),
-                    ui_widget::design_system::ButtonKind::Ghost,
-                    None
-                ),
-                observe(
-                    move |_ev: On<Activate>,
-                          mut state_q: Query<(&SelectedRole, &mut CustomPermissions)>,
-                          preview_q: Query<(Entity, &PermissionPreviewContainer)>,
-                          children_q: Query<&Children>,
-                          mut commands: Commands| {
-                        let Ok((sel_role, mut custom_perms)) = state_q.single_mut() else {
-                            return;
-                        };
-                        let reset_perms =
-                            normalize_custom_permissions(compute_tag_permissions(sel_role.0, UserRelation::Custom));
-                        custom_perms.0 = reset_perms;
-                        update_permission_preview(
-                            &mut commands,
-                            &preview_q,
-                            &children_q,
-                            sel_role.0,
-                            UserRelation::Custom,
-                            reset_perms,
-                            i18n_reset.clone(),
-                        );
-                    },
-                )
-            ),
-        ],
-    ));
-
-    for group in defs.chunk_by(|left, right| left.category == right.category) {
-        s.spawn(permission_section_heading(permission_category_label(i18n, &group[0])));
-        s.spawn((Node::default(), ClassList::new("network-permission-options")))
-            .with_children(|rows| {
-                for def in group {
-                    let available = custom_permission_is_available(role, current_perms, def);
-                    let enabled = permission_is_enabled_for_display(current_perms, def);
-                    rows.spawn(perm_toggle_row(
-                        permission_label(i18n, def),
-                        permission_description(i18n, def),
-                        def.bit_offset,
-                        enabled && available,
-                        available,
-                        i18n.clone(),
-                    ));
-                }
-            });
-    }
-}
-
-/// 单个权限 Toggle 行
-fn perm_toggle_row(
-    label: String,
-    description: String,
-    bit_offset: u8,
-    checked: bool,
-    available: bool,
-    i18n: crate::i18n::I18n,
-) -> impl Bundle {
-    let switch_label = label.clone();
-    (
-        ClassList::new("network-permission-option"),
-        Node::default(),
-        Children::spawn(SpawnWith(move |s: &mut ChildSpawner| {
-            s.spawn(permission_option_copy(label, description));
-            // Switch
-            let mut ent = s.spawn(ds::switch_control(switch_label, PermToggleSwitch));
-            ent.insert(PermToggleBit(bit_offset));
-            if checked {
-                ent.insert(Checked);
-            }
-            if !available {
-                ent.insert(InteractionDisabled);
-            }
-            ent.observe(
-                move |_ev: On<ValueChange<bool>>,
-                      mut state_q: Query<&mut CustomPermissions>,
-                      bit_q: Query<(Entity, &PermToggleBit, Has<Checked>)>,
-                      role_q: Query<&SelectedRole>,
-                      preview_q: Query<(Entity, &PermissionPreviewContainer)>,
-                      children_q: Query<&Children>,
-                      mut summary_q: Query<&mut Text, With<CustomToggleSummary>>,
-                      mut commands: Commands| {
-                    let Ok(mut custom_perms) = state_q.single_mut() else {
-                        return;
-                    };
-                    let normalized = toggle_custom_permission(custom_perms.0, bit_offset, _ev.value);
-                    let normalized_bits = normalized.bits();
-                    custom_perms.0 = normalized;
-
-                    for (entity, toggle_bit, is_checked) in bit_q.iter() {
-                        let should_check = ((normalized_bits >> toggle_bit.0) & 1) == 1;
-                        if should_check && !is_checked {
-                            commands.entity(entity).insert(Checked);
-                        } else if !should_check && is_checked {
-                            commands.entity(entity).remove::<Checked>();
-                        }
-                    }
-
-                    // 更新摘要计数
-                    let selected_role = role_q.single().map(|role| role.0).unwrap_or(DeviceRole::Full);
-                    let enabled_count = custom_enabled_count(selected_role, normalized);
-                    let total = custom_permission_total(selected_role);
-                    if let Ok(mut text) = summary_q.single_mut() {
-                        *text = Text::new(format_custom_summary(&i18n, enabled_count, total));
-                    }
-
-                    update_permission_preview(
-                        &mut commands,
-                        &preview_q,
-                        &children_q,
-                        selected_role,
-                        UserRelation::Custom,
-                        normalized,
-                        i18n.clone(),
-                    );
-                },
-            );
-        })),
-    )
-}
-
-fn toggle_custom_permission(perms: Permissions, bit_offset: u8, enabled: bool) -> Permissions {
-    let mut bits = perms.bits();
-    let permission = Permissions::from_bits_truncate(1u64 << bit_offset);
-    // 保留底层独立权限位，以后出现独立产品入口时只需拆分 UI 映射。
-    let ui_controlled_permissions = if permission == Permissions::HW_CONTROL {
-        Permissions::HW_CONTROL | Permissions::SYS_GROUPING
-    } else {
-        permission
-    };
-    if enabled {
-        bits |= ui_controlled_permissions.bits();
-    } else {
-        bits &= !ui_controlled_permissions.bits();
-    }
-    normalize_custom_permissions(Permissions::from_bits_truncate(bits))
-}
-
-fn perm_lib_desc(i18n: &crate::i18n::I18n, perms: Permissions) -> String {
-    if perms.contains(Permissions::LIB_STREAM_AUDIO | Permissions::LIB_READ_DETAIL) {
-        i18n.t("settings-network-perm-lib-stream")
-    } else if perms.contains(Permissions::LIB_READ_META) {
-        i18n.t("settings-network-perm-browse-only")
-    } else {
-        i18n.t("settings-network-perm-none")
-    }
-}
-
-fn perm_hw_desc(i18n: &crate::i18n::I18n, perms: Permissions) -> String {
-    let perms = perms.normalize();
-    let can_control_and_group = perms.contains(Permissions::HW_CONTROL | Permissions::SYS_GROUPING);
-    if can_control_and_group && perms.contains(Permissions::HW_OCCUPY) {
-        i18n.t("settings-network-perm-hw-occupy")
-    } else if can_control_and_group {
-        i18n.t("settings-network-perm-hw-control")
-    } else if perms.contains(Permissions::HW_ENUMERATE) {
-        i18n.t("settings-network-perm-browse-only")
-    } else {
-        i18n.t("settings-network-perm-none")
-    }
-}
-
-/// 更新权限预览区内容
-fn update_permission_preview(
-    commands: &mut Commands,
-    preview_q: &Query<(Entity, &PermissionPreviewContainer)>,
-    children_q: &Query<&Children>,
-    role: DeviceRole,
-    relation: UserRelation,
-    perms: Permissions,
-    i18n: crate::i18n::I18n,
-) {
-    let Ok((preview_entity, _)) = preview_q.single() else {
-        return;
-    };
-
-    // 删除所有旧子节点
-    if let Ok(children) = children_q.get(preview_entity) {
-        for child in children.iter() {
-            commands.entity(child).despawn();
-        }
-    }
-
-    // 重新生成预览内容（路由到 Custom/Static 模式）
-    commands
-        .entity(preview_entity)
-        .insert(Children::spawn(SpawnWith(move |s: &mut ChildSpawner| {
-            spawn_preview_content(s, role, relation, perms, &i18n);
-        })));
-}
-
-// ─── Readonly 权限查看弹窗 ──────────────────────────────────────────────────
-
-/// 打开只读权限查看弹窗（展示对方授予我们的权限）
 pub(crate) fn on_open_readonly_permission_dialog(
     ev: On<OpenReadonlyPermissionDialog>,
     mut commands: Commands,
@@ -1417,7 +805,6 @@ pub(crate) fn on_open_readonly_permission_dialog(
     let remote_permissions = ev.remote_permissions;
     let basics = ev.basics.clone();
     let initial_tab = readonly_initial_permission_dialog_tab(basics.as_ref());
-    let readonly_context = PermissionDialogReadonlyContext { remote_permissions };
     let i18n = i18n.clone();
 
     let mut title_args = FluentArgs::new();
@@ -1431,7 +818,6 @@ pub(crate) fn on_open_readonly_permission_dialog(
         &title_args,
     );
     let collaboration = basics.as_ref().is_some_and(|b| b.collaboration);
-    let cancel_label = i18n.t("cancel");
     let close_label = i18n.t("close");
     let save_label = i18n.t("settings-network-permission-action-save");
 
@@ -1446,65 +832,34 @@ pub(crate) fn on_open_readonly_permission_dialog(
         None,
         // Body
         SpawnWith(move |body: &mut ChildSpawner| {
-            body.spawn((
-                Node {
-                    display: Display::None,
-                    ..default()
-                },
-                PermissionDialogActiveTab(initial_tab),
-            ));
-
-            if basics.is_some() {
-                spawn_permission_dialog_tab_buttons(
-                    default_title.clone(),
-                    basics.as_ref().is_some_and(|b| b.collaboration),
-                    body,
-                    initial_tab,
-                    PermissionDialogContentContext::Readonly(readonly_context.clone()),
-                    icons_arc.clone(),
-                    i18n.clone(),
-                );
-            }
-
-            spawn_permission_dialog_scroll_content(
+            spawn_permission_dialog_body(
                 body,
+                default_title,
                 initial_tab,
-                basics.clone(),
-                PermissionDialogContentContext::Readonly(readonly_context.clone()),
-                icons_arc.clone(),
-                i18n.clone(),
+                basics,
+                PermissionDialogContentContext::Readonly(remote_permissions),
+                icons_arc,
+                i18n,
             );
         }),
         // Footer
         SpawnWith(move |footer: &mut ChildSpawner| {
-            let dismiss = |label| {
-                (
-                    ds::labelled_button(label, ds::ButtonKind::Ghost, None),
+            let dismiss = footer
+                .spawn((
+                    ds::labelled_button(close_label, ds::ButtonKind::Ghost, None),
                     observe(|ev: On<Activate>, mut commands: Commands| {
                         commands.trigger(ui_widget::RequestDialogClose { entity: ev.entity });
                     }),
-                )
-            };
-            footer
-                .spawn((PolicyAction(false), Node::default()))
-                .with_child(dismiss(close_label));
+                ))
+                .id();
             if collaboration {
-                footer
+                let save = footer
                     .spawn((
-                        PolicyAction(true),
-                        Node {
-                            display: Display::None,
-                            column_gap: Val::Px(8.),
-                            ..default()
-                        },
-                    ))
-                    .with_child(dismiss(cancel_label))
-                    .with_child((
-                        ds::labelled_button(save_label.into(), ds::ButtonKind::Primary, None),
+                        ds::labelled_button(save_label, ds::ButtonKind::Primary, None),
                         observe(
                             |ev: On<Activate>,
                              mut commands: Commands,
-                             form: super::super::dialog_form::DialogForm,
+                             form: ui_widget::DialogForm,
                              drafts: Query<&invitation::PolicyDraft>,
                              grants: Query<&invitation::Grant>| {
                                 let button = ev.entity;
@@ -1527,166 +882,13 @@ pub(crate) fn on_open_readonly_permission_dialog(
                                 }));
                             },
                         ),
-                    ));
+                    ))
+                    .id();
+                footer.world_mut().entity_mut(dismiss).insert(PolicySave(save));
+                ui_widget::focus::set_flex(footer.world_mut(), save, false, dismiss);
             }
         }),
     );
-}
-
-fn spawn_readonly_permission_content(
-    body: &mut ChildSpawner,
-    remote_permissions: Permissions,
-    i18n: crate::i18n::I18n,
-) {
-    let defs = exposed_permission_definitions();
-    for group in defs.chunk_by(|left, right| left.category == right.category) {
-        body.spawn(permission_section_heading(permission_category_label(&i18n, &group[0])));
-        body.spawn((Node::default(), ClassList::new("network-permission-options")))
-            .with_children(|rows| {
-                for def in group {
-                    let granted = permission_is_enabled_for_display(remote_permissions, def);
-                    let status_key = if granted {
-                        "settings-network-permission-granted"
-                    } else {
-                        "settings-network-permission-not-granted"
-                    };
-                    rows.spawn((
-                        ClassList::new("network-permission-option"),
-                        Node::default(),
-                        children![
-                            permission_option_copy(permission_label(&i18n, def), permission_description(&i18n, def)),
-                            super::remote_card::status_badge(
-                                i18n.t(status_key),
-                                if granted { tokens::ACCENT } else { tokens::TEXT_MUTED },
-                                if granted {
-                                    tokens::ACCENT_DIM
-                                } else {
-                                    tokens::BG_TERTIARY
-                                },
-                            ),
-                        ],
-                    ));
-                }
-            });
-    }
-}
-
-fn permission_option_copy(label: String, description: String) -> impl Bundle {
-    (
-        ClassList::new("network-permission-option-copy"),
-        Node::default(),
-        children![
-            (
-                Text::new(label),
-                ui_widget::ui_text_font(14.0),
-                ThemeTextColor(tokens::TEXT_PRIMARY)
-            ),
-            (
-                Text::new(description),
-                ui_widget::ui_text_font(13.0),
-                ThemeTextColor(tokens::TEXT_MUTED)
-            ),
-        ],
-    )
-}
-
-fn custom_enabled_count(role: DeviceRole, perms: Permissions) -> usize {
-    let bits = normalize_custom_permissions(perms & role.base_permissions()).bits();
-    exposed_permission_definitions()
-        .iter()
-        .filter(|d| (bits >> d.bit_offset) & 1 == 1)
-        .count()
-}
-
-fn custom_permission_total(role: DeviceRole) -> usize {
-    let base_bits = role.base_permissions().bits();
-    exposed_permission_definitions()
-        .iter()
-        .filter(|definition| base_bits & (1u64 << definition.bit_offset) != 0)
-        .count()
-}
-
-fn format_custom_summary(i18n: &crate::i18n::I18n, enabled_count: usize, total: usize) -> String {
-    let mut args = FluentArgs::new();
-    args.set("enabled", enabled_count);
-    args.set("total", total);
-    i18n.t_args("settings-network-permission-custom-summary", &args)
-}
-
-fn permission_category_label(i18n: &crate::i18n::I18n, def: &PermissionDef) -> String {
-    let key = if def.key.starts_with("LIB_") {
-        "settings-network-permission-category-library"
-    } else if def.key == "AUDIO_SOURCE_READ" {
-        "nav-resources"
-    } else if def.key.starts_with("ZONE_") {
-        "settings-network-permission-category-playback"
-    } else if def.key.starts_with("HW_") {
-        "settings-network-permission-category-hardware"
-    } else if def.key.starts_with("SYS_") {
-        "settings-network-permission-category-system"
-    } else {
-        return def.category.to_string();
-    };
-    i18n.t(key)
-}
-
-fn permission_label(i18n: &crate::i18n::I18n, def: &PermissionDef) -> String {
-    let Some(key) = permission_definition_key(def.key, true) else {
-        return def.label.to_string();
-    };
-    i18n.t(key)
-}
-
-fn permission_description(i18n: &crate::i18n::I18n, def: &PermissionDef) -> String {
-    let Some(key) = permission_definition_key(def.key, false) else {
-        return def.description.to_string();
-    };
-    i18n.t(key)
-}
-
-fn permission_definition_key(def_key: &str, is_label: bool) -> Option<&'static str> {
-    let suffix = if is_label { "label" } else { "desc" };
-    Some(match (def_key, suffix) {
-        ("LIB_READ_META", "label") => "settings-network-permission-def-lib-read-meta-label",
-        ("LIB_READ_META", "desc") => "settings-network-permission-def-lib-read-meta-desc",
-        ("LIB_READ_DETAIL", "label") => "settings-network-permission-def-lib-read-detail-label",
-        ("LIB_READ_DETAIL", "desc") => "settings-network-permission-def-lib-read-detail-desc",
-        ("LIB_STREAM_AUDIO", "label") => "settings-network-permission-def-lib-stream-audio-label",
-        ("LIB_STREAM_AUDIO", "desc") => "settings-network-permission-def-lib-stream-audio-desc",
-        ("AUDIO_SOURCE_READ", "label") => "settings-network-permission-def-audio-source-read-label",
-        ("AUDIO_SOURCE_READ", "desc") => "settings-network-permission-def-audio-source-read-desc",
-        ("LIB_WRITE_META", "label") => "settings-network-permission-def-lib-write-meta-label",
-        ("LIB_WRITE_META", "desc") => "settings-network-permission-def-lib-write-meta-desc",
-        ("LIB_DELETE_FILE", "label") => "settings-network-permission-def-lib-delete-file-label",
-        ("LIB_DELETE_FILE", "desc") => "settings-network-permission-def-lib-delete-file-desc",
-        ("LIB_READ_PRIVATE", "label") => "settings-network-permission-def-lib-read-private-label",
-        ("LIB_READ_PRIVATE", "desc") => "settings-network-permission-def-lib-read-private-desc",
-        ("LIB_DOWNLOAD_ORIGINAL", "label") => "settings-network-permission-def-lib-download-original-label",
-        ("LIB_DOWNLOAD_ORIGINAL", "desc") => "settings-network-permission-def-lib-download-original-desc",
-        ("LIB_DOWNLOAD_TRANSCODED", "label") => "settings-network-permission-def-lib-download-transcoded-label",
-        ("LIB_DOWNLOAD_TRANSCODED", "desc") => "settings-network-permission-def-lib-download-transcoded-desc",
-        ("ZONE_TRANSPORT", "label") => "settings-network-permission-def-zone-transport-label",
-        ("ZONE_TRANSPORT", "desc") => "settings-network-permission-def-zone-transport-desc",
-        ("ZONE_VOLUME", "label") => "settings-network-permission-def-zone-volume-label",
-        ("ZONE_VOLUME", "desc") => "settings-network-permission-def-zone-volume-desc",
-        ("ZONE_SEEK", "label") => "settings-network-permission-def-zone-seek-label",
-        ("ZONE_SEEK", "desc") => "settings-network-permission-def-zone-seek-desc",
-        ("ZONE_QUEUE_EDIT", "label") => "settings-network-permission-def-zone-queue-edit-label",
-        ("ZONE_QUEUE_EDIT", "desc") => "settings-network-permission-def-zone-queue-edit-desc",
-        ("HW_ENUMERATE", "label") => "settings-network-permission-def-hw-enumerate-label",
-        ("HW_ENUMERATE", "desc") => "settings-network-permission-def-hw-enumerate-desc",
-        ("HW_CONTROL", "label") => "settings-network-permission-def-hw-control-label",
-        ("HW_CONTROL", "desc") => "settings-network-permission-def-hw-control-desc",
-        ("HW_OCCUPY", "label") => "settings-network-permission-def-hw-occupy-label",
-        ("HW_OCCUPY", "desc") => "settings-network-permission-def-hw-occupy-desc",
-        ("HW_CONFIG_DSP", "label") => "settings-network-permission-def-hw-config-dsp-label",
-        ("HW_CONFIG_DSP", "desc") => "settings-network-permission-def-hw-config-dsp-desc",
-        ("SYS_GROUPING", "label") => "settings-network-permission-def-sys-grouping-label",
-        ("SYS_GROUPING", "desc") => "settings-network-permission-def-sys-grouping-desc",
-        ("SYS_MANAGE_PEERS", "label") => "settings-network-permission-def-sys-manage-peers-label",
-        ("SYS_MANAGE_PEERS", "desc") => "settings-network-permission-def-sys-manage-peers-desc",
-        _ => return None,
-    })
 }
 
 #[cfg(test)]
@@ -2023,7 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn readonly_dialog_does_not_allow_permission_editing() {
+    fn readonly_dialog_starts_with_basics_when_available() {
         assert_eq!(
             readonly_initial_permission_dialog_tab(None),
             PermissionDialogTab::Permissions
@@ -2032,18 +1234,6 @@ mod tests {
             readonly_initial_permission_dialog_tab(Some(&basics())),
             PermissionDialogTab::Basics
         );
-        assert!(!readonly_dialog_allows_permission_editing());
-    }
-
-    #[test]
-    fn custom_enabled_count_is_clipped_by_selected_role() {
-        let full_count = custom_enabled_count(DeviceRole::Full, Permissions::all());
-        let library_count = custom_enabled_count(DeviceRole::Library, Permissions::all());
-        let player_count = custom_enabled_count(DeviceRole::Player, Permissions::all());
-
-        assert_eq!(full_count, 8);
-        assert_eq!(library_count, 5);
-        assert_eq!(player_count, 3);
     }
 
     #[test]
@@ -2057,69 +1247,5 @@ mod tests {
         assert!(permission_dialog_shows_custom_relation(
             PermissionDialogSubmitMode::UpdatePermissions
         ));
-    }
-
-    #[test]
-    fn permission_dialog_exposes_combined_control_capability_once() {
-        let keys: Vec<_> = exposed_permission_definitions()
-            .into_iter()
-            .map(|definition| definition.key)
-            .collect();
-
-        assert_eq!(
-            keys,
-            [
-                "LIB_READ_META",
-                "LIB_READ_DETAIL",
-                "LIB_STREAM_AUDIO",
-                "LIB_DOWNLOAD_ORIGINAL",
-                "AUDIO_SOURCE_READ",
-                "HW_ENUMERATE",
-                "HW_CONTROL",
-                "HW_OCCUPY",
-            ]
-        );
-    }
-
-    #[test]
-    fn custom_permissions_keep_only_visible_capabilities_and_grouping_backing_bit() {
-        let expected = Permissions::LIB_READ_META
-            | Permissions::LIB_READ_DETAIL
-            | Permissions::LIB_STREAM_AUDIO
-            | Permissions::LIB_DOWNLOAD_ORIGINAL
-            | Permissions::AUDIO_SOURCE_READ
-            | Permissions::HW_ENUMERATE
-            | Permissions::HW_CONTROL
-            | Permissions::HW_OCCUPY
-            | Permissions::SYS_GROUPING;
-
-        assert_eq!(normalize_custom_permissions(Permissions::all()), expected);
-    }
-
-    #[test]
-    fn toggle_custom_permission_uses_event_value() {
-        let toggled_on = toggle_custom_permission(Permissions::empty(), 0, true);
-        assert_eq!(toggled_on.bits() & 1, 1);
-
-        let toggled_off = toggle_custom_permission(toggled_on, 0, false);
-        assert_eq!(toggled_off.bits() & 1, 0);
-    }
-
-    #[test]
-    fn hardware_control_ui_toggle_updates_grouping_permission_together() {
-        let control_definition = PermissionManager::get_definitions()
-            .into_iter()
-            .find(|definition| definition.key == "HW_CONTROL")
-            .unwrap();
-        let toggled_on = toggle_custom_permission(Permissions::HW_ENUMERATE, control_definition.bit_offset, true);
-        assert!(toggled_on.contains(Permissions::HW_CONTROL | Permissions::SYS_GROUPING));
-        assert!(permission_is_enabled_for_display(toggled_on, &control_definition));
-        assert!(!permission_is_enabled_for_display(
-            Permissions::HW_ENUMERATE | Permissions::HW_CONTROL,
-            &control_definition
-        ));
-
-        let toggled_off = toggle_custom_permission(toggled_on, control_definition.bit_offset, false);
-        assert!(!toggled_off.intersects(Permissions::HW_CONTROL | Permissions::SYS_GROUPING));
     }
 }

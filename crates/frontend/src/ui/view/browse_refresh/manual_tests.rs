@@ -10,6 +10,7 @@ use bevy::{
     picking::{backend::HitData, hover::HoverMap, pointer::PointerId},
 };
 use lianyin_share::structs::{
+    emit::RemoteEndpointContent,
     invoke::Ivk,
     library::{Library, LibraryMeta, RootLibraryScrapeStatsSnapshot},
     music_list::MusicList,
@@ -28,6 +29,7 @@ fn page(kind: BrowseKind) -> (App, Entity, Entity, Entity) {
         AssetPlugin::default(),
         SvgIconPlugin,
         TestNavigationPlugin,
+        crate::ui::viewport::ViewportPlugin,
         super::super::library::LibraryPlugin,
         super::super::resources::ResourcesPlugin,
         super::super::musiclists::MusiclistsPlugin,
@@ -125,9 +127,9 @@ fn select(app: &mut App, index: usize) {
     }
     let bar = app
         .world_mut()
-        .query_filtered::<&Children, With<super::super::musiclists::MusiclistTabBar>>()
+        .query_filtered::<Entity, With<super::super::musiclists::MusiclistTabBar>>()
         .single(app.world())
-        .unwrap()[0];
+        .unwrap();
     app.world_mut().trigger(ui_widget::TabChanged {
         tab_bar_entity: bar,
         index,
@@ -357,9 +359,9 @@ async fn shared_catalog_refresh_favorites_empty_viewport_settles_a_failed_read()
     complete_initial_read(&mut app).await;
     let bar = app
         .world_mut()
-        .query_filtered::<&Children, With<super::super::musiclists::MusiclistTabBar>>()
+        .query_filtered::<Entity, With<super::super::musiclists::MusiclistTabBar>>()
         .single(app.world())
-        .unwrap()[0];
+        .unwrap();
     app.world_mut().trigger(ui_widget::TabChanged {
         tab_bar_entity: bar,
         index: 1,
@@ -624,15 +626,22 @@ async fn shared_catalog_refresh_library_reads_only_the_catalog_and_offers_retry(
     assert!(has_text(&mut app, "Could not load music libraries"));
     assert!(!has_text(&mut app, "Loading..."));
 
-    let button = app
+    use bevy::input_focus::{FocusCause, InputFocus, tab_navigation::TabNavigationDisabled};
+    let (button, panel) = app
         .world_mut()
-        .query_filtered::<(Entity, &ChildOf), With<super::super::library::shared_status::SharedReadRetry>>()
+        .query_filtered::<(Entity, &Node, &ChildOf), With<super::super::library::shared_status::SharedReadRetry>>()
         .iter(app.world())
-        .find(|(_, parent)| app.world().get::<Node>(parent.parent()).unwrap().display != Display::None)
-        .map(|(button, _)| button)
+        .find(|(_, node, _)| node.display != Display::None)
+        .map(|(button, _, parent)| (button, parent.parent()))
         .expect("retry button is visible");
+    app.init_resource::<InputFocus>();
+    app.world_mut()
+        .resource_mut::<InputFocus>()
+        .set(button, FocusCause::Navigated);
     app.world_mut().trigger(ui_widget::TapActivate { entity: button });
     app.world_mut().flush();
+    assert!(app.world().get::<TabNavigationDisabled>(button).is_some());
+    assert_eq!(app.world().resource::<InputFocus>().get(), Some(panel));
     let mut pending = std::mem::take(&mut app.world_mut().resource_mut::<Tasks>().0);
     assert_eq!(pending.len(), 1);
     remote_response(pending.remove(0), Ok(true))
@@ -781,7 +790,6 @@ async fn shared_catalog_refresh_revalidation_empty_success_and_republication_kee
 
 #[tokio::test]
 async fn remote_sharing_lists_radio_only_and_mixed_devices_at_both_viewports() {
-    use crate::ui::viewport::ViewportSize;
     use lianyin_share::structs::{
         audio_input::{AudioSourceKind, PublishedAudioSource},
         identity::PeerRelationViewKind,
@@ -875,15 +883,24 @@ async fn remote_sharing_lists_radio_only_and_mixed_devices_at_both_viewports() {
     assert!(has_text(&mut app, "Mixed desktop"));
 
     let radio_location = page_location(R_LIBRARY, PageArgs::from([("view", radio.as_str())]));
-    for size in [ViewportSize::Compact, ViewportSize::Large] {
-        app.insert_resource(size);
+    let window = app
+        .world_mut()
+        .spawn((bevy::window::PrimaryWindow, Window::default()))
+        .id();
+    for (width, show_sidebar) in [(390.0, false), (1120.0, true)] {
+        app.world_mut()
+            .get_mut::<Window>(window)
+            .unwrap()
+            .resolution
+            .set(width, 760.0);
         app.update();
-        let sidebar = app
+        let (sidebar, navigation) = app
             .world_mut()
-            .query_filtered::<&Node, With<super::super::library::LibraryTabBar>>()
+            .query_filtered::<(&Node, &bevy::input_focus::tab_navigation::TabNavigationDisabled), With<super::super::library::LibraryTabBar>>()
             .single(app.world())
             .unwrap();
-        assert_eq!(sidebar.display != Display::None, size == ViewportSize::Large);
+        assert_eq!(sidebar.display != Display::None, show_sidebar);
+        assert_eq!(!navigation.0, show_sidebar);
         with_page_navigation(app.world_mut(), |nav| nav.push(radio_location.clone()));
         test_support::settle_navigation(&mut app);
         assert!(has_text(&mut app, "Radio signal"));

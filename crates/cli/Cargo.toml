@@ -15,6 +15,9 @@ local-preview = ["lianyin-share/local-preview"]
 desktop-audio-routing = []
 default = ["local-preview"]
 
+[build-dependencies.winresource]
+workspace = true
+
 [dependencies.reqwest]
 workspace = true
 features = ["json"]

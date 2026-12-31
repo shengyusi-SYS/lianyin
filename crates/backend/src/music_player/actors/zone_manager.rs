@@ -761,6 +761,7 @@ impl Actor for ZoneManager {
                         let config = ZoneConfig {
                             mixing: Default::default(),
                             output_levels: Default::default(),
+                            output_channels: Default::default(),
                             output_device_names: Default::default(),
                             id: zone_id.clone(),
                             name: name.clone(),
@@ -975,6 +976,7 @@ impl Actor for ZoneManager {
                             let rollback_config = previous_config.clone().unwrap_or(ZoneConfig {
                                 mixing: Default::default(),
                                 output_levels: Default::default(),
+                                output_channels: Default::default(),
                                 output_device_names: Default::default(),
                                 id: zone_id.clone(),
                                 name: zone_info.name.clone(),
@@ -1359,6 +1361,7 @@ impl Actor for ZoneManager {
                     let default_config = ZoneConfig {
                         mixing: Default::default(),
                         output_levels: Default::default(),
+                        output_channels: Default::default(),
                         output_device_names: Default::default(),
                         id: DEFAULT_ZONE_ID.to_string(),
                         name: DEFAULT_ZONE_NAME.to_string(),
@@ -1962,6 +1965,7 @@ impl Actor for ZoneManager {
                     let config = ZoneConfig {
                         mixing: Default::default(),
                         output_levels: Default::default(),
+                        output_channels: Default::default(),
                         output_device_names: Default::default(),
                         id: zone_id.clone(),
                         name: zone_info.name.clone(),

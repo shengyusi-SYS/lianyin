@@ -4,28 +4,13 @@ use super::{
     MobileZonePanel, NativeZoneSurface, RemoteQuickSeekDrag, ZonePopupPanel, handlers,
     native::{LocalSeekGesture, NativeProgressGesture},
 };
-use bevy::{
-    input_focus::{FocusCause, InputFocus},
-    prelude::*,
-};
+use bevy::prelude::*;
 use ui_widget::design_system as ds;
+pub(crate) use ui_widget::focus::is_displayed as shown;
 
 /// A read belongs to one opening of this retained surface.
 #[derive(Component, Default)]
 pub(crate) struct SurfaceReadGeneration(pub u64);
-
-pub(crate) fn shown(world: &World, entity: Entity) -> bool {
-    world.get_entity(entity).is_ok()
-        && std::iter::successors(Some(entity), |entity| {
-            world.get::<ChildOf>(*entity).map(ChildOf::parent)
-        })
-        .all(|entity| {
-            world
-                .get::<Node>(entity)
-                .is_none_or(|node| node.display != Display::None)
-                && world.get::<Visibility>(entity) != Some(&Visibility::Hidden)
-        })
-}
 
 pub(crate) fn cancel_input(world: &mut World, root: Entity) {
     let mut query = world.query::<&Children>();
@@ -51,14 +36,6 @@ pub(crate) fn cancel_input(world: &mut World, root: Entity) {
     }
     if let Some(mut generation) = world.get_mut::<SurfaceReadGeneration>(root) {
         generation.0 += 1;
-    }
-}
-
-pub(crate) fn retire_subtree(world: &mut World, root: Entity) {
-    cancel_input(world, root);
-    prepare_subtree_removal(world, root);
-    if world.get_entity(root).is_ok() {
-        world.despawn(root);
     }
 }
 
@@ -103,32 +80,24 @@ pub(super) fn set_backdrop(world: &mut World, backdrop: Option<Entity>, shown: b
     }
 }
 
+pub(super) fn retire_subtree(world: &mut World, root: Entity) {
+    prepare_subtree_removal(world, root);
+    world.despawn(root);
+}
+
 /// End a retired subtree's focus at its actual, still-visible surface.
-fn prepare_subtree_removal(world: &mut World, subtree: Entity) {
-    let Some(focused) = world.get_resource::<InputFocus>().and_then(InputFocus::get) else {
-        return;
-    };
-    let ancestors = |entity| {
-        std::iter::successors(Some(entity), |entity| {
-            world.get::<ChildOf>(*entity).map(ChildOf::parent)
-        })
-    };
-    if !ancestors(focused).any(|entity| entity == subtree) {
-        return;
-    }
-    let panel = ancestors(subtree).skip(1).find(|entity| {
+pub(crate) fn prepare_subtree_removal(world: &mut World, subtree: Entity) {
+    cancel_input(world, subtree);
+    let panel = std::iter::successors(Some(subtree), |entity| {
+        world.get::<ChildOf>(*entity).map(ChildOf::parent)
+    })
+    .skip(1)
+    .find(|entity| {
         world.get::<NativeZoneSurface>(*entity).is_some()
             || world.get::<ZonePopupPanel>(*entity).is_some()
             || world.get::<MobileZonePanel>(*entity).is_some()
     });
     if let Some(panel) = panel {
-        let visible = shown(world, panel);
-        if let Some(mut focus) = world.get_resource_mut::<InputFocus>() {
-            if visible {
-                focus.set(panel, FocusCause::Navigated);
-            } else {
-                focus.clear();
-            }
-        }
+        ui_widget::focus::leave_subtree(world, subtree, panel);
     }
 }

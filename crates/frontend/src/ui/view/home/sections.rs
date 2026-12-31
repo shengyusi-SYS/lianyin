@@ -1,6 +1,5 @@
 //! Apply successful Home section snapshots by business identity. Load status and
 //! stale-result decisions stay with the existing tasks in the parent module.
-use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
 use bevy_flair::prelude::ClassList;
@@ -219,16 +218,7 @@ pub(super) fn update_musiclists(
     i18n: &I18n,
     owner: Option<&str>,
 ) {
-    let existing: HashMap<_, _> = world
-        .get::<Children>(container)
-        .into_iter()
-        .flat_map(|children| children.iter())
-        .filter_map(|entity| {
-            world
-                .get::<MusiclistCardTarget>(entity)
-                .map(|target| (target.0.clone(), entity))
-        })
-        .collect();
+    let existing = ui_widget::retained::by_key(world, container, |target: &MusiclistCardTarget| target.0.clone());
     let mut order = Vec::with_capacity(musiclists.len().min(3));
     if let Some(owner) = owner {
         let liked = format!("{owner}:Favorites");
@@ -263,19 +253,14 @@ fn collection_divider() -> impl Bundle {
 }
 
 fn finish_cards(world: &mut World, container: Entity, cards: Vec<Entity>) {
-    let previous: Vec<_> = world
-        .get::<Children>(container)
-        .map(|children| children.iter().collect())
-        .unwrap_or_default();
-    let desired = cards;
-    for (index, row) in desired.iter().enumerate() {
+    for (index, row) in cards.iter().enumerate() {
         if let Some(divider) = world
             .get::<Children>(*row)
             .and_then(|children| children.last())
             .copied()
             && let Some(mut node) = world.get_mut::<Node>(divider)
         {
-            let display = if index + 1 < desired.len() {
+            let display = if index + 1 < cards.len() {
                 Display::Flex
             } else {
                 Display::None
@@ -285,16 +270,5 @@ fn finish_cards(world: &mut World, container: Entity, cards: Vec<Entity>) {
             }
         }
     }
-    let retained: HashSet<_> = desired.iter().copied().collect();
-    for entity in previous {
-        if !retained.contains(&entity) {
-            world.entity_mut(entity).despawn();
-        }
-    }
-    if world
-        .get::<Children>(container)
-        .is_none_or(|children| children.as_ref() != desired.as_slice())
-    {
-        world.entity_mut(container).replace_children(&desired);
-    }
+    ui_widget::retained::sync(world, container, &cards, container);
 }

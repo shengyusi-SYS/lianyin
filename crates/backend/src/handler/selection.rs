@@ -19,6 +19,7 @@ use crate::music_player::selection::{PreparedEntrySelection, SelectionRequest};
 
 mod audio;
 mod content;
+mod files;
 
 #[derive(Clone)]
 pub(super) enum SelectionInput {
@@ -27,7 +28,7 @@ pub(super) enum SelectionInput {
     Library(PlayLibraryInvoke),
     Playlist(PlayPlaylistInvoke),
     Audio(PlayAudioSourceQueueInvoke),
-    File(PlayResourceFileInvoke),
+    File(files::FileSelection),
 }
 
 impl Handler {
@@ -210,11 +211,17 @@ impl Handler {
     }
 
     pub async fn play_resource_file(&self, params: PlayResourceFileInvoke) -> Result<PlaybackReceipt> {
-        self.accept_manual_selection(SelectionInput::File(params)).await
+        let id = self.music_player_controller.request_sequence();
+        let input = self.prepare_file_selection(params).await?;
+        self.accept_ordered_selection(input, id).await
     }
 
-    async fn accept_manual_selection(&self, mut input: SelectionInput) -> Result<PlaybackReceipt> {
-        let id = self.music_player_controller.request_sequence();
+    async fn accept_manual_selection(&self, input: SelectionInput) -> Result<PlaybackReceipt> {
+        self.accept_ordered_selection(input, self.music_player_controller.request_sequence())
+            .await
+    }
+
+    async fn accept_ordered_selection(&self, mut input: SelectionInput, id: u64) -> Result<PlaybackReceipt> {
         let captured = input.guard();
         self.db.with_current_playback_selection(captured, || Ok(()))?;
         if captured.remote.is_some() {

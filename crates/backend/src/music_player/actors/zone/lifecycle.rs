@@ -1,6 +1,6 @@
 use super::*;
 use crate::music_player::types::{FrozenPreciseCursor, PreciseTeardownError, PreciseTeardownReason};
-use crate::music_player::zone_audio_hub::PendingPreciseTeardownOperation;
+use crate::music_player::zone_audio_hub::{PendingPreciseTeardownOperation, PreciseTeardownTransaction};
 
 mod decision;
 
@@ -47,8 +47,29 @@ impl Zone {
         ids
     }
 
-    /// The caller has frozen an independent next target set. Only failed old
-    /// outputs may move; all other old outputs must already have release proof.
+    // A late remote may keep its original release obligation without owning
+    // the next execution's cursor. This does not assert failure or release.
+    fn can_retire_separately(state: &ZoneState, transaction: &PreciseTeardownTransaction, id: &DeviceId) -> bool {
+        transaction.unproven.contains(id)
+            || state.zone_audio_hub.participant_is_fenced(id)
+            || (state.playback_intent == PlaybackState::Playing
+                && transaction
+                    .pending_operation
+                    .as_ref()
+                    .is_some_and(|operation| operation.reason == PreciseTeardownReason::Replacement)
+                && state
+                    .source_preparation
+                    .replacement
+                    .as_ref()
+                    .is_some_and(|pending| pending.retirement_overdue())
+                && state
+                    .precise_outputs
+                    .get(id)
+                    .is_some_and(|binding| !binding.scope.is_local()))
+    }
+
+    /// The caller has frozen an independent next target set. All remaining
+    /// old outputs must already have release proof.
     pub(super) fn detach_isolated_precise_retirement(
         state: &mut ZoneState,
         teardown_id: uuid::Uuid,
@@ -67,7 +88,7 @@ impl Zone {
                 .contains_key(&transaction.execution.execution_id)
             || !transaction.pending_participants.is_subset(isolated_ids)
             || isolated_ids.iter().any(|id| {
-                (!state.zone_audio_hub.participant_is_fenced(id) && !transaction.unproven.contains(id))
+                !Self::can_retire_separately(state, transaction, id)
                     || transaction.participant_scopes.get(id).is_none_or(|scope| {
                         state.precise_outputs.get(id).is_none_or(|binding| {
                             binding.scope.zone_id != state.zone_id
@@ -87,8 +108,7 @@ impl Zone {
         }
         Self::move_retiring_outputs(state, isolated_ids);
         for id in isolated_ids {
-            state.participants.retain(|participant| participant != id);
-            state.participant_epochs.remove(id);
+            Self::retire_participant_projection(state, id);
         }
         true
     }
@@ -186,39 +206,21 @@ impl Zone {
                     break;
                 }
             }
-            ZoneMessage::PreciseExecutionLivenessRenewed {
-                request_id,
-                execution_id,
-                authority_revision,
-                device_id,
-                response,
-            } => {
-                if let Some(retired) = state.retiring_executions.get_mut(execution_id)
-                    && retired.transaction.execution.authority_revision == *authority_revision
-                    && retired.transaction.participant_scopes.contains_key(device_id)
+            ZoneMessage::PreciseExecutionLivenessRenewed { request, .. }
+            | ZoneMessage::PreciseExecutionLivenessRenewTimedOut(request) => {
+                let id = &request.device_id;
+                if let Some(retired) = state.retiring_executions.get_mut(&request.execution_id)
+                    && retired.transaction.execution.authority_revision == request.authority_revision
+                    && retired.transaction.participant_scopes.contains_key(id)
                 {
-                    if retired.liveness.renew_request_ids.get(device_id) != Some(request_id) {
+                    if retired.liveness.renewals.request_id(id) != Some(request.request_id) {
                         return true;
                     }
-                    released_binding =
-                        retired.finish_renewal(device_id, response.clone(), &state.myself, clock.clone());
-                    consumed = true;
-                }
-            }
-            ZoneMessage::PreciseExecutionLivenessRenewTimedOut {
-                request_id,
-                execution_id,
-                authority_revision,
-                device_id,
-            } => {
-                if let Some(retired) = state.retiring_executions.get_mut(execution_id)
-                    && retired.transaction.execution.authority_revision == *authority_revision
-                    && retired.transaction.participant_scopes.contains_key(device_id)
-                {
-                    if retired.liveness.renew_request_ids.get(device_id) != Some(request_id) {
-                        return true;
-                    }
-                    released_binding = retired.renewal_timeout(device_id, &state.myself, clock.clone());
+                    released_binding = if let ZoneMessage::PreciseExecutionLivenessRenewed { response, .. } = message {
+                        retired.finish_renewal(id, response.as_ref(), &state.myself, clock.clone())
+                    } else {
+                        retired.renewal_timeout(request, &state.myself, clock.clone())
+                    };
                     consumed = true;
                 }
             }
@@ -240,7 +242,7 @@ impl Zone {
             .retiring_executions
             .retain(|_, retired| !retired.transaction.pending_participants.is_empty());
         if let Some(binding) = released_binding.filter(|binding| !binding.scope.is_local()) {
-            Self::reassess_proven_remote_member(state, &binding.scope.participant_id, binding.actor.get_id());
+            Self::reassess_released_member(state, &binding.scope.participant_id, binding.actor.get_id());
         }
         if let Some(binding) = unproven_binding {
             Self::handoff_precise_session_recovery(state, binding.scope.participant_id, binding.actor.get_id());
@@ -249,16 +251,24 @@ impl Zone {
         consumed
     }
 
-    pub(super) fn begin_finished_precise_track_cleanup(
-        state: &mut ZoneState,
-    ) -> std::pin::Pin<Box<impl std::future::Future<Output = bool> + Send + '_>> {
-        Box::pin(async move {
-            if state.playback_state != PlaybackState::Playing {
-                return false;
-            }
-            let Some(producer_id) = Self::current_producer_id(state) else {
-                return false;
-            };
+    /// A tick can settle a failed source or hand off expired member cleanup.
+    /// Only accepted EOF or presentation feedback can advance a normal track.
+    /// Returns true when the caller should stop processing this observation.
+    pub(super) async fn settle_precise_track_end(state: &mut ZoneState, presentation_revision: Option<u64>) -> bool {
+        let Some(producer_id) = Self::current_producer_id(state) else {
+            return false;
+        };
+        if let Some(failure) = state.zone_audio_hub.source_failure(producer_id) {
+            return Self::settle_failed_precise_source(state, producer_id, failure).await;
+        }
+        if state.playback_state != PlaybackState::Playing || Self::has_pending_precise_control(state) {
+            return false;
+        }
+        let revision = if let Some(revision) = presentation_revision
+            && state.zone_audio_hub.take_ready_auto_next(producer_id)
+        {
+            revision
+        } else {
             let unproven = state.zone_audio_hub.finished_track_unproven_participants(producer_id);
             if unproven.is_empty() {
                 return false;
@@ -267,44 +277,55 @@ impl Zone {
                 return false;
             };
             let (healthy, _) = Self::partition_precise_targets(state, &execution.participants);
-            let control_authority_revision = execution.authority_revision;
-            if !healthy.is_empty() {
-                state.zone_audio_hub.consume_auto_next();
-                if !Self::finish_presented_producer(state, control_authority_revision).await {
-                    Self::freeze_precise_execution(state);
-                    state.playback_state = PlaybackState::Error;
-                }
-                return true;
+            let revision = execution.authority_revision;
+            if healthy.is_empty() {
+                let execution_id = execution.execution_id;
+                return Self::retire_unproven_track_end(state, execution_id, revision, unproven);
             }
-            let successor = ZoneMessage::CompletePreciseFailureCleanup {
-                execution_id: execution.execution_id,
-                authority_revision: execution.authority_revision,
-                recoverable: false,
-            };
-            // No next-track candidate or playback grant is created. The same owner
-            // retires the finished execution and reports this operation's failure.
-            let Ok(_) = Self::begin_precise_teardown_with_successor(
-                state,
-                PreciseTeardownReason::ParticipantFailure,
-                successor,
-            ) else {
-                return false;
-            };
-            tracing::warn!(
-                event = "precise_auto_next_cleanup_unproven",
-                participant_count = unproven.len(),
-                "Precise source ended with unresolved participant cleanup"
-            );
-            state
-                .zone_audio_hub
-                .teardown_transaction_mut()
-                .expect("teardown was created in this owner turn")
-                .unproven
-                .extend(unproven);
-            // begin_precise_teardown_with_successor already queued the original
-            // Drive message; it consumes these failure facts in the next owner turn.
-            true
-        })
+            // The surviving outputs drained. Retirement still owns the failed members.
+            state.zone_audio_hub.consume_auto_next();
+            revision
+        };
+        // Only the handoff needs a boxed replacement future, not every playback tick or renewal.
+        Box::pin(Self::finish_presented_producer(state, revision)).await;
+        true
+    }
+
+    fn retire_unproven_track_end(
+        state: &mut ZoneState,
+        execution_id: uuid::Uuid,
+        authority_revision: u64,
+        unproven: Vec<DeviceId>,
+    ) -> bool {
+        // No healthy output remains. Retire without preparing the next track.
+        let successor = ZoneMessage::CompletePreciseFailureCleanup {
+            execution_id,
+            authority_revision,
+            recoverable: false,
+        };
+        let Ok(_) =
+            Self::begin_precise_teardown_with_successor(state, PreciseTeardownReason::ParticipantFailure, successor)
+        else {
+            return false;
+        };
+        tracing::warn!(
+            event = "precise_auto_next_cleanup_unproven",
+            participant_count = unproven.len(),
+            "Precise source ended with unresolved participant cleanup"
+        );
+        state
+            .zone_audio_hub
+            .teardown_transaction_mut()
+            .expect("teardown was created in this owner turn")
+            .unproven
+            .extend(unproven);
+        true
+    }
+
+    pub(super) async fn fail_precise_successor(state: &mut ZoneState) {
+        state.is_transitioning = false;
+        Self::freeze_precise_execution(state);
+        Self::emit_output_transition(state).await;
     }
 
     pub(super) fn discard_ready_precise_operation(state: &mut ZoneState) {
@@ -538,21 +559,14 @@ impl Zone {
             Self::record_playback_admission_termination(state, &fact);
             Self::record_precise_member_termination(state, &fact);
             state.precise_outputs.remove(device_id);
-            state.participants.retain(|id| id != device_id);
-            state.participant_epochs.remove(device_id);
+            Self::retire_participant_projection(state, device_id);
             if state
                 .active_devices
                 .get(device_id)
                 .is_some_and(|actor| actor.get_id() == actor_id)
             {
-                state.active_devices.remove(device_id);
+                Self::release_active_device(state, device_id);
                 Self::update_excluded_devices_from_runtime(state, &[(device_id.clone(), reason.clone())], &[], None);
-                if let Some(manager) = &state.device_manager {
-                    let _ = manager.cast(DeviceManagerMessage::UnregisterDeviceUsage {
-                        device_id: device_id.clone(),
-                        user: DeviceUser::Zone(state.zone_id.clone()),
-                    });
-                }
             }
         }
         Self::wake_precise_cleanup_reassessment(state);
@@ -571,8 +585,7 @@ impl Zone {
             }
         }
         Self::wake_supply_replacement(state);
-        Self::emit_player_state_snapshot(state, None).await;
-        Self::emit_zone_sync_snapshot(state).await;
+        Self::emit_output_transition(state).await;
     }
 
     pub(super) fn remember_precise_cleanup_reassessment(state: &mut ZoneState, added: &[DeviceId]) {
@@ -666,7 +679,7 @@ impl Zone {
         hint: Option<i64>,
     ) -> Option<i64> {
         hint?;
-        if state.zone_audio_hub.renew_is_in_flight(device_id) || state.zone_audio_hub.renew_is_unproven(device_id) {
+        if state.zone_audio_hub.renewals.in_flight(device_id) || state.zone_audio_hub.renewals.unproven(device_id) {
             return None;
         }
         let scope = state
@@ -690,7 +703,7 @@ impl Zone {
     }
 
     pub(super) fn schedule_failed_participant_expiry(state: &ZoneState, cleanup_id: uuid::Uuid, device_id: DeviceId) {
-        if state.zone_audio_hub.renew_is_unproven(&device_id) {
+        if state.zone_audio_hub.renewals.unproven(&device_id) {
             return;
         }
         let Some(fact) = state.zone_audio_hub.participant_liveness(&device_id).cloned() else {
@@ -819,8 +832,8 @@ impl Zone {
                 .participant_liveness(&device_id)
                 .cloned()
                 .or_else(|| cleanup_only_liveness.get(&device_id).cloned());
-            let renew_in_flight = state.zone_audio_hub.renew_is_in_flight(&device_id);
-            let renew_unproven = state.zone_audio_hub.renew_is_unproven(&device_id);
+            let renew_in_flight = state.zone_audio_hub.renewals.in_flight(&device_id);
+            let renew_unproven = state.zone_audio_hub.renewals.unproven(&device_id);
             let conservative_fact = (!renew_unproven).then_some(cached.clone()).flatten();
             if renew_in_flight {
                 // The scheduler is cancelled above, but an already dispatched
@@ -953,7 +966,7 @@ impl Zone {
         }
         Self::consume_precise_remove_proofs(state);
         // The foreground cursor belongs to healthy audible members. Retire
-        // fenced independent outputs under their original identity once the
+        // independent outputs under their original identity once the
         // healthy old outputs have actual release proof.
         if let Some(transaction) = state.zone_audio_hub.teardown_transaction()
             && transaction.teardown_id == teardown_id
@@ -967,7 +980,7 @@ impl Zone {
             let isolated = transaction
                 .pending_participants
                 .iter()
-                .filter(|id| transaction.unproven.contains(*id) || state.zone_audio_hub.participant_is_fenced(id))
+                .filter(|id| Self::can_retire_separately(state, transaction, id))
                 .cloned()
                 .collect::<HashSet<_>>();
             let healthy = transaction
@@ -1105,10 +1118,16 @@ impl Zone {
             }
         }
         let transaction = state.zone_audio_hub.take_teardown_transaction()?;
+        let mut operation = transaction.pending_operation?;
         if cursor
             .presentation_boundary_zone_us
             .is_some_and(|boundary| boundary > transaction.execution.mapping.timeline_origin_zone_us)
         {
+            // Only the resolved presentation cursor proves that a scheduled
+            // replacement actually advanced beyond its start position.
+            if let Some(permit) = &mut operation.continuation_permit {
+                permit.recovery_expires_at = None;
+            }
             state
                 .source_preparation
                 .finish_presented_seek(transaction.execution.execution_id);
@@ -1119,7 +1138,6 @@ impl Zone {
         }
         // Output retirement does not remove the committed member projection.
         // A replacement consumes those epochs before its next roster commit.
-        let operation = transaction.pending_operation?;
         state.zone_audio_hub.clear();
         for reply in transaction.superseded_queue_deletions {
             Self::settle_queue_deletion(state, reply, None);
@@ -1144,7 +1162,7 @@ impl Zone {
         match reason {
             PreciseTeardownReason::Replacement => PlaybackState::Buffering,
             PreciseTeardownReason::Stop => PlaybackState::Stopped,
-            PreciseTeardownReason::ParticipantFailure | PreciseTeardownReason::MemberRemoval => PlaybackState::Error,
+            PreciseTeardownReason::ParticipantFailure => PlaybackState::Error,
             _ => PlaybackState::Paused,
         }
     }
@@ -1195,27 +1213,22 @@ impl Zone {
                 {
                     state.playback_state = Self::precise_retirement_playback_state(teardown_reason);
                 }
+                // Removal has its own cursor proof, but the same quiet successor
+                // as Pause. A newer command can replace it before this point.
+                if teardown_reason == PreciseTeardownReason::MemberRemoval {
+                    state.playback_intent = PlaybackState::Paused;
+                    state.pause_reason = Some(PauseReason::User);
+                }
                 if matches!(
                     teardown_reason,
-                    PreciseTeardownReason::Pause | PreciseTeardownReason::Stop
+                    PreciseTeardownReason::Pause | PreciseTeardownReason::Stop | PreciseTeardownReason::MemberRemoval
                 ) {
                     state.sync_state = ZoneSyncState::Disabled;
                 }
-                if teardown_reason != PreciseTeardownReason::MemberRemoval {
-                    Self::emit_zone_sync_snapshot(state).await;
-                }
+                Self::emit_zone_sync_snapshot(state).await;
                 match successor {
                     ZoneMessage::CompleteSelectionRetirement { .. } => {
                         Self::emit_player_state_snapshot(state, None).await;
-                    }
-                    ZoneMessage::CompletePreciseMemberRemoval => {
-                        state.playback_state = PlaybackState::Error;
-                        state.sync_state = ZoneSyncState::Frozen;
-                        state.zone_audio_hub.set_sync_failure(Some(
-                            lianyin_share::structs::player_state::PreciseSyncFailure::NoReadyParticipants,
-                        ));
-                        Self::emit_player_state_snapshot(state, None).await;
-                        Self::emit_device_topology_snapshot(state).await;
                     }
                     ZoneMessage::Pause | ZoneMessage::Stop => {
                         // The barrier has already completed this terminal intent.
@@ -1229,17 +1242,16 @@ impl Zone {
                         authority_revision,
                         recoverable,
                     } => {
-                        if !recoverable {
-                            state.playback_state = PlaybackState::Error;
-                            state.sync_state = ZoneSyncState::Frozen;
-                            state.zone_audio_hub.set_sync_failure(Some(
-                                lianyin_share::structs::player_state::PreciseSyncFailure::AllParticipantsFailed,
-                            ));
-                            Self::emit_player_state_snapshot(state, None).await;
-                            Self::emit_zone_sync_snapshot(state).await;
-                            return;
-                        }
-                        let Some(frozen_boundary_zone_us) = cursor.presentation_boundary_zone_us else {
+                        let clock = state.zone_audio_hub.lifecycle_clock();
+                        let now = clock.now();
+                        let expires_at = continuation_permit
+                            .as_ref()
+                            .and_then(|permit| permit.recovery_expires_at)
+                            .unwrap_or_else(|| now.saturating_add(std::time::Duration::from_secs(30)));
+                        let Some(frozen_boundary_zone_us) = cursor
+                            .presentation_boundary_zone_us
+                            .filter(|_| recoverable && now < expires_at)
+                        else {
                             state.playback_state = PlaybackState::Error;
                             state.sync_state = ZoneSyncState::Frozen;
                             state.zone_audio_hub.set_sync_failure(Some(
@@ -1253,15 +1265,10 @@ impl Zone {
                             execution_id,
                             authority_revision,
                             frozen_boundary_zone_us,
-                            expires_at: state
-                                .zone_audio_hub
-                                .lifecycle_clock()
-                                .now()
-                                .saturating_add(std::time::Duration::from_secs(30)),
+                            expires_at,
                         };
                         state.zone_audio_hub.install_pending_continuation(continuation_permit);
                         if state.zone_audio_hub.set_recovery_deadline(deadline) {
-                            let clock = state.zone_audio_hub.lifecycle_clock();
                             let zone = state.myself.clone();
                             let interval = state
                                 .source_preparation
@@ -1319,15 +1326,12 @@ impl Zone {
                 }
             }
             Some(PreciseTeardownCompletion::Failed(error, successor)) => {
-                Self::discard_pending_precise_source_candidate(state);
                 tracing::error!(zone = %state.name, ?error, "Precise teardown operation could not complete");
                 let commit_error = Self::precise_commit_error_from_teardown(error);
-                Self::freeze_precise_execution(state);
                 state.zone_audio_hub.set_sync_failure(Some(
                     lianyin_share::structs::player_state::PreciseSyncFailure::TeardownUnproven,
                 ));
-                Self::emit_player_state_snapshot(state, None).await;
-                Self::emit_zone_sync_snapshot(state).await;
+                Self::fail_precise_successor(state).await;
                 if let ZoneMessage::CompleteSelectionRetirement { guard } = successor {
                     Self::finish_selected_track_request(state, &guard, Err(commit_error.into())).await;
                 } else {
@@ -1374,20 +1378,18 @@ impl state::PreciseRetiredExecution {
         hint: Option<i64>,
         now: crate::music_player::sync::lifecycle_clock::PreciseLifecycleInstant,
     ) -> Option<state::PreciseOutputBinding> {
-        let boundary = if hint.is_some()
-            && !self.liveness.renew_in_flight.contains(id)
-            && !self.liveness.renew_unproven.contains(id)
-        {
-            self.liveness
-                .facts
-                .get(id)
-                .filter(|fact| {
-                    Some(&fact.scope) == self.transaction.participant_scopes.get(id) && now >= fact.expires_at
-                })
-                .map(|fact| fact.boundary_zone_us)
-        } else {
-            None
-        };
+        let boundary =
+            if hint.is_some() && !self.liveness.renewals.in_flight(id) && !self.liveness.renewals.unproven(id) {
+                self.liveness
+                    .facts
+                    .get(id)
+                    .filter(|fact| {
+                        Some(&fact.scope) == self.transaction.participant_scopes.get(id) && now >= fact.expires_at
+                    })
+                    .map(|fact| fact.boundary_zone_us)
+            } else {
+                None
+            };
         if ack.is_none() && hint.is_some() && boundary.is_none() {
             return None;
         }
@@ -1397,7 +1399,7 @@ impl state::PreciseRetiredExecution {
             id.into(),
             ack,
             boundary,
-            self.liveness.facts.contains_key(id) && !self.liveness.renew_unproven.contains(id),
+            self.liveness.facts.contains_key(id) && !self.liveness.renewals.unproven(id),
         );
         if !self.transaction.pending_participants.contains(id) {
             let proven_binding = (full_release && settled.is_some())
@@ -1419,9 +1421,7 @@ impl state::PreciseRetiredExecution {
         self.transaction.inherited_cleanup_ids.remove(id);
         self.transaction.unproven.remove(id);
         self.liveness.facts.remove(id);
-        self.liveness.renew_in_flight.remove(id);
-        self.liveness.renew_request_ids.remove(id);
-        self.liveness.renew_unproven.remove(id);
+        self.liveness.renewals.remove(id);
     }
 
     fn settle_renewal(
@@ -1436,7 +1436,7 @@ impl state::PreciseRetiredExecution {
             .deferred_resolutions
             .remove(id)
             .and_then(|(ack, hint)| self.resolve(self.transaction.teardown_id, id, ack, hint, clock.now()));
-        if !self.transaction.pending_participants.contains(id) || self.liveness.renew_unproven.contains(id) {
+        if !self.transaction.pending_participants.contains(id) || self.liveness.renewals.unproven(id) {
             return released_binding;
         }
         if let Some(fact) = self.liveness.facts.get(id).cloned() {
@@ -1459,37 +1459,27 @@ impl state::PreciseRetiredExecution {
     fn finish_renewal(
         &mut self,
         id: &str,
-        response: Option<lianyin_share::structs::request::RenewZoneExecutionLivenessResponse>,
+        response: Option<&lianyin_share::structs::request::RenewZoneExecutionLivenessResponse>,
         zone: &ActorRef<ZoneMessage>,
         clock: Arc<dyn crate::music_player::sync::lifecycle_clock::PreciseLifecycleClock>,
     ) -> Option<state::PreciseOutputBinding> {
         use lianyin_share::structs::request::RenewZoneExecutionLivenessResponse;
         let scope = *self.transaction.participant_scopes.get(id)?;
-        if let Some(RenewZoneExecutionLivenessResponse::Accepted(ack)) = &response
-            && (ack.stream_id != scope.stream_id
-                || ack.generation != scope.generation
-                || ack.participant_epoch != scope.participant_epoch
-                || ack.execution_id != scope.execution_id
-                || ack.authority_revision != scope.authority_revision)
+        if response
+            .and_then(ExecutionLivenessScope::renewal_scope)
+            .is_some_and(|reported| reported != scope)
+            || !self.liveness.renewals.finish_reply(id, response)
         {
-            return None;
-        }
-        if let Some(RenewZoneExecutionLivenessResponse::OutputTerminated(fact)) = &response
-            && crate::music_player::types::ExecutionLivenessScope::from(fact) != scope
-        {
-            return None;
-        }
-        if !self.liveness.renew_in_flight.remove(id) {
             return None;
         }
         match response {
             Some(RenewZoneExecutionLivenessResponse::Accepted(ack)) => {
                 self.transaction.observe_playback(&ack.rendered_media);
-                self.liveness.renew_unproven.remove(id);
                 self.liveness.facts.insert(
                     id.into(),
                     crate::music_player::zone_audio_hub::PreciseParticipantLivenessFact {
                         scope,
+                        awaiting_progress: false,
                         file_end: ack.file_end,
                         boundary_zone_us: ack.boundary_zone_us,
                         expires_at: clock.now().saturating_add(std::time::Duration::from_millis(
@@ -1500,11 +1490,8 @@ impl state::PreciseRetiredExecution {
             }
             Some(
                 RenewZoneExecutionLivenessResponse::Rejected | RenewZoneExecutionLivenessResponse::OutputTerminated(_),
-            ) => {
-                self.liveness.renew_unproven.remove(id);
-            }
+            ) => {}
             None => {
-                self.liveness.renew_unproven.insert(id.into());
                 // An ambiguous old renewal never authorizes an expiry proof.
                 self.liveness.facts.remove(id);
             }
@@ -1514,34 +1501,19 @@ impl state::PreciseRetiredExecution {
 
     fn renewal_timeout(
         &mut self,
-        id: &str,
+        request: &crate::music_player::types::ExecutionRenewalRequest,
         zone: &ActorRef<ZoneMessage>,
         clock: Arc<dyn crate::music_player::sync::lifecycle_clock::PreciseLifecycleClock>,
     ) -> Option<state::PreciseOutputBinding> {
-        if !self.liveness.renew_in_flight.contains(id) {
+        let id = &request.device_id;
+        if !self.liveness.renewals.in_flight(id) {
             return None;
         }
-        let request_id = *self.liveness.renew_request_ids.get(id)?;
-        if self.liveness.renew_unproven.insert(id.into()) {
-            let zone = zone.clone();
-            let device_id = id.to_owned();
-            let execution_id = self.transaction.execution.execution_id;
-            let authority_revision = self.transaction.execution.authority_revision;
-            let deadline = clock.now().saturating_add(std::time::Duration::from_millis(
-                crate::music_player::types::ExecutionLivenessGrant::TTL_MS,
-            ));
-            tokio::spawn(async move {
-                clock.wait_until(deadline).await;
-                let _ = zone.cast(ZoneMessage::PreciseExecutionLivenessRenewTimedOut {
-                    request_id,
-                    execution_id,
-                    authority_revision,
-                    device_id,
-                });
-            });
+        if self.liveness.renewals.mark_unproven(id) {
+            request.await_late_reply(zone, clock);
             None
         } else {
-            self.liveness.renew_in_flight.remove(id);
+            self.liveness.renewals.finish(id);
             self.liveness.facts.remove(id);
             self.settle_renewal(id, zone, clock)
         }

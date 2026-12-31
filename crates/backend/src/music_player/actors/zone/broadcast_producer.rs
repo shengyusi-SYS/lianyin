@@ -6,7 +6,7 @@
 //! - 主控混音后按区域格式发布，设备输出适配由 Sendspin `SyncedPlayer` 完成
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{broadcast, watch};
@@ -27,67 +27,34 @@ use crate::music_player::sync::file_overlay::FILE_RENDER_LEAD_US;
 use crate::music_player::sync::monotonic_clock::monotonic_usec;
 use crate::music_player::sync::opus::ZoneOpusEncoder;
 use crate::music_player::sync::pcm_chunk::SyncPcmChunk;
-use crate::music_player::sync::pcm_pacing::PcmPacer;
-use crate::music_player::sync::queue_depth::{
-    PRECISE_MAX_PRODUCER_CATCH_UP_MS, PRECISE_MAX_START_LEAD_MS, PRECISE_PRODUCER_CHUNK_US,
-    precise_producer_chunk_frames,
-};
-use crate::music_player::zone_audio::{InputEvent, InputLane, ZoneAudioMixer};
+use crate::music_player::sync::pcm_pacing::{FilePacing, PcmPacer};
+use crate::music_player::sync::queue_depth::{PRECISE_PRODUCER_CHUNK_US, precise_producer_chunk_frames};
+use crate::music_player::zone_audio::{InputEvent, InputLane, ZoneAudioMixer, timeline::InputTimeline};
 #[cfg(test)]
 use lianyin_share::structs::sync_types::SyncSampleFormat;
-
-const CHUNK_SEND_DEADLINE_RESET_GAP_USEC: i64 = (PRECISE_MAX_PRODUCER_CATCH_UP_MS as i64) * 1_000;
 
 fn producer_input_buffer_samples(sample_rate_hz: u32, channels: usize) -> Option<usize> {
     precise_producer_chunk_frames(sample_rate_hz)?.checked_mul(channels)
 }
 
-pub(super) struct SubmittedPcm {
-    end_us: i64,
-    background_end_us: Option<i64>,
-}
-
-/// Publish PCM or RAW overlay fragments with one source-time and endpoint contract.
+/// Split only at source-time boundaries. Output timing belongs to the publisher,
+/// after any encoder buffering and trimming.
 pub(super) fn send_pcm_chunk(
     mut pcm: SyncPcmChunk,
-    timeline: &std::sync::Mutex<crate::music_player::zone_audio::timeline::InputTimeline>,
-    background: &[std::ops::Range<usize>],
+    timeline: &std::sync::Mutex<InputTimeline>,
+    first_frame: u64,
     mut publish: impl FnMut(SyncPcmChunk),
-) -> SubmittedPcm {
+) {
     let frame_bytes = usize::from(pcm.format().frame_size_bytes());
     let frames = pcm.data.len() / frame_bytes;
-    let submitted_us = monotonic_usec();
-    let intervals = timeline
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .chunk_source_times(frames, submitted_us);
-    let mut submitted = SubmittedPcm {
-        end_us: pcm.start_usec(),
-        background_end_us: None,
-    };
-    let mut send = |part: SyncPcmChunk, range: std::ops::Range<usize>| {
-        // Renderer timestamps each fragment independently. Preserve that exact
-        // integer endpoint rather than rounding the accumulated source frames.
-        submitted.end_us = part.start_usec().saturating_add(part.duration_usec());
-        for source in background {
-            let end = source.end.min(range.end);
-            if source.start.max(range.start) < end {
-                submitted.background_end_us = Some(
-                    part.start_usec()
-                        .saturating_add((end - range.start) as i64 * 1_000_000 / i64::from(part.format().rate_hz())),
-                );
-            }
-        }
-        timeline.lock().unwrap_or_else(|e| e.into_inner()).record_chunk(
-            part.start_usec(),
-            (range.end - range.start) as u64,
-            submitted_us,
-        );
-        publish(part);
-    };
+    let intervals =
+        timeline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .chunk_source_times(first_frame, frames, monotonic_usec());
     if intervals.len() <= 1 {
         pcm.source_time = intervals.first().and_then(|(_, time)| *time);
-        send(pcm, 0..frames);
+        publish(pcm);
     } else {
         for (range, time) in intervals {
             let offset_us = range.start as i64 * 1_000_000 / i64::from(pcm.format().rate_hz());
@@ -98,10 +65,9 @@ pub(super) fn send_pcm_chunk(
             );
             part.source_time = time;
             part.overlay_gain = pcm.overlay_gain;
-            send(part, range);
+            publish(part);
         }
     }
-    submitted
 }
 
 /// Zone 级音频广播 producer。
@@ -196,14 +162,25 @@ pub(super) enum BroadcastPrefixError {
 
 pub(super) type BroadcastPrefixResult = Result<Arc<PreparedBroadcastPrefix>, BroadcastPrefixError>;
 
+#[derive(Default)]
+struct BroadcastProgress {
+    minimum_frames: AtomicUsize,
+    published_end_us: AtomicI64,
+}
+
 #[derive(Clone)]
 pub(super) struct BroadcastPrefixHandle {
-    minimum_frames: Arc<AtomicUsize>,
+    progress: Arc<BroadcastProgress>,
     maximum_frames: usize,
     result: watch::Receiver<Option<BroadcastPrefixResult>>,
 }
 
 impl BroadcastPrefixHandle {
+    pub(super) fn published_end_us(&self) -> Option<i64> {
+        let end = self.progress.published_end_us.load(Ordering::Relaxed);
+        (end > 0).then_some(end)
+    }
+
     /// Prepare one bounded prefix before release. A retried admission reuses its actual range.
     pub(super) async fn prepare(&self, minimum_frames: usize) -> BroadcastPrefixResult {
         let minimum_frames = minimum_frames.min(self.maximum_frames);
@@ -211,6 +188,7 @@ impl BroadcastPrefixHandle {
             return Err(BroadcastPrefixError::InvalidWindow);
         }
         let _ = self
+            .progress
             .minimum_frames
             .compare_exchange(0, minimum_frames, Ordering::AcqRel, Ordering::Acquire);
         let mut result = self.result.clone();
@@ -223,33 +201,89 @@ impl BroadcastPrefixHandle {
 }
 
 struct BroadcastPublication<'a> {
+    timeline: &'a std::sync::Mutex<InputTimeline>,
+    queue_input: Option<uuid::Uuid>,
+    progress: &'a BroadcastProgress,
     tx: &'a broadcast::Sender<SyncPcmChunk>,
     stop: &'a AtomicBool,
     offset_us: Option<i64>,
     prepared: PreparedBroadcastPrefix,
-    last_encoded_end_us: Option<i64>,
+    /// Only unpublished media moves. The prepared origin and issued packets stay fixed.
+    file_delay_us: i64,
+    final_boundary_us: i64,
     pacing: PcmPacer,
-    file_mix_lead_us: i64,
+    file_pacing: FilePacing,
 }
 
-impl BroadcastPublication<'_> {
-    fn emit(&mut self, chunk: SyncPcmChunk) {
-        let encoded_end = chunk.opus_presented_end_us();
-        if encoded_end.is_some() {
-            self.last_encoded_end_us = encoded_end;
+impl<'a> BroadcastPublication<'a> {
+    fn new(
+        timeline: &'a std::sync::Mutex<InputTimeline>,
+        queue_input: Option<uuid::Uuid>,
+        progress: &'a BroadcastProgress,
+        tx: &'a broadcast::Sender<SyncPcmChunk>,
+        stop: &'a AtomicBool,
+        committed_origin: Option<i64>,
+    ) -> Self {
+        Self {
+            timeline,
+            queue_input,
+            progress,
+            tx,
+            stop,
+            offset_us: committed_origin.map(|_| 0),
+            prepared: PreparedBroadcastPrefix::default(),
+            file_delay_us: 0,
+            final_boundary_us: committed_origin.unwrap_or_default(),
+            pacing: PcmPacer::default(),
+            file_pacing: FilePacing::default(),
         }
-        if let Some(offset) = self.offset_us {
-            if chunk.is_opus() {
-                self.pace(chunk.start_usec());
+    }
+
+    fn presentation_origin_us(&self) -> Option<i64> {
+        self.offset_us.map(|offset| offset.saturating_add(self.file_delay_us))
+    }
+
+    fn emit(&mut self, chunk: SyncPcmChunk) {
+        let semantics = chunk
+            .validate_semantics()
+            .expect("the mixer and encoder emit whole Zone frames");
+        let encoded_end = chunk.opus_presented_end_us();
+        if self.offset_us.is_some()
+            && let Some(end_us) = encoded_end
+        {
+            self.pace(chunk.start_usec()..end_us);
+        }
+        let now = monotonic_usec();
+        let mut timeline = self.timeline.lock().unwrap_or_else(|e| e.into_inner());
+        if timeline.file_pending
+            && let Some(origin) = self.presentation_origin_us()
+        {
+            let at = chunk.start_usec().saturating_add(origin);
+            let delay = timeline.timing.file_resume_delay_us(at, now);
+            if delay > 0 {
+                self.file_delay_us = self.file_delay_us.saturating_add(delay);
+                self.pacing = PcmPacer::starting_at(chunk.start_usec(), now);
             }
+        }
+        let start = chunk.start_usec().saturating_add(self.file_delay_us);
+        let end = encoded_end.map_or_else(
+            || start.saturating_add(semantics.duration_usec),
+            |end| end.saturating_add(self.file_delay_us),
+        );
+        timeline.record_chunk(start, u64::from(semantics.frame_count), now);
+        if let Some(id) = self.queue_input {
+            if let Some(boundary) = timeline.last_chunk_input_end_us(id, end) {
+                self.final_boundary_us = boundary;
+            }
+        } else {
+            self.final_boundary_us = end;
+        }
+        drop(timeline);
+        if let Some(offset) = self.presentation_origin_us() {
             self.send(chunk, offset);
         } else {
-            let semantics = chunk
-                .validate_semantics()
-                .expect("the mixer and encoder emit whole Zone frames");
             self.prepared.frames += u64::from(semantics.frame_count);
-            self.prepared.end_offset_us =
-                encoded_end.unwrap_or_else(|| chunk.start_usec().saturating_add(semantics.duration_usec));
+            self.prepared.end_offset_us = end;
             self.prepared.chunks.push(chunk);
         }
     }
@@ -258,9 +292,11 @@ impl BroadcastPublication<'_> {
         self.offset_us = Some(origin_us);
         // Keep the prepared lead when a warm output starts on its next callback.
         // A player needs every frame in that callback before any of it sounds.
-        if lead_us > 0 {
-            self.pacing = PcmPacer::starting_at(lead_us, monotonic_usec().min(origin_us));
-        }
+        self.pacing = if lead_us > 0 {
+            PcmPacer::starting_at(lead_us, monotonic_usec().min(origin_us))
+        } else {
+            PcmPacer::default()
+        };
         for chunk in &prefix.chunks {
             if self.stop.load(Ordering::Acquire) {
                 break;
@@ -271,18 +307,15 @@ impl BroadcastPublication<'_> {
         }
     }
 
-    fn pace(&mut self, media_us: i64) {
+    fn pace(&mut self, media: std::ops::Range<i64>) {
         // Follow media timestamps. The first Opus packet may be shorter than
         // the input block after trimming codec lookahead.
         let now = monotonic_usec();
-        let deadline = self.send_deadline(media_us, now);
+        let origin = self.presentation_origin_us();
+        let deadline = self.pacing.deadline(media, now, origin, self.file_pacing);
         if now < deadline {
             std::thread::sleep(Duration::from_micros((deadline - now) as u64));
         }
-    }
-
-    fn file_deadline(presentation_us: i64, lead_us: i64) -> i64 {
-        presentation_us.saturating_sub(lead_us.min(PRECISE_MAX_START_LEAD_MS as i64 * 1_000))
     }
 
     // Wait for Install or Finish at most one block. Use the absolute
@@ -297,20 +330,23 @@ impl BroadcastPublication<'_> {
         Duration::from_micros(wait as u64)
     }
 
-    fn send_deadline(&mut self, media_us: i64, now: i64) -> i64 {
-        let consumer_deadline = self
-            .offset_us
-            .filter(|_| self.file_mix_lead_us > 0)
-            .map(|origin| origin.saturating_add(media_us))
-            .filter(|presentation| *presentation > now)
-            .map(|presentation| Self::file_deadline(presentation, self.file_mix_lead_us));
-        self.pacing.deadline(media_us, now, consumer_deadline)
-    }
-
     fn send(&self, mut chunk: SyncPcmChunk, offset_us: i64) {
         if !self.stop.load(Ordering::Acquire) {
             chunk.offset_presentation(offset_us);
-            let _ = self.tx.send(chunk);
+            // Use the same timestamp and final fragment as the receiver. A
+            // prepared prefix does not count until released to the broadcast.
+            // EOF has no media time. Keep the last data boundary for
+            // outputs still draining, including a receiver blocked at EOF.
+            let end = (!chunk.data.is_empty()).then(|| {
+                chunk
+                    .opus_presented_end_us()
+                    .unwrap_or_else(|| chunk.start_usec().saturating_add(chunk.duration_usec()))
+            });
+            if self.tx.send(chunk).is_ok()
+                && let Some(end) = end
+            {
+                self.progress.published_end_us.store(end, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -318,7 +354,7 @@ impl BroadcastPublication<'_> {
 pub(super) struct ZoneBroadcastProducer {
     pub(super) input_id: Option<uuid::Uuid>,
     pub(super) commands: std::sync::mpsc::Sender<MixerCommand>,
-    pub(super) timeline: Arc<std::sync::Mutex<crate::music_player::zone_audio::timeline::InputTimeline>>,
+    pub(super) timeline: Arc<std::sync::Mutex<InputTimeline>>,
     /// broadcast sender（Zone 级持有，供设备 subscribe）
     pub chunk_tx: broadcast::Sender<SyncPcmChunk>,
     pub(super) prefix: BroadcastPrefixHandle,
@@ -398,15 +434,14 @@ impl ZoneBroadcastProducer {
         let stop_flag_clone = stop_flag;
         let push_gate_clone = push_gate;
         let (commands, receiver) = std::sync::mpsc::channel();
-        let minimum_frames = Arc::new(AtomicUsize::new(0));
-        let requested_frames = minimum_frames.clone();
+        let progress = Arc::new(BroadcastProgress::default());
         let (prepared_result, result) = watch::channel(None);
         let prefix = BroadcastPrefixHandle {
-            minimum_frames,
+            progress: Arc::clone(&progress),
             maximum_frames: prepared_frame_limit(stream_format, false),
             result,
         };
-        let mut input_timeline = crate::music_player::zone_audio::timeline::InputTimeline::new(stream_format.rate_hz());
+        let mut input_timeline = InputTimeline::new(stream_format.rate_hz());
         input_timeline.prepared_origins = mixer.prepared_origins();
         let timeline = Arc::new(std::sync::Mutex::new(input_timeline));
         let producer_timeline = timeline.clone();
@@ -432,7 +467,7 @@ impl ZoneBroadcastProducer {
                     if push_gate_clone.load(Ordering::Acquire) {
                         break None;
                     }
-                    let frames = requested_frames.load(Ordering::Acquire);
+                    let frames = progress.minimum_frames.load(Ordering::Acquire);
                     if frames > 0 {
                         break Some(frames);
                     }
@@ -478,15 +513,14 @@ impl ZoneBroadcastProducer {
                         }
                     },
                 };
-                let mut publication = BroadcastPublication {
-                    tx: &tx_for_producer,
-                    stop: &stop_flag_clone,
-                    offset_us: initially_committed.then_some(0),
-                    prepared: PreparedBroadcastPrefix::default(),
-                    last_encoded_end_us: None,
-                    pacing: PcmPacer::default(),
-                    file_mix_lead_us: 0,
-                };
+                let mut publication = BroadcastPublication::new(
+                    &producer_timeline,
+                    queue_input,
+                    &progress,
+                    &tx_for_producer,
+                    &stop_flag_clone,
+                    initially_committed.then_some(render_origin_us),
+                );
                 let notify_input = |event| {
                     let _ = zone.cast(crate::music_player::types::ZoneMessage::AudioInputEvent(
                         stop_flag_clone.clone(),
@@ -519,18 +553,13 @@ impl ZoneBroadcastProducer {
                         return None;
                     }
                     prepared_result.send_replace(Some(Err(BroadcastPrefixError::Unavailable)));
-                    let (presenting, latency_limit, file_mix_lead_us) = {
+                    let timing = {
                         let mut timeline = producer_timeline.lock().unwrap_or_else(|e| e.into_inner());
                         timeline.set_presentation_origin(Some(origin_us));
-                        (
-                            timeline.output_presenting,
-                            timeline.latency_limit,
-                            timeline.file_mix_lead_us,
-                        )
+                        timeline.timing
                     };
-                    mixer.set_presenting(presenting);
-                    let lead_us = if mixer.can_read_ahead() && latency_limit.is_none() {
-                        publication.file_mix_lead_us = file_mix_lead_us;
+                    mixer.set_presenting(timing.presenting);
+                    let lead_us = if timing.read_ahead(mixer.file_mix()).is_some() {
                         prepared.end_offset_us
                     } else {
                         0
@@ -546,9 +575,7 @@ impl ZoneBroadcastProducer {
                 };
                 let mut prepared_events = Vec::new();
                 // Throttle source reads before there is a committed presentation origin.
-                let mut preparation_deadline_us: Option<i64> = None;
                 let mut produced_frames = 0_u64;
-                let mut last_background_boundary_us = render_origin_us;
                 'produce: loop {
                     if stop_flag_clone.load(Ordering::Acquire) {
                         outcome = PlaybackSourceOutcome::Cancelled;
@@ -567,20 +594,18 @@ impl ZoneBroadcastProducer {
                             notify_input(event);
                         }
                     };
-                    let (limit, presenting, file_mix_lead_us) = {
+                    let (timing, file_pending) = {
                         let timeline = producer_timeline.lock().unwrap_or_else(|err| err.into_inner());
-                        (
-                            timeline.latency_limit,
-                            timeline.output_presenting,
-                            timeline.file_mix_lead_us,
-                        )
+                        (timeline.timing, timeline.file_pending)
                     };
                     let start_us =
                         render_origin_us.saturating_add((produced_frames * 1_000_000 / u64::from(track_rate)) as i64);
-                    let presentation_us = publication.offset_us.map(|offset| start_us.saturating_add(offset));
+                    let presentation_us = publication
+                        .presentation_origin_us()
+                        .map(|origin| start_us.saturating_add(origin));
                     let fill_at = presentation_us
                         .filter(|_| produced_frames > 0)
-                        .map(|at| BroadcastPublication::file_deadline(at, file_mix_lead_us.max(FILE_RENDER_LEAD_US)));
+                        .map(|at| FilePacing::deadline(at, timing.file.mix_lead_us.max(FILE_RENDER_LEAD_US)));
                     // The Zone finishes an idle stream unless its next input is preparing.
                     let first = if mixer.has_inputs() {
                         None
@@ -622,11 +647,11 @@ impl ZoneBroadcastProducer {
                             deliver_input_event(event);
                         }
                     }
-                    let file_input = mixer.can_read_ahead();
-                    let read_ahead = file_input && limit.is_none();
-                    publication.file_mix_lead_us = if read_ahead { file_mix_lead_us } else { 0 };
-                    mixer.set_presenting(presenting && !preparing);
-                    if let Some(limit) = limit
+                    let file_mix = mixer.file_mix();
+                    let read_ahead = timing.read_ahead(file_mix);
+                    publication.file_pacing = read_ahead.unwrap_or_default();
+                    mixer.set_presenting(timing.presenting && !preparing);
+                    if let Some(limit) = timing.limit
                         && let Some(presentation) = presentation_us
                     {
                         let lead = crate::music_player::zone_audio::latency::producer_lead_ms(limit) as i64 * 1_000;
@@ -650,11 +675,10 @@ impl ZoneBroadcastProducer {
                         if queue_input.is_some() || !(block.pending || waiting_for_lane) {
                             return Ok(block);
                         }
-                        // A gap during upload and a gap between inputs share
-                        // the same output deadline. Never pad the EOF itself.
-                        let live_gap = block.pending && !file_input;
-                        let due = (waiting_for_lane || mixer.overlay_only())
-                            && fill_at.is_some_and(|deadline| deadline <= monotonic_usec());
+                        // Keep live uploads and the idle output between requests
+                        // continuous. All finite sources can wait without padding.
+                        let live_gap = block.pending && file_mix.is_none();
+                        let due = waiting_for_lane && fill_at.is_some_and(|deadline| deadline <= monotonic_usec());
                         if live_gap || due {
                             block.samples = mixer.bridge_gap(&mut pcm, render_frames)?;
                             block.pending = false;
@@ -685,19 +709,16 @@ impl ZoneBroadcastProducer {
                     let frames = background_terminal.map_or(rendered_frames, |(_, end)| {
                         rendered_frames.min(end.saturating_sub(produced_frames) as usize)
                     });
+                    if rendered.pending
+                        && file_mix.is_some()
+                        && !file_pending
+                        && fill_at.is_some()
+                        && background_terminal.is_none()
+                    {
+                        producer_timeline.lock().unwrap_or_else(|e| e.into_inner()).file_pending = true;
+                    }
                     if frames > 0 {
                         let end_frame = produced_frames + frames as u64;
-                        let background: Vec<_> = rendered
-                            .source_times
-                            .iter()
-                            .filter(|span| Some(span.id) == queue_input)
-                            .filter_map(|span| {
-                                let start = span.frame.max(produced_frames);
-                                let end = (span.frame + span.frames).min(end_frame);
-                                (start < end)
-                                    .then_some((start - produced_frames) as usize..(end - produced_frames) as usize)
-                            })
-                            .collect();
                         producer_timeline
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -708,28 +729,19 @@ impl ZoneBroadcastProducer {
                         if frames < rendered_frames {
                             rendered.samples = Arc::from(&rendered.samples[..frames * usize::from(channels)]);
                         }
-                        if preparing && !read_ahead {
+                        if (preparing && read_ahead.is_none()) || (!preparing && encoder.is_none()) {
                             let duration_us = frames as i64 * 1_000_000 / i64::from(track_rate);
-                            let now = monotonic_usec();
-                            let deadline = preparation_deadline_us
-                                .filter(|previous| now.saturating_sub(*previous) <= CHUNK_SEND_DEADLINE_RESET_GAP_USEC)
-                                .unwrap_or(now);
-                            preparation_deadline_us = Some(deadline.saturating_add(duration_us));
-                            if now < deadline {
-                                std::thread::sleep(Duration::from_micros((deadline - now) as u64));
-                            }
-                        } else if !preparing && encoder.is_none() {
-                            publication.pace(start_us);
+                            publication.pace(start_us..start_us.saturating_add(duration_us));
                         }
                         let mut encode_error = None;
-                        let submitted = send_pcm_chunk(
+                        send_pcm_chunk(
                             SyncPcmChunk::from_samples(
                                 SyncTimeval::from_usec(start_us),
                                 rendered.samples,
                                 stream_format,
                             ),
                             &producer_timeline,
-                            &background,
+                            produced_frames,
                             |chunk| match encoder.as_mut() {
                                 Some(encoder) if encode_error.is_none() => {
                                     encode_error = encoder.push(chunk, |packet| publication.emit(packet)).err();
@@ -743,10 +755,7 @@ impl ZoneBroadcastProducer {
                             break;
                         }
                         produced_frames += frames as u64;
-                        final_boundary_us = submitted.end_us;
-                        if let Some(boundary) = submitted.background_end_us {
-                            last_background_boundary_us = boundary;
-                        }
+                        final_boundary_us = publication.final_boundary_us;
                     }
                     for event in rendered.events {
                         let is_queue = matches!(&event, InputEvent::Started { id, .. } | InputEvent::Finished { id, .. }
@@ -757,7 +766,6 @@ impl ZoneBroadcastProducer {
                     }
                     if let Some((terminal, _)) = background_terminal {
                         outcome = terminal;
-                        final_boundary_us = last_background_boundary_us;
                         break;
                     }
                     // During preparation input events are held until commit.
@@ -793,10 +801,9 @@ impl ZoneBroadcastProducer {
                             outcome = unobserved_failure();
                         }
                     }
-                    if let Some(end) = publication.last_encoded_end_us {
-                        final_boundary_us = final_boundary_us.min(end);
-                    }
+                    final_boundary_us = publication.final_boundary_us;
                 }
+                producer_timeline.lock().unwrap_or_else(|e| e.into_inner()).file_pending = false;
                 if publication.offset_us.is_none() {
                     if outcome != PlaybackSourceOutcome::Completed {
                         return;
@@ -915,7 +922,7 @@ mod source_outcome_tests {
         for (background_frames, expected_tail) in [(220, 1_019_953), (110, 1_009_976)] {
             let format = SyncSampleFormat::new(11_025, 32, 1);
             let mut timeline = InputTimeline::new(format.rate_hz());
-            timeline.carry_source_time = true;
+            timeline.timing.carry_source_time = true;
             timeline.record_inputs([
                 InputSpan {
                     id: uuid::Uuid::from_u128(1),
@@ -942,9 +949,17 @@ mod source_outcome_tests {
             let (tx, mut rx) = broadcast::channel(4);
             let mut pcm = SyncPcmChunk::from_samples(SyncTimeval::from_usec(1_000_000), samples, format);
             pcm.overlay_gain = Some(37);
-            let submitted = send_pcm_chunk(pcm, &timeline, &[0..background_frames as usize], |chunk| {
-                let _ = tx.send(chunk);
-            });
+            let progress = BroadcastProgress::default();
+            let stop = AtomicBool::new(false);
+            let mut publication = BroadcastPublication::new(
+                &timeline,
+                Some(uuid::Uuid::from_u128(1)),
+                &progress,
+                &tx,
+                &stop,
+                Some(1_000_000),
+            );
+            send_pcm_chunk(pcm, &timeline, 0, |chunk| publication.emit(chunk));
             let mut chunks = Vec::new();
             while let Ok(chunk) = rx.try_recv() {
                 chunks.push(chunk);
@@ -971,12 +986,13 @@ mod source_outcome_tests {
             let last_background = &chunks[1];
             let actual_tail = last_background.start_usec() + last_background.duration_usec();
             assert_eq!(actual_tail, expected_tail, "independent 11,025 Hz fragment endpoint");
-            assert_eq!(submitted.background_end_us, Some(actual_tail));
+            assert_eq!(publication.final_boundary_us, actual_tail);
             let last = chunks.last().unwrap();
-            assert_eq!(submitted.end_us, last.start_usec() + last.duration_usec());
+            let published_end_us = progress.published_end_us.load(Ordering::Relaxed);
+            assert_eq!(published_end_us, last.start_usec() + last.duration_usec());
             if background_frames == 110 {
                 assert!(
-                    submitted.end_us > actual_tail,
+                    published_end_us > actual_tail,
                     "later overlay-only frames do not extend background EOF"
                 );
             }
@@ -985,22 +1001,40 @@ mod source_outcome_tests {
 
     #[test]
     fn file_broadcast_honors_the_output_callback_lead() {
-        let (tx, _) = broadcast::channel(1);
-        let stop = AtomicBool::new(false);
-        let mut publication = BroadcastPublication {
-            tx: &tx,
-            stop: &stop,
-            offset_us: Some(1_000_000),
-            prepared: PreparedBroadcastPrefix::default(),
-            last_encoded_end_us: None,
-            pacing: PcmPacer::starting_at(0, 920_000),
-            file_mix_lead_us: 40_000,
+        let origin = Some(1_000_000);
+        let now = 1_050_000;
+        let mut pacing = PcmPacer::starting_at(0, 920_000);
+        use crate::music_player::zone_audio::{FileMix, latency::ProducerTiming};
+        let mut file = FilePacing {
+            mix_lead_us: 40_000,
+            refill_until_us: None,
         };
-        assert_eq!(publication.send_deadline(300_000, 1_050_000), 1_220_000);
-        publication.file_mix_lead_us = 230_000;
-        assert_eq!(publication.send_deadline(300_000, 1_050_000), 1_070_000);
-        publication.file_mix_lead_us = 0;
-        assert_eq!(publication.send_deadline(300_000, 1_050_000), 1_220_000);
+        let next = 300_000..320_000;
+        assert_eq!(pacing.deadline(next.clone(), now, origin, file), 1_220_000);
+        file.mix_lead_us = 230_000;
+        assert_eq!(pacing.deadline(next.clone(), now, origin, file), 1_070_000);
+        file.refill_until_us = Some(1_320_000);
+        let timing = ProducerTiming {
+            file,
+            ..Default::default()
+        };
+        assert_eq!(timing.file_resume_delay_us(1_300_000, now), 0, "still renderable");
+        let background = Some(FileMix::Background);
+        let overlay = timing.read_ahead(Some(FileMix::WithOverlay)).unwrap();
+        let manual = ProducerTiming {
+            limit: std::num::NonZeroU32::new(200),
+            ..timing
+        };
+        assert!(manual.read_ahead(background).is_none());
+        assert_eq!(pacing.deadline(next.clone(), now, origin, overlay), 1_070_000);
+        assert_eq!(
+            pacing.deadline(next.clone(), now, origin, timing.read_ahead(None).unwrap_or_default()),
+            1_220_000
+        );
+        let file = timing.read_ahead(background).unwrap();
+        assert_eq!(pacing.deadline(300_000..320_001, now, origin, file), 1_070_000);
+        assert_eq!(pacing.deadline(next, now, origin, file), now);
+        assert_eq!(pacing.deadline(320_000..340_000, now, origin, file), now + 20_000);
     }
 
     #[test]
@@ -1018,19 +1052,19 @@ mod source_outcome_tests {
             eof: false,
         };
         let (tx, mut receiver) = broadcast::channel(prefix.chunks.len());
-        let mut publication = BroadcastPublication {
-            tx: &tx,
-            stop: &AtomicBool::new(false),
-            offset_us: None,
-            prepared: PreparedBroadcastPrefix::default(),
-            last_encoded_end_us: None,
-            pacing: PcmPacer::default(),
-            file_mix_lead_us: 0,
-        };
+        let progress = BroadcastProgress::default();
+        let timeline = std::sync::Mutex::new(InputTimeline::new(format.rate_hz()));
+        let stop = AtomicBool::new(false);
+        let mut publication = BroadcastPublication::new(&timeline, None, &progress, &tx, &stop, None);
 
         let released_at = monotonic_usec();
         let origin_us = released_at + 1_000_000;
         publication.release(&prefix, origin_us, 0);
+        publication.send(SyncPcmChunk::new(SyncTimeval::from_usec(0), Vec::new(), format), 0);
+        assert_eq!(
+            progress.published_end_us.load(Ordering::Relaxed),
+            origin_us + prefix.end_offset_us
+        );
 
         assert!(
             monotonic_usec() - released_at < prefix.end_offset_us / 2,
@@ -1156,7 +1190,7 @@ mod source_outcome_tests {
             zone.clone(),
             Arc::new(std::sync::OnceLock::new()),
         );
-        producer.timeline.lock().unwrap().carry_source_time = true;
+        producer.timeline.lock().unwrap().timing.carry_source_time = true;
         let mut chunks = producer.chunk_tx.subscribe();
         let prefix = tokio::time::timeout(Duration::from_secs(2), producer.prefix.prepare(160)).await;
         let prepare_end_us = monotonic_usec();

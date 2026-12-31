@@ -320,6 +320,15 @@ mod tests {
             initial_desktop_window_power_state(false),
             DesktopWindowPowerState::VisibleInteractive
         );
+        let settings = initial_winit_settings(false);
+        assert_eq!(
+            settings.focused_mode,
+            UpdateMode::reactive(foreground_reactive_baseline_wait())
+        );
+        assert_eq!(
+            settings.unfocused_mode,
+            UpdateMode::reactive_low_power(Duration::from_secs(60))
+        );
     }
 
     #[test]

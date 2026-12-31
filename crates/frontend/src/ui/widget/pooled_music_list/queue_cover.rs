@@ -1,7 +1,10 @@
 //! Queue artwork is optional. A fast fling should leave work proportional to
 //! the visible slots, not to every song that passed through them.
 use super::*;
-use lianyin_share::structs::{invoke::EnsureZoneEntryCoverInvoke, zone_control::ZoneEntryRef};
+use lianyin_share::structs::{
+    invoke::{CoverTemporarilyUnavailable, EnsureZoneEntryCoverInvoke},
+    zone_control::{ZoneEntryRef, ZoneTarget},
+};
 
 // Keep the wait on the bound slot. Scrolling the slot away discards the wait
 // without a timer, a pending entry list or a task to cancel.
@@ -49,8 +52,35 @@ fn entry_for_slot(sources: &MusicListSources, scope: Entity) -> Option<ZoneEntry
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {
-    Hash(String),
+    Hash(ZoneTarget, String),
     Discover(ZoneEntryRef),
+}
+
+fn retry_bound_entries(
+    In(key): In<Key>,
+    sources: MusicListSources,
+    mut slots: Query<(Entity, &PooledMusicCover, Option<&ImageNode>, &mut CoverRetry)>,
+) {
+    for (entity, cover, image, mut retry) in &mut slots {
+        if cover.load != CoverLoad::Settled || image.is_some_and(|image| image.image.is_strong()) {
+            continue;
+        }
+        let matches = match &key {
+            Key::Hash(target, hash) => {
+                cover.cover_hash == *hash
+                    && sources
+                        .get(entity)
+                        .and_then(|source| source.zone_queue.as_ref())
+                        .is_some_and(|queue| queue.target == *target)
+            }
+            Key::Discover(entry) => {
+                cover.cover_hash.is_empty() && entry_for_slot(&sources, entity).as_ref() == Some(entry)
+            }
+        };
+        if matches {
+            retry.schedule();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -74,7 +104,7 @@ impl Requests {
         let key = if hash.is_empty() {
             Key::Discover(entry.clone())
         } else {
-            Key::Hash(hash.to_owned())
+            Key::Hash(entry.target.clone(), hash.to_owned())
         };
         if !self.0.insert(key.clone()) {
             return false;
@@ -84,12 +114,19 @@ impl Requests {
             expected_cover_hash: hash.to_owned(),
         };
         commands.trigger(AsyncTask::spawn(async move |sender| {
-            // The existing download/metadata events publish successful covers.
-            // On failure keep the placeholder until a new binding or update.
-            let _ = sender.ensure_zone_entry_cover(request).await;
+            // Successful images still arrive through download/metadata events.
+            let temporary = sender
+                .ensure_zone_entry_cover(request)
+                .await
+                .is_err_and(|error| error.is::<CoverTemporarilyUnavailable>());
             let mut commands = CommandQueue::default();
             commands.push(move |world: &mut World| {
                 world.resource_mut::<CoverLoadChannel>().queue_requests.0.remove(&key);
+                if temporary {
+                    world
+                        .run_system_cached_with(retry_bound_entries, key)
+                        .expect("queue cover retry reads the current slot bindings");
+                }
             });
             Ok(commands)
         }));

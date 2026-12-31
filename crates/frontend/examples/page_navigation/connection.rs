@@ -4,18 +4,19 @@ use lianyin_share::{
     EndpointId,
     structs::{
         identity::{
-            DeviceType, InboundTrust, OutboundTrust, PeerRelationFacts, PeerRelationViewKind, PeerRelationshipView,
+            DeviceType, DirectAddress, InboundTrust, OutboundTrust, PeerRelationFacts, PeerRelationViewKind,
+            PeerRelationshipView,
         },
         invoke::{
             DeviceZoneUsageScope, DiscoveredClientInfo, LocalAudioReceiver, LocalAudioReceiverInvoke,
             PairingSessionRef, PendingHwOccupyClaimInfo, PendingRequestInfo, PendingRequestKind, ReceiverAction,
         },
         music::MusicMeta,
-        permission::Permissions,
+        permission::{DeviceRole, Permissions, UserRelation},
         player_state::{
-            AudioDeviceInfoSerializable, DeviceOccupancy, DeviceStatus, LiveProgram, LocalShareIntent,
-            PlaybackBackgroundIdentity, PlaybackPosition, PlaybackSourceProjection, PlaybackState, PlayerState,
-            ZoneInfo, ZoneSyncSnapshot, ZoneSyncState, ZoneTransportPreference,
+            AudioDeviceInfoSerializable, DeviceOccupancy, DeviceStatus, ExcludedDeviceInfo, ExclusionReason,
+            LiveProgram, LocalShareIntent, PlaybackBackgroundIdentity, PlaybackPosition, PlaybackSourceProjection,
+            PlaybackState, PlayerState, ZoneInfo, ZoneSyncSnapshot, ZoneSyncState, ZoneTransportPreference,
         },
         zone_control::{
             DeviceZoneUsage, JoinedZoneStatus, JoinedZoneTarget, ZoneCapabilities, ZoneClientMembership,
@@ -150,6 +151,9 @@ struct Output {
     provider_id: Option<String>,
     provider: String,
     status: String,
+    #[serde(default)]
+    shared: bool,
+    occupied_by: Option<String>,
     connection: Option<String>,
     #[serde(rename = "playbackState")]
     playback_state: Option<String>,
@@ -166,7 +170,28 @@ struct Peer {
     kind: String,
     groups: Vec<String>,
     online: Option<bool>,
-    permissions: Vec<String>,
+    #[serde(default)]
+    addresses: Vec<std::net::SocketAddr>,
+    #[serde(deserialize_with = "peer_permissions")]
+    permissions: Permissions,
+    granted_role: Option<DeviceRole>,
+    granted_relation: Option<UserRelation>,
+    #[serde(default, deserialize_with = "peer_permissions")]
+    granted_permissions: Permissions,
+}
+
+fn peer_permissions<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Permissions, D::Error> {
+    let mut granted = Permissions::empty();
+    for key in Vec::<String>::deserialize(input)? {
+        let name = key.replace('-', "_").to_ascii_uppercase();
+        granted |= Permissions::from_name(&name)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown Web permission: {key}")))?;
+    }
+    // The Web device grant groups system grouping with hardware control.
+    if granted.contains(Permissions::HW_CONTROL) {
+        granted |= Permissions::SYS_GROUPING;
+    }
+    Ok(granted)
 }
 
 // The frozen Web bedroom ID is not a decodable Ed25519 point. Preserve
@@ -403,7 +428,7 @@ impl OrdinaryConnection {
         } else {
             ZoneTransportPreference::Raw
         };
-        Some(ZoneSyncSnapshot {
+        let mut snapshot = ZoneSyncSnapshot {
             zone_id: zone_id(&region.id).into(),
             snapshot_version: 1,
             transport_preference,
@@ -423,7 +448,25 @@ impl OrdinaryConnection {
                 .collect(),
             max_deviation_ms: region.max_deviation_ms,
             ..Default::default()
-        })
+        };
+        for item in &region.outputs {
+            let output = self
+                .outputs
+                .iter()
+                .find(|candidate| candidate.id == item.id)
+                .unwrap_or(item);
+            let id = output_id(&output.id).into();
+            let reason = if output.status != "ready" {
+                ExclusionReason::Unavailable
+            } else if region.host_id.is_none() && output.occupied_by.is_some() {
+                ExclusionReason::OccupiedOther
+            } else {
+                snapshot.capability.eligible_device_ids.push(id);
+                continue;
+            };
+            snapshot.excluded_devices.push(ExcludedDeviceInfo::new(id, reason));
+        }
+        Some(snapshot)
     }
 
     fn capabilities(&self, region: &Region) -> ZoneCapabilities {
@@ -441,8 +484,6 @@ impl OrdinaryConnection {
     ) -> Option<ZoneSharedSnapshot> {
         let region = self.region(target)?;
         let info = self.info(region);
-        base.target = target.clone();
-        base.workspace.target = target.clone();
         base.name = region.name.clone();
         base.sync = self.sync(target)?;
         base.devices = info.devices;
@@ -457,19 +498,26 @@ impl OrdinaryConnection {
                 membership_id: membership.membership_id,
                 capabilities: base.caller_capabilities,
             });
+        }
+        // Only the source zone owns the fixture's active player and queues.
+        // Other local zones have their own preview, just like joined zones.
+        if base.target != *target {
+            base.target = target.clone();
+            base.workspace.target = target.clone();
             base.workspace.queues.clear();
             base.queues.clear();
+            base.player = PlayerState::new().with_zone_id(target.zone_id.clone());
+            base.player.volume = Some(info.volume);
+            base.player.playback_state = Some(info.playback_state);
             if let Some(track) = tracks.get(region.preview.track_index) {
-                base.player = PlayerState::new().with_music(track);
+                base.player = base.player.with_music(track);
                 base.player.playback_position = Some(PlaybackPosition {
                     current_ms: region.preview.progress * 1000,
                     total_ms: track.duration_ms as u64,
                     ..Default::default()
                 });
-                base.player.volume = Some(region.preview.gain());
-                base.player.playback_state = Some(info.playback_state);
-                self.project_input(target, &mut base.player);
             }
+            self.project_input(target, &mut base.player);
             base.overlay = self
                 .inputs
                 .overlay
@@ -493,6 +541,7 @@ impl OrdinaryConnection {
             revision: 1,
             output_device_names: info.output_device_names.clone(),
             output_levels: Default::default(),
+            output_channels: Default::default(),
             info,
             members: region.members(),
             joins: self
@@ -613,16 +662,8 @@ impl OrdinaryConnection {
     pub fn clients(&self) -> Vec<DiscoveredClientInfo> {
         self.peers.iter().map(|peer| {
             let has = |group: &str| peer.groups.iter().any(|item| item == group);
-            let mut permissions = Permissions::empty();
-            for permission in &peer.permissions {
-                permissions |= match permission.as_str() {
-                    "lib-read-meta" => Permissions::LIB_READ_META, "lib-read-detail" => Permissions::LIB_READ_DETAIL,
-                    "lib-stream-audio" => Permissions::LIB_STREAM_AUDIO, "hw-enumerate" => Permissions::HW_ENUMERATE,
-                    "hw-control" => Permissions::HW_CONTROL | Permissions::SYS_GROUPING, "hw-occupy" => Permissions::HW_OCCUPY,
-                    _ => Permissions::empty(),
-                };
-            }
-            if has("bound") { permissions = Permissions::all().normalize(); }
+            let permissions = if has("bound") { Permissions::all().normalize() } else { peer.permissions };
+            let granted = if has("bound") { Permissions::all().normalize() } else { peer.granted_permissions };
             let endpoint = fixture_endpoint(&peer.id).expect("sample peer was validated before launch").to_string();
             let kinds = peer.groups.iter().map(|group| match group.as_str() {
                 "bound" => PeerRelationViewKind::BoundDevice, "trusted" => PeerRelationViewKind::OutboundAuthorized,
@@ -633,12 +674,17 @@ impl OrdinaryConnection {
                 "endpoint_id":endpoint,"display_name":peer.name,"nickname":peer.nickname,
                 "device_type":match peer.kind.as_str() { "mobile"=>DeviceType::Mobile, "service"=>DeviceType::HeadlessService, _=>DeviceType::Desktop },
                 "is_reachable":peer.online != Some(false),
+                "direct_addresses":peer.addresses.iter().map(|address| DirectAddress {
+                    host: address.ip().to_string(), port: address.port(), manual: true, last_observed_at: None,
+                }).collect::<Vec<_>>(),
                 "outbound_trust":if has("bound") { OutboundTrust::Bound } else if has("blocked") { OutboundTrust::Blocked }
                     else if has("trusted") { OutboundTrust::Authorized } else { OutboundTrust::Unknown },
                 "inbound_trust":if has("bound") { InboundTrust::Bound } else if has("accessible") { InboundTrust::Authorized } else { InboundTrust::Unknown },
                 "remote_permissions":permissions,
+                "granted_role":peer.granted_role,"granted_relation":peer.granted_relation,"granted_permissions":granted,
                 "relationship_view":PeerRelationshipView { endpoint_id:endpoint.clone(), facts:PeerRelationFacts {
-                    kinds, effective_remote_permissions:Some(permissions), relationship_epoch:1, ..Default::default()
+                    kinds, effective_remote_permissions:Some(permissions), effective_outbound_permissions:granted,
+                    relationship_epoch:1, ..Default::default()
                 } }
             })).expect("fixture client uses current typed DTO serialization")
         }).collect()
@@ -647,10 +693,10 @@ impl OrdinaryConnection {
     pub fn outputs(&self) -> Vec<AudioDeviceInfoSerializable> {
         self.outputs.iter().map(|output| {
             let region = self.regions.iter().find(|region| region.outputs.iter().any(|item| item.id == output.id));
-            let occupancy = if ["study-speaker", "reading-speaker"].contains(&output.id.as_str()) {
+            let occupancy = if let Some(name) = &output.occupied_by {
                 DeviceOccupancy::OccupiedOther {
                     owner_endpoint:self.claim_peer.parse().expect("claim peer is a validated sample endpoint"),
-                    owner_display_name:self.claim_name.clone(), claim_request_id:None, claimed_at_ms:None,
+                    owner_display_name:name.clone(), claim_request_id:None, claimed_at_ms:None,
                 }
             } else { DeviceOccupancy::Free };
             serde_json::from_value(serde_json::json!({
@@ -668,7 +714,7 @@ impl OrdinaryConnection {
                 "current_zone_id":region.map(|region|zone_id(&region.id)).unwrap_or("default"),
                 "endpoint_id":output.provider_id,"client_name":output.provider,
                 "candidate_online":true,"owner_epoch":1,"occupancy":occupancy,
-                "share_intent":if output.id=="study-speaker" { LocalShareIntent::Shared } else { LocalShareIntent::Private },
+                "share_intent":if output.shared { LocalShareIntent::Shared } else { LocalShareIntent::Private },
             })).expect("fixture output uses current typed DTO serialization")
         }).collect()
     }

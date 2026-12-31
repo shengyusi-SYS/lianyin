@@ -7,7 +7,10 @@ use crate::router_setup::{
 use crate::{
     plugin::svg_icon::{Icons, ResSvgIcons},
     ui::widget::{
-        pooled_card_grid::{CardItem, LocalCardItems, NeedCardRebind, PooledCardData, PooledCardGrid},
+        pooled_card_grid::{
+            CardItem, LocalCardItems, PooledCardData, PooledCardGrid,
+            tests::{mount_grid_rows, settle_grid},
+        },
         pooled_music_list::MusicListDataSource,
         sort_dialog::SortSelected,
     },
@@ -377,36 +380,38 @@ async fn catalog_refresh_sort_owns_latest_query_and_failed_background_read_can_r
     assert!(app.world().get_entity(toolbar).is_ok());
 }
 
-async fn grid_response(app: &mut App, names: &[&str]) {
+async fn grid_response(app: &mut App, rows: &[(&str, &str)]) {
     let mut task = take_task(app);
     let (ivk_tx, mut rx) = mpsc::channel(1);
     let run = tokio::spawn(task.0.take().unwrap()(InvokeSender { ivk_tx }));
     match rx.recv().await.unwrap() {
         Ivk::GetAlbums(reply, _) => reply
             .send(Ok(PaginatedAlbums {
-                items: names
+                items: rows
                     .iter()
-                    .map(|name| AlbumInfo {
-                        album: (*name).into(),
+                    .map(|&(object_id, name)| AlbumInfo {
+                        object_id: object_id.into(),
+                        album: name.into(),
                         track_count: 1,
                         ..default()
                     })
                     .collect(),
-                total: names.len() as u64,
+                total: rows.len() as u64,
                 ..default()
             }))
             .unwrap(),
         Ivk::GetArtists(reply, _) => reply
             .send(Ok(PaginatedArtists {
-                items: names
+                items: rows
                     .iter()
-                    .map(|name| ArtistInfo {
-                        artist: (*name).into(),
+                    .map(|&(object_id, name)| ArtistInfo {
+                        object_id: object_id.into(),
+                        artist: name.into(),
                         track_count: 1,
                         ..default()
                     })
                     .collect(),
-                total: names.len() as u64,
+                total: rows.len() as u64,
                 ..default()
             }))
             .unwrap(),
@@ -418,7 +423,8 @@ async fn grid_response(app: &mut App, names: &[&str]) {
 
 #[tokio::test]
 async fn catalog_refresh_album_and_artist_grids_rebind_same_count_and_keep_empty_skeleton() {
-    // T2: real page requests replace the mounted source and hand existing cards to the rebind consumer.
+    use bevy::input_focus::{FocusCause, InputFocus};
+    // T2：通过真实查询回执更新已有卡片。改名保留焦点，同名换对象时释放。
     for (builder, toolbar_name, count_label) in [
         (
             crate::ui::view::albums::build as fn(&mut World, Entity, &PageArgs) -> Entity,
@@ -428,7 +434,10 @@ async fn catalog_refresh_album_and_artist_grids_rebind_same_count_and_keep_empty
         (crate::ui::view::artists::build, "artists_toolbar", "1 artist"),
     ] {
         let mut app = browser_app(builder);
-        grid_response(&mut app, &["Original"]).await;
+        app.init_resource::<InputFocus>();
+        mount_grid_rows(&mut app);
+        grid_response(&mut app, &[("first", "Original")]).await;
+        settle_grid(&mut app);
         let toolbar = named(&mut app, toolbar_name);
         let grid = app
             .world_mut()
@@ -440,9 +449,13 @@ async fn catalog_refresh_album_and_artist_grids_rebind_same_count_and_keep_empty
             .query_filtered::<Entity, With<PooledCardData>>()
             .single(app.world())
             .unwrap();
+        app.world_mut()
+            .resource_mut::<InputFocus>()
+            .set(card, FocusCause::Navigated);
         invalidate(&mut app, &music("Updated tag"));
-        grid_response(&mut app, &["Renamed"]).await;
-        assert_eq!(app.world().get::<PooledCardGrid>(grid).unwrap().total_count, 1);
+        grid_response(&mut app, &[("first", "Renamed")]).await;
+        settle_grid(&mut app);
+        assert_eq!(app.world().get::<LocalCardItems>(grid).unwrap().len(), 1);
         let item = &app.world().get::<LocalCardItems>(grid).unwrap().0[0];
         let name = match item {
             CardItem::Album(item) => &item.name,
@@ -450,14 +463,19 @@ async fn catalog_refresh_album_and_artist_grids_rebind_same_count_and_keep_empty
             _ => unreachable!(),
         };
         assert_eq!(name, "Renamed");
-        assert_eq!(app.world().get::<NeedCardRebind>(card).unwrap().target_index, 0);
+        assert_eq!(app.world().get::<PooledCardData>(card).unwrap().0.name(), "Renamed");
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(card));
+        invalidate(&mut app, &music("Replaced"));
+        grid_response(&mut app, &[("second", "Renamed")]).await;
+        settle_grid(&mut app);
+        assert_ne!(app.world().resource::<InputFocus>().get(), Some(card));
         invalidate(&mut app, &music("Removed"));
         grid_response(&mut app, &[]).await;
-        assert_eq!(app.world().get::<PooledCardGrid>(grid).unwrap().total_count, 0);
+        assert_eq!(app.world().get::<LocalCardItems>(grid).unwrap().len(), 0);
         assert_empty_state(&mut app, true);
         invalidate(&mut app, &music("Added"));
-        grid_response(&mut app, &["Returned"]).await;
-        assert_eq!(app.world().get::<PooledCardGrid>(grid).unwrap().total_count, 1);
+        grid_response(&mut app, &[("first", "Returned")]).await;
+        assert_eq!(app.world().get::<LocalCardItems>(grid).unwrap().len(), 1);
         assert!(app.world().get_entity(toolbar).is_ok());
         assert_empty_state(&mut app, false);
         assert_eq!(
@@ -597,7 +615,7 @@ async fn catalog_refresh_detail_pages_update_tracks_and_associations_preserving_
                 avatar_cover_hash: String::new(),
             })
         };
-        let (_, params) = crate::ui::widget::pooled_card_grid::detail_route_for_card(&card);
+        let (_, params) = card.route();
         let mut app = browser_app_with_params(builder, params.clone());
         let task = take_task(&mut app);
         detail_failure(task).await.apply(app.world_mut());
@@ -688,7 +706,7 @@ async fn catalog_refresh_detail_pages_update_tracks_and_associations_preserving_
                 .count(),
             0
         );
-        let header = named(&mut app, &format!("{name}_detail_header"));
+        let header = named(&mut app, "catalog-hero");
         let scroll = named(&mut app, &format!("{name}_detail_content"));
         let list = app
             .world_mut()
@@ -1144,9 +1162,11 @@ async fn window_music_result(
     let run = tokio::spawn(task.0.take().unwrap()(InvokeSender { ivk_tx }));
     let mut response = Some(response);
     let mut request = None;
+    let mut read_folders = false;
     while let Some(invoke) = rx.recv().await {
         match invoke {
             Ivk::GetLibrary(reply, params) if library => {
+                read_folders = true;
                 reply
                     .send(Ok(vec![Library {
                         meta: LibraryMeta {
@@ -1161,7 +1181,7 @@ async fn window_music_result(
             Ivk::GetLibraryMusics(reply, params) => {
                 let params = params.query;
                 assert_eq!(params.limit, 200);
-                assert!(params.include_total);
+                assert_eq!(params.include_total, params.cursor.is_none());
                 assert_eq!(params.library_id, if library { "root" } else { "" });
                 assert_eq!(params.personal, !library);
                 assert!(!params.has_file);
@@ -1171,7 +1191,13 @@ async fn window_music_result(
             _ => panic!("unexpected window dependency"),
         }
     }
-    (request.expect("window query"), run.await.unwrap().unwrap())
+    let request = request.expect("window query");
+    assert_eq!(
+        read_folders,
+        library && request.cursor.is_none(),
+        "a track continuation only reads tracks"
+    );
+    (request, run.await.unwrap().unwrap())
 }
 
 fn apply_window(app: &mut App, mut result: CommandQueue) {
@@ -1257,7 +1283,6 @@ async fn catalog_browse_songs_append_revisit_refresh_failure_and_complete_play()
     let tail = music("Track 200");
     let tail_response = PaginatedMusics {
         items: vec![tail.clone()],
-        total: 201,
         ..default()
     };
     let (request, result) = window_music_result(take_task(&mut app), Ok(tail_response.clone()), false).await;
@@ -1265,29 +1290,14 @@ async fn catalog_browse_songs_append_revisit_refresh_failure_and_complete_play()
     apply_window(&mut app, result);
     assert_eq!(app.world().get::<ScrollPosition>(list).unwrap().y, stride * 194.0);
     assert_eq!(app.world().get::<ui_widget::PooledList>(list).unwrap().total_count, 201);
-    assert_eq!(
-        app.world()
-            .get::<MusicListDataSource>(active_page(app.world()).unwrap())
-            .unwrap()
-            .items
-            .len(),
-        201
-    );
-    assert_eq!(
-        app.world()
-            .get::<MusicListDataSource>(active_page(app.world()).unwrap())
-            .unwrap()
-            .items[200]
-            .music
-            .id,
-        tail.id
-    );
-    assert!(
-        app.world()
-            .get::<MusicListDataSource>(active_page(app.world()).unwrap())
-            .unwrap()
-            .fully_loaded
-    );
+    let source = app
+        .world()
+        .get::<MusicListDataSource>(active_page(app.world()).unwrap())
+        .unwrap();
+    assert_eq!(source.total_count, 201);
+    assert_eq!(source.len(), 201);
+    assert_eq!(source.items[200].music.id, tail.id);
+    assert!(source.fully_loaded);
     settle_navigation(&mut app);
     assert!(
         app.world_mut()
@@ -1513,7 +1523,6 @@ async fn catalog_browse_local_library_appends_and_keeps_folder_context() {
         take_task(&mut app),
         Ok(PaginatedMusics {
             items: vec![music("Last")],
-            total: 201,
             ..default()
         }),
         true,
@@ -1635,21 +1644,41 @@ async fn catalog_browse_card_directories_append_and_keep_typed_identity() {
         (crate::ui::view::albums::build, "albums"),
     ] {
         let mut app = browser_app(builder);
+        mount_grid_rows(&mut app);
         window_grid_response(&mut app, 0, 200, 201).await;
+        settle_grid(&mut app);
         let toolbar = named(&mut app, &format!("{page}_toolbar"));
         let grid = named(&mut app, &format!("{page}_grid"));
-        assert_eq!(app.world().get::<PooledCardGrid>(grid).unwrap().total_count, 200);
-        // The fixture omits the renderer. Consume the initial binding marker.
+        assert_eq!(app.world().get::<LocalCardItems>(grid).unwrap().len(), 200);
+        // 三列、200 项，末页补上第 201 项时行数不变。
+        let list = app.world().get::<ui_widget::PooledList>(grid).unwrap();
+        assert_eq!(list.total_count, 67);
+        let extent = ui_widget::calculate_content_height(list.total_count, list.item_height, list.gap);
+        app.world_mut().get_mut::<ComputedNode>(grid).unwrap().content_size.y = extent;
+        app.world_mut().get_mut::<ScrollPosition>(grid).unwrap().y = extent - 480.;
+        app.update();
         let card = app
             .world_mut()
             .query_filtered::<Entity, With<PooledCardData>>()
             .iter(app.world())
             .next()
             .unwrap();
-        app.world_mut().entity_mut(card).remove::<NeedCardRebind>();
-        demand_tail(&mut app);
+        let before = app
+            .world()
+            .entity(card)
+            .get_ref::<PooledCardData>()
+            .unwrap()
+            .last_changed();
         window_grid_response(&mut app, 200, 1, 201).await;
-        assert!(app.world().entity(card).get::<NeedCardRebind>().is_none());
+        settle_grid(&mut app);
+        assert_eq!(
+            app.world()
+                .entity(card)
+                .get_ref::<PooledCardData>()
+                .unwrap()
+                .last_changed(),
+            before
+        );
         let items = &app.world().get::<LocalCardItems>(grid).unwrap().0;
         assert_eq!(items.len(), 201);
         let reference = match &items[200] {
@@ -1657,9 +1686,22 @@ async fn catalog_browse_card_directories_append_and_keep_typed_identity() {
             CardItem::Album(item) => item.catalog.as_ref().unwrap(),
             _ => panic!("typed catalog card"),
         };
+        let reference = reference.clone();
         assert_eq!(reference.object_id, "object-200");
         assert!(reference.scope.personal && !reference.scope.has_file);
-        assert_eq!(app.world().get::<PooledCardGrid>(grid).unwrap().total_count, 201);
+        assert!(
+            app.world_mut()
+                .query::<&PooledCardData>()
+                .iter(app.world())
+                .any(|data| match &data.0 {
+                    CardItem::Album(item) => item.catalog.as_ref() == Some(&reference),
+                    CardItem::Artist(item) => item.catalog.as_ref() == Some(&reference),
+                    _ => false,
+                })
+        );
+        app.world_mut().get_mut::<ComputedNode>(grid).unwrap().size.x = 340.;
+        settle_grid(&mut app);
+        assert_eq!(app.world().get::<ui_widget::PooledList>(grid).unwrap().total_count, 201);
         demand_tail(&mut app);
         assert!(app.world().resource::<Tasks>().0.is_empty());
         assert!(app.world().get_entity(toolbar).is_ok());
@@ -1686,7 +1728,7 @@ async fn catalog_browse_detail_append_retry_keeps_identity_and_rejects_late_batc
         preview_album: None,
         avatar_cover_hash: String::new(),
     });
-    let (_, params) = crate::ui::widget::pooled_card_grid::detail_route_for_card(&card);
+    let (_, params) = card.route();
     let mut app = browser_app_with_params(crate::ui::view::artist_detail::build, params);
     let first = music("First");
     let mut tracks = vec![first.clone()];
@@ -1921,17 +1963,14 @@ async fn artist_batches(
 // Use the pool's visible-range output to exercise the shared demand dispatcher.
 fn demand_tail(app: &mut App) {
     let page = active_page(app.world()).unwrap();
-    let loaded = app.world().get::<CatalogBrowse>(page).unwrap().loaded;
-    let children = descendants(app.world_mut(), page);
-    for child in children {
-        if let Some(mut state) = app.world_mut().get_mut::<ui_widget::PooledListState>(child) {
-            state.visible_range = loaded.saturating_sub(10)..loaded;
-        }
-        if let Some(mut state) = app
-            .world_mut()
-            .get_mut::<crate::ui::widget::pooled_card_grid::PooledCardGridState>(child)
+    for child in layout_nodes(app.world_mut(), page) {
+        if let Some(rows) = app
+            .world()
+            .get::<ui_widget::PooledList>(child)
+            .map(|list| list.total_count)
+            && let Some(mut state) = app.world_mut().get_mut::<ui_widget::PooledListState>(child)
         {
-            state.visible_range = loaded.saturating_sub(10)..loaded;
+            state.visible_range = rows.saturating_sub(10)..rows;
         }
     }
     bevy::ecs::system::RunSystemOnce::run_system_once(app.world_mut(), dispatch_catalog_append).unwrap();
@@ -1975,17 +2014,7 @@ async fn catalog_related_horizontal_append_retry_and_last_card_route() {
         ("library_id", "shared"),
         ("has_file", "false"),
     ]);
-    let mut app = browser_app_with_setup(crate::ui::view::artist_detail::build, params, |app| {
-        app.init_resource::<crate::plugin::ui_redraw_burst::UiRedrawBurst>()
-            .add_message::<bevy::window::RequestRedraw>()
-            .add_observer(
-                |event: On<ui_widget::TapActivate>,
-                 links: Query<&crate::router_setup::PageLink>,
-                 mut nav: crate::router_setup::PageNavigator| {
-                    crate::router_setup::handle_page_link(event.entity, &links, &mut nav);
-                },
-            );
-    });
+    let mut app = browser_app_with_params(crate::ui::view::artist_detail::build, params);
     register_page_fixture(
         &mut app,
         crate::router_setup::R_ALBUM_DETAIL,
@@ -2166,12 +2195,10 @@ async fn catalog_history_back_restores_each_directory_with_its_own_data() {
     // T2: production route policies, builders, Invoke/CQ and UI layout. Transport
     // replies are synthetic; history and per-page sources are real.
     use crate::router_setup::{R_ALBUMS, R_ARTISTS, R_SONGS};
-    let mut app = browser_app_on_route(
-        crate::ui::view::albums::build,
-        PageArgs::default(),
-        R_ALBUMS,
-        install_catalog_layout,
-    );
+    let mut app = browser_app_on_route(crate::ui::view::albums::build, PageArgs::default(), R_ALBUMS, |app| {
+        install_catalog_layout(app);
+        mount_grid_rows(app);
+    });
     window_grid_response(&mut app, 0, 200, 500).await;
     settle_navigation(&mut app);
     let albums_page = active_page(app.world()).unwrap();
@@ -2231,12 +2258,12 @@ async fn catalog_history_back_restores_each_directory_with_its_own_data() {
 async fn catalog_history_rebuilt_directory_loads_enough_rows_before_restoring_and_user_input_cancels() {
     // T2: a rebuilt directory loads enough rows before consuming history.
     // Actual UI geometry decides when the router may restore.
-    let mut app = browser_app_with_setup(
-        crate::ui::view::albums::build,
-        PageArgs::default(),
-        install_catalog_layout,
-    );
+    let mut app = browser_app_with_setup(crate::ui::view::albums::build, PageArgs::default(), |app| {
+        install_catalog_layout(app);
+        mount_grid_rows(app);
+    });
     window_grid_response(&mut app, 0, 200, 500).await;
+    settle_navigation(&mut app);
     demand_tail(&mut app);
     window_grid_response(&mut app, 200, 200, 500).await;
     settle_navigation(&mut app);

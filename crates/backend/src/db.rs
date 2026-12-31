@@ -84,7 +84,7 @@ use crate::music_player::types::{
     AuthorityCommitResult, CommittedAuthorityBundle, CommittedZoneSyncSnapshot, ZoneAuthorityCommitResult,
     ZoneOwnerCommitResult,
 };
-use crate::playlist_import::PlaylistImportCandidate;
+use crate::playlist_file::PlaylistImportCandidate;
 
 use crate::favorite_sync::revision_store::MusiclistRevisionStatus;
 use lianyin_share::structs::music_list::{SortField, SortOrder};
@@ -175,6 +175,12 @@ pub(crate) enum MissingScanDepth {
     Direct,
     Nested,
     Recursive,
+}
+
+pub(crate) struct ObservedAudioFile {
+    pub music_id: MusicId,
+    pub observation: ResourceObservation,
+    pub content_key: Option<FileContentKey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1855,7 +1861,7 @@ impl AppDb {
         &self,
         zone_id: &ZoneId,
         expected_revision: u64,
-        preference: structs::player_state::ZonePreference,
+        preference: &structs::player_state::ZonePreference,
     ) -> Result<bool> {
         self.json.set_zone_preference(zone_id, expected_revision, preference)
     }
@@ -3323,6 +3329,13 @@ impl AppDb {
         musics: &[(Music, ResourceFileVersion)],
     ) -> Result<Vec<ResourceObservation>> {
         self.sqlite.observe_local_resources(musics)
+    }
+
+    pub(crate) fn observe_opened_files(
+        &self,
+        files: Vec<(PathBuf, ResourceFileVersion)>,
+    ) -> Result<(Vec<ObservedAudioFile>, bool)> {
+        self.sqlite.observe_opened_files(files)
     }
 
     pub(crate) fn observe_scan_page(

@@ -13,7 +13,7 @@ use ui_widget::{TextInputProps, TextInputValue, design_system as ds, dialog_inpu
 use super::{MixingPane, save, set_disabled};
 use crate::{
     i18n::I18n,
-    ui::{player_state_cache::PlayerStateCache, widget::zone_members::ZoneOutputNames},
+    ui::{playback_projection::output_names::ZoneOutputNames, player_state_cache::PlayerStateCache},
 };
 
 #[derive(Component)]
@@ -52,10 +52,10 @@ pub(super) fn row(owner: Entity, i18n: &I18n) -> impl Bundle + use<> {
                     let field = line
                         .spawn((
                             LatencyField { owner, binding: None },
+                            bevy::ui_widgets::SelectAllOnFocus,
                             dialog_input(TextInputProps {
                                 placeholder: automatic,
                                 width: Val::Px(104.0),
-                                select_all_on_focus: true,
                                 max_characters: Some(10),
                                 filter: Some(EditableTextFilter::new(|ch| ch.is_ascii_digit())),
                                 ..default()

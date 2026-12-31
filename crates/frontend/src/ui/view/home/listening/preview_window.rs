@@ -51,7 +51,7 @@ pub(super) fn load_preview(owner: Entity, container: Entity, key: Preview, name:
                 view.failed_preview = true;
             }
             let Ok(Some((title, page))) = window else {
-                world.entity_mut(container).despawn_children();
+                ui_widget::retained::sync(world, container, &[], owner);
                 show(&mut world.get_mut::<Node>(container).unwrap(), false);
                 return;
             };
@@ -64,7 +64,7 @@ pub(super) fn load_preview(owner: Entity, container: Entity, key: Preview, name:
 #[derive(Component)]
 struct Heading(String);
 
-#[derive(Component, PartialEq)]
+#[derive(Component)]
 struct Upcoming {
     entry: ZoneEntryRef,
     version: ZoneQueueReadVersion,
@@ -78,39 +78,32 @@ fn present(world: &mut World, owner: Entity, container: Entity, name: String, pa
     let allowed = world
         .resource::<PlayerStateCache>()
         .current_action_allowed(Permissions::ZONE_TRANSPORT);
-    let previous: Vec<_> = world
-        .get::<Children>(container)
-        .into_iter()
-        .flat_map(Children::iter)
-        .collect();
     let mut order = Vec::with_capacity(1 + page.items.len());
-    let header = previous
-        .first()
-        .copied()
-        .filter(|&e| world.get::<Heading>(e).is_some_and(|h| h.0 == name))
-        .unwrap_or_else(|| {
-            world
-                .spawn((
-                    Heading(name.clone()),
-                    ds::button_root(ButtonKind::Ghost),
-                    Name::new("home-playing-queue"),
-                    Node::default(),
-                    PageLink::push(page_location(
-                        R_PLAYLIST_DETAIL,
-                        PageArgs::from([("id", page.queue_id.clone())]),
-                    )),
-                    children![
-                        ds::button_icon(icons.list_music()),
-                        (
-                            ui_widget::flex_text_clip_node(),
-                            Pickable::IGNORE,
-                            children![label(name, "home-queue-name")]
-                        ),
-                        ds::button_icon(icons.chevron_right())
-                    ],
-                ))
-                .id()
-        });
+    let header = ui_widget::retained::rows::<Heading>(world, container)
+        .find_map(|(entity, heading)| (heading.0 == name).then_some(entity));
+    let header = header.unwrap_or_else(|| {
+        world
+            .spawn((
+                Heading(name.clone()),
+                ds::button_root(ButtonKind::Ghost),
+                Name::new("home-playing-queue"),
+                Node::default(),
+                PageLink::push(page_location(
+                    R_PLAYLIST_DETAIL,
+                    PageArgs::from([("id", page.queue_id.clone())]),
+                )),
+                children![
+                    ds::button_icon(icons.list_music()),
+                    (
+                        ui_widget::flex_text_clip_node(),
+                        Pickable::IGNORE,
+                        children![label(name, "home-queue-name")]
+                    ),
+                    ds::button_icon(icons.chevron_right())
+                ],
+            ))
+            .id()
+    });
     order.push(header);
     for track in page.items {
         let next = Upcoming {
@@ -123,27 +116,28 @@ fn present(world: &mut World, owner: Entity, container: Entity, name: String, pa
             live: track.live_source.is_some(),
             music: track.music,
         };
-        let row = previous
-            .iter()
-            .copied()
-            .find(|&e| world.get::<Upcoming>(e) == Some(&next))
-            .unwrap_or_else(|| {
-                let mut row = world.spawn((ListenAction { owner, caption: None }, entry(&next, &icons, &i18n), next));
-                if !allowed {
-                    row.insert(InteractionDisabled);
-                }
-                row.id()
-            });
+        let retained = ui_widget::retained::rows::<Upcoming>(world, container).find_map(|(row, old)| {
+            (old.entry == next.entry && old.live == next.live && old.music == next.music).then_some(row)
+        });
+        let row = if let Some(row) = retained {
+            // The transport checks the latest revision even if only the tail
+            // of the queue changed and these three entries stayed visible.
+            if let Some(mut current) = world.get_mut::<Upcoming>(row)
+                && current.version != next.version
+            {
+                current.version = next.version;
+            }
+            row
+        } else {
+            let mut row = world.spawn((ListenAction { owner, caption: None }, entry(&next, &icons, &i18n), next));
+            if !allowed {
+                row.insert(InteractionDisabled);
+            }
+            row.id()
+        };
         order.push(row);
     }
-    if previous != order {
-        for old in previous {
-            if !order.contains(&old) {
-                world.despawn(old);
-            }
-        }
-        world.entity_mut(container).replace_children(&order);
-    }
+    ui_widget::retained::sync(world, container, &order, owner);
     show(&mut world.get_mut::<Node>(container).unwrap(), true);
 }
 

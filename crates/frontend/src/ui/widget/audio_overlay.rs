@@ -168,10 +168,10 @@ fn sync_status(
     cache: Res<PlayerStateCache>,
     projection: Res<CurrentZonePlaybackProjection>,
     viewport: Option<Res<crate::ui::viewport::ViewportSize>>,
-    mut rows: Query<(&mut OverlayStatus, &mut Node, &mut ClassList, &Surface)>,
+    mut rows: Query<(&mut OverlayStatus, &mut Node, &mut ClassList, &Surface), Without<OverlayStop>>,
     mut hosts: Query<&mut ClassList, (With<OverlayHost>, Without<Surface>)>,
     mut labels: Query<(&Caption, &mut Text)>,
-    buttons: Query<(Entity, &ChildOf, Has<InteractionDisabled>), With<OverlayStop>>,
+    buttons: Query<(Entity, &ChildOf, &Node, Has<InteractionDisabled>), With<OverlayStop>>,
     mut commands: Commands,
 ) {
     if !cache.is_changed()
@@ -219,9 +219,7 @@ fn sync_status(
         }
         if input.is_some() {
             for (class, active) in [("paused", paused), ("can-stop", target.is_some())] {
-                if classes.contains(class) != active {
-                    classes.toggle(class);
-                }
+                ds::set_class(&mut classes, class, active);
             }
         }
     }
@@ -231,9 +229,7 @@ fn sync_status(
             ("has-overlay", input.is_some()),
             ("overlay-only", input.is_some() && projection.presentation().idle),
         ] {
-            if host.contains(class) != active {
-                host.toggle(class);
-            }
+            ds::set_class(&mut host, class, active);
         }
     }
     for (caption, mut text) in &mut labels {
@@ -252,11 +248,12 @@ fn sync_status(
             label.clone_into(&mut text.0);
         }
     }
-    for (entity, parent, disabled) in &buttons {
+    for (entity, parent, node, disabled) in &buttons {
         let Ok((row, ..)) = rows.get(parent.parent()) else {
             continue;
         };
-        let next = row.busy || row.target.is_none();
+        ui_widget::focus::sync_flex(&mut commands, entity, node, row.target.is_some(), parent.parent());
+        let next = row.busy;
         if next != disabled {
             if next {
                 commands.entity(entity).insert(InteractionDisabled);

@@ -1,27 +1,19 @@
-//! 设置页面 — 七个路由分类
-//!
-//! Account / General / Network / Audio / Theme / Data / About
-//!
-//! 设计要点：
-//! - 使用 ui_widget token 系统，所有颜色通过令牌绑定（ThemeTextColor / ThemeBackgroundColor / ThemeBorderColor）
-//! - 使用 `children![]` 宏构建嵌套
-//! - Tab 栏使用 `bg-accent-dim rounded-[10px]` 背景，激活态为 `bg-bg-card text-accent font-semibold shadow-sm`
+//! 设置分类按需挂载并保留。设备、区域与输出由连接页复用对应内容。
 
 mod about;
-mod assisted_receiving;
 mod audio;
 pub(in crate::ui::view) use audio::create_region::{SyncRegionCreated, open as open_create_region};
 pub(super) mod dialog_form;
 pub(crate) use audio::zone_actions::{OpenZoneDeleteDialog, OpenZoneRenameDialog};
 pub(crate) use audio::{
-    OpenZoneOutputPicker, PreferenceField, open_output_details, output_add_to_zone_button, remove_zone_output,
-    sync_preference_view, zone_mixing_panel, zone_preference_pane,
+    OpenZoneOutputPicker, PreferenceField, audio_device_name, matches_zone_output, open_output_details,
+    output_add_to_zone_button, save_zone_preference, sync_preference_view, zone_mixing_panel, zone_preference_pane,
 };
-mod cli_path;
 mod commercial_authorization;
 #[cfg(test)]
 mod commercial_authorization_tests;
 mod data;
+mod desktop_integration;
 mod font_dialog;
 mod general;
 mod network;
@@ -41,10 +33,7 @@ use crate::{
     emit_handler::DeviceRestoreRefreshState,
     plugin::AsyncTask,
     plugin::svg_icon::{ResSvgIcons, SvgIconsArc},
-    ui::ui_event::{
-        AccessRequestReceived, DeviceRestoreChanged, DevicesChanged, PendingRequestsChanged, WarningEvent,
-        ZoneListChanged,
-    },
+    ui::ui_event::{DeviceRestoreChanged, DevicesChanged, PendingRequestsChanged, WarningEvent, ZoneListChanged},
 };
 use bevy::{
     ecs::{relationship::RelatedSpawner, system::SystemParam, world::CommandQueue},
@@ -212,7 +201,9 @@ pub(crate) fn onboarding_remote_clients_host_matches(world: &World, owner: Entit
         .is_some_and(|active| active.matches(owner, generation))
 }
 
-pub(crate) use network::{DeviceListState, onboarding_remote_clients_error_region, onboarding_remote_clients_region};
+pub(crate) use network::{
+    DeviceListState, LoadingCandidates, onboarding_remote_clients_error_region, onboarding_remote_clients_region,
+};
 
 pub(crate) fn apply_onboarding_pending_request_snapshot(
     world: &mut World,
@@ -239,7 +230,7 @@ pub(crate) fn onboarding_remote_clients_ready(world: &mut World) -> bool {
 pub struct SettingsPlugin;
 impl Plugin for SettingsPlugin {
     fn build(&self, app: &mut App) {
-        cli_path::install(app);
+        desktop_integration::install(app);
         audio::create_region::install(app);
         network::install_pairing_feedback(app);
         network::install_find_device_dialog(app);
@@ -289,7 +280,6 @@ impl Plugin for SettingsPlugin {
             .add_observer(on_open_pairing_qr_dialog)
             .add_observer(on_open_listen_port_dialog)
             .add_observer(on_trust_tab_changed)
-            .add_observer(on_refresh_pending_area::<AccessRequestReceived>)
             .add_observer(on_refresh_pending_area::<PendingRequestsChanged>)
             .add_observer(on_open_permission_dialog)
             .add_observer(on_open_readonly_permission_dialog)
@@ -582,13 +572,6 @@ struct SettingsCategoryChevron(bool);
 struct SettingsCategoryInk {
     tab: SettingsTab,
     muted: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum SettingsMobilePane {
-    Categories,
-    #[default]
-    Detail,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1408,11 +1391,11 @@ struct SettingsContentOutlet;
 /// The outlet exists during Router preparation, before business initialization.
 pub(crate) fn route_layout_scene() -> impl Scene {
     let layout = Node::default();
-    let categories = Node::default();
+    let categories = settings_category_panel_node();
     let category_scroll = RouteScroll::new("categories");
     let detail = Node::default();
-    let detail_header = Node::default();
-    let content = Node::default();
+    let detail_header = settings_detail_header_node();
+    let content = settings_content_node();
     bsn! {
         #settings_root SettingsSceneRoot Node {
             width: Val::Percent(100.0),
@@ -1433,6 +1416,18 @@ pub(crate) fn route_layout_scene() -> impl Scene {
             ]
         ]
     }
+}
+
+/// 在已有设置页中定位同一批控件，避免过渡期间回填到另一个页面。
+fn settings_controls<T: Component + Copy>(world: &mut World, owner: Entity) -> Vec<(Entity, T)> {
+    let mut controls = world.query::<(Entity, &T)>();
+    let mut parents = world.query::<&ChildOf>();
+    let parents = parents.query(world);
+    controls
+        .iter(world)
+        .filter(|&(entity, _)| parents.iter_ancestors(entity).any(|id| id == owner))
+        .map(|(entity, control)| (entity, *control))
+        .collect()
 }
 
 fn settings_scene_descendant<T: Component>(world: &World, root: Entity) -> Option<Entity> {
@@ -1528,13 +1523,7 @@ fn populate_settings_layout(world: &mut World, root: Entity, icons: SvgIconsArc,
     world.entity_mut(categories).insert((
         Name::new("settings_categories"),
         ZIndex(1),
-        crate::ui::viewport::ViewportWidthLayout(|node, width, viewport| {
-            node.margin.left = Val::Px(if viewport < ViewportSize::Medium {
-                0.0
-            } else {
-                crate::ui::layout::ordinary_page_inset(width, viewport) - 4.0
-            });
-        }),
+        crate::ui::viewport::ViewportWidthLayout(apply_settings_sidebar),
         crate::ui::layout::ShellScrollEnd(16.0),
         Children::spawn(SpawnWith({
             let icons = icons.clone();
@@ -1568,13 +1557,12 @@ fn populate_settings_layout(world: &mut World, root: Entity, icons: SvgIconsArc,
             move |children: &mut RelatedSpawner<ChildOf>| {
                 children.spawn((
                     Name::new("settings_detail_back"),
-                    ui_widget::design_system::icon_button_root(
+                    ui_widget::design_system::icon_button_bundle(
                         i18n.t("library-detail-back"),
+                        icons.chevron_left(),
                         ui_widget::design_system::ButtonKind::Ghost,
                     ),
-                    Node::default(),
                     SettingsDetailBack,
-                    children![ui_widget::design_system::button_icon(icons.chevron_left())],
                     observe(|_ev: On<TapActivate>, mut commands: Commands| {
                         commands.trigger(SettingsBackToCategories);
                     }),
@@ -1699,9 +1687,9 @@ fn exit_app_row(icon: bevy_resvg::prelude::UiSvg, i18n: &crate::i18n::I18n, mobi
         hovered,
         tab,
         classes,
-        settings_category_button_node(mobile, false, false),
+        settings_category_button_node(mobile, false),
         crate::ui::viewport::WidthLayout(|node, viewport| {
-            *node = settings_category_button_node(viewport < ViewportSize::Medium, false, false);
+            *node = settings_category_button_node(viewport < ViewportSize::Medium, false);
         }),
         observe(on_exit_app),
         children![
@@ -1797,7 +1785,7 @@ fn tab_btn_bundle(
     (
         SettingsTabBtn(tab),
         Button,
-        settings_category_button_node(mobile, false, tab == SettingsTab::Account),
+        settings_category_button_node(mobile, tab == SettingsTab::Account),
         bg,
         ThemeBorderColor(tokens::BORDER),
         children![
@@ -1878,41 +1866,24 @@ fn tab_btn_bundle(
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct SettingsNavigationProjection {
-    categories_visible: bool,
-    detail_visible: bool,
-    detail_header_visible: bool,
-    category_width: f32,
-    layout_gap: f32,
+// 与 Web 设置工作区一致。窗口在同一断点内缩放时，标题、列表和侧栏也要一起移动。
+fn settings_columns(width: f32) -> (f32, f32) {
+    ((width * 0.24).clamp(192.0, 240.0), (width * 0.02).clamp(16.0, 28.0))
 }
 
-fn settings_navigation_projection(breakpoint: ViewportSize, pane: SettingsMobilePane) -> SettingsNavigationProjection {
-    let mobile = breakpoint < ViewportSize::Medium;
-    SettingsNavigationProjection {
-        categories_visible: !mobile || pane == SettingsMobilePane::Categories,
-        detail_visible: !mobile || pane == SettingsMobilePane::Detail,
-        detail_header_visible: !mobile || pane == SettingsMobilePane::Detail,
-        category_width: if mobile {
-            100.0
-        } else if breakpoint == ViewportSize::Medium {
-            192.0
-        } else if breakpoint == ViewportSize::Wide {
-            216.0
-        } else {
-            240.0
-        },
-        layout_gap: if breakpoint < ViewportSize::Large {
-            20.0
-        } else if breakpoint < ViewportSize::UltraWide {
-            24.0
-        } else {
-            28.0
-        },
+fn apply_settings_sidebar(node: &mut Node, width: f32, viewport: ViewportSize) {
+    if viewport < ViewportSize::Medium {
+        node.width = Val::Percent(100.0);
+        node.margin.left = Val::ZERO;
+    } else {
+        let (sidebar, _) = settings_columns(width);
+        // 滚动容器两侧的 4 px 只为焦点轮廓留空间，不能挤窄按钮。
+        node.width = Val::Px(sidebar + 8.0);
+        node.margin.left = Val::Px(crate::ui::layout::ordinary_page_inset(width, viewport) - 4.0);
     }
 }
 
-fn settings_layout_node(projection: SettingsNavigationProjection, mobile: bool) -> Node {
+fn settings_layout_node(mobile: bool, detail: bool) -> Node {
     Node {
         width: Val::Percent(100.0),
         align_self: AlignSelf::Center,
@@ -1924,45 +1895,21 @@ fn settings_layout_node(projection: SettingsNavigationProjection, mobile: bool) 
         } else {
             FlexDirection::Row
         },
-        column_gap: Val::Px(projection.layout_gap),
-        padding: if mobile {
-            UiRect::new(
-                Val::Px(if projection.categories_visible { 16.0 } else { 0.0 }),
-                Val::Px(if projection.categories_visible { 16.0 } else { 0.0 }),
-                Val::Px(if projection.categories_visible { 16.0 } else { 0.0 }),
-                Val::ZERO,
-            )
-        } else {
-            UiRect::top(Val::Px(24.0))
+        padding: match (mobile, detail) {
+            (true, false) => UiRect::new(px(16), px(16), px(16), px(0)),
+            (true, true) => UiRect::ZERO,
+            (false, _) => UiRect::top(px(24)),
         },
         overflow: Overflow::clip(),
         ..default()
     }
 }
 
-fn settings_category_panel_node(projection: SettingsNavigationProjection, mobile: bool) -> Node {
+fn settings_category_panel_node() -> Node {
     Node {
-        width: if mobile {
-            Val::Percent(projection.category_width)
-        } else {
-            Val::Px(projection.category_width)
-        },
-        min_width: if mobile {
-            Val::Auto
-        } else {
-            Val::Px(projection.category_width)
-        },
-        max_width: if mobile {
-            Val::Auto
-        } else {
-            Val::Px(projection.category_width)
-        },
+        width: Val::Percent(100.0),
+        min_width: Val::ZERO,
         height: Val::Percent(100.0),
-        display: if projection.categories_visible {
-            Display::Flex
-        } else {
-            Display::None
-        },
         flex_direction: FlexDirection::Column,
         row_gap: Val::ZERO,
         padding: UiRect::new(Val::Px(4.0), Val::Px(4.0), Val::ZERO, Val::Px(12.0)),
@@ -1972,7 +1919,7 @@ fn settings_category_panel_node(projection: SettingsNavigationProjection, mobile
     }
 }
 
-fn settings_detail_panel_node(projection: SettingsNavigationProjection, mobile: bool) -> Node {
+fn settings_detail_panel_node(mobile: bool, detail: bool) -> Node {
     Node {
         min_width: Val::Px(0.0),
         min_height: Val::Px(0.0),
@@ -1985,7 +1932,7 @@ fn settings_detail_panel_node(projection: SettingsNavigationProjection, mobile: 
         },
         top: Val::Px(if mobile { 0.0 } else { 24.0 }),
         bottom: Val::ZERO,
-        display: if projection.detail_visible {
+        display: if !mobile || detail {
             Display::Flex
         } else {
             Display::None
@@ -1997,11 +1944,9 @@ fn settings_detail_panel_node(projection: SettingsNavigationProjection, mobile: 
     }
 }
 
-fn settings_detail_header_node(visible: bool, mobile: bool) -> Node {
+fn settings_detail_header_node() -> Node {
     Node {
-        padding: UiRect::horizontal(Val::Px(if mobile { 12.0 } else { 24.0 })),
         width: Val::Percent(100.0),
-        display: if visible { Display::Flex } else { Display::None },
         flex_direction: FlexDirection::Row,
         align_items: AlignItems::Center,
         column_gap: Val::Px(12.0),
@@ -2029,8 +1974,8 @@ pub(super) fn apply_settings_detail_insets(node: &mut Node, width: f32, viewport
         (mobile_inset, mobile_inset)
     } else {
         let inset = crate::ui::layout::ordinary_page_inset(width, viewport);
-        let projection = settings_navigation_projection(viewport, SettingsMobilePane::Detail);
-        (inset + projection.category_width + projection.layout_gap, inset)
+        let (sidebar, gap) = settings_columns(width);
+        (inset + sidebar + gap, inset)
     };
     node.padding.left = Val::Px(left);
     node.padding.right = Val::Px(right);
@@ -2056,7 +2001,7 @@ fn settings_preferences_body(section_gap: f32) -> impl Bundle {
     )
 }
 
-fn settings_category_button_node(mobile: bool, _narrow_desktop: bool, account: bool) -> Node {
+fn settings_category_button_node(mobile: bool, account: bool) -> Node {
     let horizontal_padding = if account || !mobile { 12.0 } else { 8.0 };
     Node {
         width: Val::Percent(100.0),
@@ -2092,9 +2037,7 @@ fn sync_settings_navigation_layout(
             Has<SettingsLayout>,
             Has<SettingsCategoryPanel>,
             Has<SettingsDetailPanel>,
-            Has<SettingsDetailHeader>,
             Has<SettingsDetailBack>,
-            Has<SettingsContentOutlet>,
             Option<&SettingsTabBtn>,
             Option<&SettingsCategoryChevron>,
         ),
@@ -2102,9 +2045,7 @@ fn sync_settings_navigation_layout(
             With<SettingsLayout>,
             With<SettingsCategoryPanel>,
             With<SettingsDetailPanel>,
-            With<SettingsDetailHeader>,
             With<SettingsDetailBack>,
-            With<SettingsContentOutlet>,
             With<SettingsTabBtn>,
             With<SettingsCategoryChevron>,
         )>,
@@ -2147,44 +2088,30 @@ fn sync_settings_navigation_layout(
             }
         });
     }
-    let pane = if detail {
-        SettingsMobilePane::Detail
-    } else {
-        SettingsMobilePane::Categories
-    };
     let tab = if detail {
         tab.as_deref().copied().unwrap_or(SettingsTab::General)
     } else {
         SettingsTab::General
     };
-    let projection = settings_navigation_projection(*breakpoint, pane);
     let cache = detail && tab == SettingsTab::Data && current.params.raw("view") == Some("cache");
-    for (mut node, layout, categories, detail, detail_header, back, content, button, chevron) in &mut nodes {
-        if back {
-            let display = if mobile || cache { Display::Flex } else { Display::None };
+    let resize = breakpoint.is_changed() || !new_layout.is_empty();
+    for (mut node, layout, categories, panel, back, button, chevron) in &mut nodes {
+        if back || categories {
+            let visible = if back { mobile || cache } else { !mobile || !detail };
+            let display = if visible { Display::Flex } else { Display::None };
             if node.display != display {
                 node.display = display;
             }
             continue;
         }
         let desired = if layout {
-            settings_layout_node(projection, mobile)
-        } else if categories {
-            let mut panel = settings_category_panel_node(projection, mobile);
-            panel.padding.bottom = node.padding.bottom;
-            panel
-        } else if detail {
-            settings_detail_panel_node(projection, mobile)
-        } else if detail_header {
-            settings_detail_header_node(projection.detail_header_visible, mobile)
-        } else if content {
-            settings_content_node()
+            settings_layout_node(mobile, detail)
+        } else if panel {
+            settings_detail_panel_node(mobile, detail)
+        } else if !resize {
+            continue;
         } else if let Some(button) = button {
-            settings_category_button_node(
-                mobile,
-                *breakpoint >= ViewportSize::Medium && *breakpoint < ViewportSize::Large,
-                button.0 == SettingsTab::Account,
-            )
+            settings_category_button_node(mobile, button.0 == SettingsTab::Account)
         } else if let Some(chevron) = chevron {
             Node {
                 width: Val::Px(16.0),
@@ -2282,7 +2209,7 @@ fn apply_audio_tab_payload(
     }
     world
         .entity_mut(content_entity)
-        .insert(crate::ui::widget::zone_members::ZoneOutputNames {
+        .insert(crate::ui::playback_projection::output_names::ZoneOutputNames {
             viewer,
             names: HashMap::new(),
         });
@@ -2410,6 +2337,7 @@ fn on_reload_network_tab(
             return;
         }
         network::mount_network_surface(world, content_entity, icons.clone());
+        world.entity_mut(content_entity).insert(LoadingCandidates::default());
         let confirmed_clients = confirmed_clients.or_else(|| {
             world
                 .get_resource::<crate::emit_handler::FrontendNetworkRefreshState>()?
@@ -2446,12 +2374,7 @@ fn network_read_owner_is_current(world: &World, owner: Entity, generation: u64) 
 
 fn reload_network_local_task(owner: Entity, generation: u64, token: Uuid, icons: SvgIconsArc) -> AsyncTask {
     AsyncTask::spawn(async move |ivk| {
-        let (local, policy, settings) = tokio::join!(
-            ivk.get_local_identity(),
-            ivk.get_network_policy(),
-            ivk.get_backend_settings(),
-        );
-        let policy = policy.map(|result| result.policy).unwrap_or_default();
+        let (local, settings) = tokio::join!(ivk.get_local_identity(), ivk.get_backend_settings());
         let settings = settings
             .inspect_err(|error| warn!(%error, "Network preferences unavailable"))
             .ok();
@@ -2468,16 +2391,7 @@ fn reload_network_local_task(owner: Entity, generation: u64, token: Uuid, icons:
                 return;
             }
             let i18n = world.resource::<crate::i18n::I18n>().clone();
-            network::patch_network_local(
-                world,
-                owner,
-                local.as_ref().ok(),
-                &policy,
-                settings.as_ref(),
-                token,
-                &icons,
-                &i18n,
-            );
+            network::patch_network_local(world, owner, local.as_ref().ok(), settings.as_ref(), &icons, &i18n);
         });
         Ok(cq)
     })
@@ -2509,7 +2423,7 @@ fn reload_network_tab_task(
         let clients = clients
             .inspect_err(|error| warn!(%error, "Network client list unavailable"))
             .ok();
-        let candidates = candidates.unwrap_or_default();
+        let mut candidates = candidates.unwrap_or_default();
         let access = access
             .map(|view| view.access)
             .unwrap_or(lianyin_share::structs::commercial_authorization::CommercialAccessView::LocalOnly);
@@ -2527,6 +2441,7 @@ fn reload_network_tab_task(
                 refresh.in_flight = None;
                 std::mem::take(&mut refresh.dirty)
             };
+            LoadingCandidates::finish(world, content_entity, &mut candidates);
             if !network_read_owner_is_current(world, content_entity, host_generation) {
                 return;
             }
@@ -2562,8 +2477,8 @@ fn reload_network_tab_task(
             if network::patch_network_clients(
                 world,
                 content_entity,
-                clients.as_deref().unwrap_or_default(),
-                &candidates,
+                clients.unwrap_or_default(),
+                candidates,
                 access,
                 pending,
                 content_state,
@@ -2847,28 +2762,15 @@ mod tests {
 
     use super::{
         AudioProjectionPhase, AudioTabRefreshState, DeviceRestoreChangeScope, NetworkTabContentState,
-        NetworkTabLoadDecision, ReloadAudioProjection, SettingsMobilePane, SettingsTab, SettingsTabContent,
+        NetworkTabLoadDecision, ReloadAudioProjection, SettingsTab, SettingsTabContent,
         decide_network_tab_load_application, desktop_only_setting_visible, fetch_audio_tab_payload,
         on_devices_changed_settings, on_reload_audio_projection, remote_relation_restore_absent,
-        remove_terminal_remote_relation_from_zones, settings_navigation_projection,
+        remove_terminal_remote_relation_from_zones,
     };
     use crate::emit_handler::DeviceRestoreRefreshState;
     use crate::invoke_sender::InvokeSender;
     use crate::plugin::AsyncTask;
     use crate::ui::ui_event::DevicesChanged;
-
-    #[test]
-    fn settings_navigation_projects_mobile_index_and_detail_visibility() {
-        let index = settings_navigation_projection(ViewportSize::Compact, SettingsMobilePane::Categories);
-        assert!(index.categories_visible);
-        assert!(!index.detail_visible);
-        assert!(!index.detail_header_visible);
-
-        let detail = settings_navigation_projection(ViewportSize::Small, SettingsMobilePane::Detail);
-        assert!(!detail.categories_visible);
-        assert!(detail.detail_visible);
-        assert!(detail.detail_header_visible);
-    }
 
     #[test]
     fn settings_tab_inventory_contains_only_supported_tabs() {
@@ -2891,20 +2793,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_navigation_projects_desktop_visibility_and_category_width() {
-        let narrow = settings_navigation_projection(ViewportSize::Medium, SettingsMobilePane::Categories);
-        assert!(narrow.categories_visible);
-        assert!(narrow.detail_visible);
-        assert!(narrow.detail_header_visible);
-        assert_eq!(narrow.category_width, 192.0);
-
-        let wide = settings_navigation_projection(ViewportSize::Large, SettingsMobilePane::Detail);
-        assert!(wide.categories_visible);
-        assert!(wide.detail_visible);
-        assert_eq!(wide.category_width, 240.0);
-    }
-
-    #[test]
     fn settings_title_and_body_share_the_centered_workspace_width() {
         use super::apply_settings_detail_insets;
         use bevy::prelude::{Node, UiRect, px};
@@ -2917,6 +2805,16 @@ mod tests {
         // padding and a 240-wide sidebar separated by a 28-wide gap.
         assert_eq!(body.padding, UiRect::new(px(948), px(680), px(0), px(0)));
         assert_eq!(title.padding, body.padding);
+
+        let mut categories = super::settings_category_panel_node();
+        super::apply_settings_sidebar(&mut categories, 960.0, ViewportSize::Wide);
+        apply_settings_detail_insets(&mut body, 960.0, ViewportSize::Wide, 16.0);
+        let (bevy::prelude::Val::Px(sidebar), bevy::prelude::Val::Px(left)) = (categories.width, body.padding.left)
+        else {
+            panic!("desktop sidebar and detail must use logical pixels");
+        };
+        assert!((sidebar - 238.4).abs() < 0.01);
+        assert!((left - 273.6).abs() < 0.01);
 
         apply_settings_detail_insets(&mut body, 390.0, ViewportSize::Compact, 16.0);
         assert_eq!(body.padding, UiRect::horizontal(px(16)));
@@ -3592,6 +3490,9 @@ mod tests {
                 main_shared: false,
                 audio_retention: Default::default(),
                 skip_lossy_upscales: true,
+                automatic_auxiliary_fetch: true,
+                retain_referenced_covers: true,
+                catalog_update_policy: Default::default(),
             }))
             .unwrap();
         let mut result = invocation.await.unwrap().unwrap();

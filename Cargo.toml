@@ -62,7 +62,15 @@ directories = "6.0.0"
 dirs = "6.0.0"
 plist = "1.9"
 symphonia-core = "=0.5.5"
+symphonia-metadata = "=0.5.5"
+dsd-file = "0.1.0"
+dsd-pcm = "0.1.0"
 qrcodegen = "1.8.0"
+lofty = "0.25"
+ape-decoder = "0.3.2"
+cuna = "0.7"
+flac-codec = "1.3.2"
+encoding_rs = "0.8"
 audionimbus = "0.13.0"
 byteorder = "1.5"
 http-body-util = "0.1.0-rc.3"
@@ -84,6 +92,7 @@ tray-icon = "0.22"
 gtk = "0.18"
 souvlaki = "0.8.3"
 raw-window-handle = "0.6"
+windows-core = "0.62.2"
 windows-registry = "0.6.1"
 tracy-client = "0.19"
 fluent-bundle = "0.16"
@@ -96,6 +105,10 @@ unicode-script = "0.5"
 wana_kana = "4"
 deunicode = "1.6"
 scopeguard = "1"
+
+[workspace.dependencies.winresource]
+version = "0.1.34"
+default-features = false
 
 [workspace.dependencies.lianyin-local-ipc]
 path = "crates/local_ipc"
@@ -113,6 +126,11 @@ path = "crates/player_scene"
 
 [workspace.dependencies.lianyin-scene-workbench]
 path = "crates/scene_workbench"
+
+[workspace.dependencies.objc2-app-kit]
+version = "0.3.2"
+default-features = false
+features = ["std", "NSApplication"]
 
 [workspace.dependencies.objc2-uniform-type-identifiers]
 version = "0.3.2"
@@ -259,7 +277,7 @@ rev = "d26a52aec1ed8b1ebfe7882c48ea19b2754a433a"
 
 [workspace.dependencies.bevy_liquid_glass]
 git = "https://github.com/shengyusi-SYS/bevy_liquid_glass_studio.git"
-rev = "e0b5177414d6b5c60e3d795b1beac811eebc067b"
+rev = "e4bdcae36d4e142e1387887f5a4fea4f6c3871eb"
 
 [workspace.dependencies.material-colors]
 version = "=0.5.0"
@@ -295,7 +313,7 @@ default-features = false
 
 [workspace.dependencies.iroh-h3-client]
 git = "https://github.com/shengyusi-SYS/iroh-h3.git"
-rev = "c2c7a13ee5576675dc8e4748bdb5479be0b29d11"
+rev = "edbcc3b45c2a53b81c681062ed13cb0fec24355f"
 package = "iroh-h3-client"
 features = ["json"]
 
@@ -390,7 +408,7 @@ features = ["std"]
 
 [workspace.dependencies.sendspin]
 git = "https://github.com/shengyusi-SYS/sendspin-rs.git"
-rev = "1b5b0d20edbf3a481c30db25b4ba53c46e0d9324"
+rev = "8a348de26e8a629290c4eed44daa47ec5c3de185"
 
 [workspace.dependencies.opus-rs]
 git = "https://github.com/restsend/opus-rs"

@@ -51,14 +51,7 @@ impl DeviceManager {
                 }
             }
             if changed {
-                let trigger = if observation.available {
-                    DeviceRefreshTrigger::TopologyNotified
-                } else {
-                    DeviceRefreshTrigger::OutputInvalidated
-                };
-                if Self::refresh_devices(state, manager, trigger).await.is_some() {
-                    Self::commit_local_snapshot_if_ready(state, true);
-                }
+                Self::refresh_devices(state, manager, DeviceRefreshTrigger::AudioSessionChanged).await;
             }
         }
     }
@@ -86,9 +79,7 @@ impl DeviceManager {
             }
         }
         if session.available {
-            if let Some(changed) = Self::refresh_devices(state, manager, DeviceRefreshTrigger::Poll).await {
-                Self::commit_local_snapshot_if_ready(state, changed);
-            }
+            Self::refresh_devices(state, manager, DeviceRefreshTrigger::Poll).await;
             let _ = reply.send(Self::shared_default_instance(state));
             return;
         }
@@ -1462,7 +1453,7 @@ impl DeviceManager {
         state: &mut DeviceManagerState,
         myself: &ActorRef<DeviceManagerMessage>,
         trigger: DeviceRefreshTrigger,
-    ) -> Option<bool> {
+    ) {
         // The existing receiver fixture represents hardware handles with None.
         // Keep production polling/termination consumers, replacing enumeration
         // at exactly the same boundary as that fixture's output opening.
@@ -1540,10 +1531,17 @@ impl DeviceManager {
             Option<EnumeratedDefaultOutput<Option<cpal::Device>>>,
             super::enumerate::EnumerateDevicesError,
         >,
-    ) -> Option<bool> {
+    ) {
         Self::finish_local_runtime_errors(state).await;
         Self::reap_pending_physical_terminations(state).await;
         let session_unavailable = state.local_audio_session.is_some_and(|session| !session.available);
+        // Session availability is visible to remote owners even without a device list delta.
+        let session_changed = trigger == DeviceRefreshTrigger::AudioSessionChanged;
+        let trigger = match trigger {
+            DeviceRefreshTrigger::AudioSessionChanged if session_unavailable => DeviceRefreshTrigger::OutputInvalidated,
+            DeviceRefreshTrigger::AudioSessionChanged => DeviceRefreshTrigger::TopologyNotified,
+            other => other,
+        };
         // A settled interruption has nothing to enumerate. Pending retirement still
         // follows the ordinary join/finalization/proof delivery below.
         if session_unavailable
@@ -1551,7 +1549,7 @@ impl DeviceManager {
             && state.default_local_device.is_none()
             && state.default_local_device_handle.is_none()
         {
-            return Some(false);
+            return Self::commit_local_snapshot_if_ready(state, session_changed);
         }
         #[cfg(feature = "sync-kernel")]
         {
@@ -1612,7 +1610,7 @@ impl DeviceManager {
                     && (android_topology_notified || retry_blocked_termination || session_unavailable);
                 if begin_route_invalidation && !Self::begin_default_route_invalidation(state) {
                     Self::block_default_route_on_unproved_termination(state);
-                    return Some(true);
+                    return Self::commit_local_snapshot_if_ready(state, true);
                 }
                 route_invalidation_started = resume_route_invalidation || begin_route_invalidation;
                 if should_track_default_generation && !route_invalidation_started {
@@ -1638,7 +1636,7 @@ impl DeviceManager {
                         None
                     } else {
                         Self::mark_local_enumeration_unavailable(state);
-                        return None;
+                        return;
                     }
                 }
             }
@@ -1710,7 +1708,7 @@ impl DeviceManager {
             state.default_local_device = old_default_actor;
             Self::block_default_route_on_unproved_termination(state);
             tracing::error!("default rebuild remains fenced by pending physical termination proof");
-            return Some(true);
+            return Self::commit_local_snapshot_if_ready(state, true);
         }
 
         if default_changed && old_default_actor.is_none() && !retry_blocked_termination {
@@ -1721,7 +1719,7 @@ impl DeviceManager {
                     && !Self::begin_default_route_invalidation(state)
                 {
                     Self::block_default_route_on_unproved_termination(state);
-                    return Some(true);
+                    return Self::commit_local_snapshot_if_ready(state, true);
                 }
                 if should_track_default_generation && !uses_default_route_barrier {
                     Self::capture_default_rebuild_generation(state);
@@ -1841,7 +1839,7 @@ impl DeviceManager {
                     .is_some_and(|join| !join.overdue());
                 if still_pending {
                     Self::fence_default_route_for_rebuild(state);
-                    return Some(true);
+                    return Self::commit_local_snapshot_if_ready(state, true);
                 }
                 Self::block_default_route_on_unproved_termination(state);
                 default_rebuild_failed = true;
@@ -2111,66 +2109,68 @@ impl DeviceManager {
             Vec::new()
         };
         if !has_topology_changes && restricted_route_candidates.is_empty() {
-            return Some(false);
+            return Self::commit_local_snapshot_if_ready(state, session_changed);
         }
 
-        tracing::info!(
-            recovery_stage = "device_refresh",
-            action = "enumeration_changed",
-            added_count = added.len(),
-            removed_count = removed.len(),
-            default_changed = default_projection_changed,
-            "Detected local device topology delta"
-        );
-
-        if !added.is_empty() {
-            tracing::info!(?added, "新增设备");
-        }
-
-        // 设备变化时通知前端
-        if let Some(ref emit_sender) = state.emit_sender {
-            emit_sender.devices_changed(()).await;
-        }
-
-        // 通知 ZoneManager，让受影响的 Zone 更新设备引用
-        if has_topology_changes || !restricted_route_candidates.is_empty() {
-            let (mut removed_with_reason, mut added_ids) = Self::build_device_update_delta(
-                removed,
-                added,
-                default_projection_changed,
-                state.default_route_admission,
-                proven_default_actor,
+        if has_topology_changes {
+            tracing::info!(
+                recovery_stage = "device_refresh",
+                action = "enumeration_changed",
+                added_count = added.len(),
+                removed_count = removed.len(),
+                default_changed = default_projection_changed,
+                "Detected local device topology delta"
             );
-            for candidate in restricted_route_candidates {
-                if !added_ids.contains(&candidate) {
-                    added_ids.push(candidate);
-                }
+
+            if !added.is_empty() {
+                tracing::info!(?added, "新增设备");
             }
-            for (device_id, reason) in &mut removed_with_reason {
-                if let Some(actor_id) = proven_local_removals.remove(device_id) {
-                    *reason = DeviceLostReason::LocalRemovedProven { actor_id };
-                }
-            }
-            let mut fenced_zone_lifetimes = HashMap::new();
-            let added_ids = added_ids
-                .into_iter()
-                .filter(|device_id| {
-                    let Some(fences) = Self::record_output_route_ready_edge(state, device_id) else {
-                        return false;
-                    };
-                    fenced_zone_lifetimes.insert(device_id.clone(), fences);
-                    true
-                })
-                .collect();
-            if let Some(ref zone_manager) = state.zone_manager {
-                let _ = zone_manager.cast(ZoneManagerMessage::DevicesUpdated {
-                    removed: removed_with_reason,
-                    added: added_ids,
-                    fenced_zone_lifetimes,
-                });
+
+            // 设备变化时通知前端
+            if let Some(ref emit_sender) = state.emit_sender {
+                emit_sender.devices_changed(()).await;
             }
         }
-        Some(has_topology_changes)
+
+        let (mut removed_with_reason, mut added_ids) = Self::build_device_update_delta(
+            removed,
+            added,
+            default_projection_changed,
+            state.default_route_admission,
+            proven_default_actor,
+        );
+        for candidate in restricted_route_candidates {
+            if !added_ids.contains(&candidate) {
+                added_ids.push(candidate);
+            }
+        }
+        for (device_id, reason) in &mut removed_with_reason {
+            if let Some(actor_id) = proven_local_removals.remove(device_id) {
+                *reason = DeviceLostReason::LocalRemovedProven { actor_id };
+            }
+        }
+        let mut fenced_zone_lifetimes = HashMap::new();
+        let added_ids = added_ids
+            .into_iter()
+            .filter(|device_id| {
+                let Some(fences) = Self::record_output_route_ready_edge(state, device_id) else {
+                    return false;
+                };
+                fenced_zone_lifetimes.insert(device_id.clone(), fences);
+                true
+            })
+            .collect();
+        if let Some(ref zone_manager) = state.zone_manager {
+            let _ = zone_manager.cast(ZoneManagerMessage::DevicesUpdated {
+                removed: removed_with_reason,
+                added: added_ids,
+                fenced_zone_lifetimes,
+            });
+        }
+
+        // A real route event may restore a restricted device without changing
+        // its ID. Wake remote owners via the same committed snapshot as local zones.
+        Self::commit_local_snapshot_if_ready(state, true);
     }
 
     fn merge_refreshed_local_runtime(
@@ -3183,6 +3183,40 @@ mod tests {
         assert_eq!(route.identity().device_id(), "aaudio:-1");
     }
 
+    #[tokio::test]
+    async fn output_route_ux_same_id_notification_wakes_remote_without_lifting_restriction() {
+        let (manager, join) = Actor::spawn(None, NoopDeviceManagerActor, ()).await.unwrap();
+        let mut state = test_state(None, Some("same"));
+        state.default_route_admission = DefaultRouteAdmission::Ready;
+        state.share_intent_ready = true;
+        state.committed_local_snapshot = Some(DeviceManager::build_committed_local_snapshot(&state));
+        let policy = state
+            .output_route_policies
+            .entry(DEFAULT_DEVICE_ID.to_owned())
+            .or_default()
+            .clone();
+        policy.lock().unwrap().headphones_disconnected();
+
+        for (trigger, publish) in [
+            (DeviceRefreshTrigger::Poll, false),
+            (DeviceRefreshTrigger::TopologyNotified, true),
+        ] {
+            DeviceManager::refresh_devices_with_enumerators(
+                &mut state,
+                &manager,
+                trigger,
+                |_| Ok(HashMap::new()),
+                |_| Ok(None),
+            )
+            .await;
+            // No endpoint server is attached. A real remote wake must be retained for it.
+            assert_eq!(state.ready_notification_pending, publish);
+        }
+        assert!(policy.lock().unwrap().snapshot().headphones_disconnected);
+        manager.stop(None);
+        join.await.unwrap();
+    }
+
     #[test]
     fn android_topology_notification_rebuilds_when_descriptor_and_physical_map_are_unchanged() {
         assert!(DeviceManager::should_rebuild_default_route(
@@ -3782,7 +3816,7 @@ mod tests {
                 file: None,
                 #[cfg(not(feature = "local-preview"))]
                 initiator_run_nonce: [0x73; 32],
-                device_delay: None,
+                settings: None,
                 endpoint_id,
                 session_auth_epoch: 0,
                 state: DeviceSessionState::Active,
@@ -3796,7 +3830,6 @@ mod tests {
                 generation: None,
                 participant_epoch: None,
                 transport_metadata: None,
-                target_queue_depth_ms: None,
                 #[cfg(not(feature = "local-preview"))]
                 retired_streams: Default::default(),
                 binding_revision: 0,

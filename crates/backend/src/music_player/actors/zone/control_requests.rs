@@ -259,15 +259,7 @@ impl Zone {
         }
         changed |= Self::revoke_member_precise_admission(state, client, membership_id);
 
-        if state
-            .pending_output_route_play
-            .as_ref()
-            .and_then(|pending| pending.authority.as_ref())
-            .is_some_and(|authority| authority.revoke_member(client, membership_id))
-        {
-            state.pending_output_route_play = None;
-            changed = true;
-        }
+        changed |= state.output_routes.revoke_member(client, membership_id);
         if state
             .ready_precise_operation
             .as_ref()

@@ -184,7 +184,7 @@ async fn query_albums(
                 .into_iter()
                 .map(|album| ShelfAlbum {
                     year: album.year,
-                    release: super::super::albums::album_card_item(album, &unknown),
+                    release: super::super::albums::album_card_item(album, &unknown, ""),
                 })
                 .collect(),
         };

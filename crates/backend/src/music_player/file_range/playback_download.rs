@@ -65,6 +65,38 @@ pub struct PlaybackFileDownload {
     pub(in crate::music_player) version: Option<blake3::Hash>,
 }
 
+impl RangeTarget {
+    /// File facts and bytes have the same scope. An active download already
+    /// holds that version. A relay grant never becomes a cache key.
+    pub(in crate::music_player) fn playback_version(
+        &self,
+        endpoint: Option<&str>,
+        resource: &ResourceReadConstraint,
+        length: u64,
+    ) -> Option<blake3::Hash> {
+        if !self.version_pinned(resource, length) {
+            return None;
+        }
+        let scope = match self {
+            Self::SharedPlayback(download) => return download.version,
+            Self::Peer {
+                target: RemoteAudioTarget::Library { music_id },
+                ..
+            } => serde_json::to_vec(&("peer", endpoint?, music_id, resource, length)),
+            Self::External { target, .. } => serde_json::to_vec(&(
+                "external",
+                target.instance_id,
+                target.revision,
+                &target.version.etag,
+                resource,
+                length,
+            )),
+            _ => return None,
+        };
+        Some(blake3::hash(&scope.ok()?))
+    }
+}
+
 impl PlaybackFileDownload {
     pub(in crate::music_player) async fn enable(db: &AppDb, source: &mut LoadSource) {
         if let LoadSource::LocalFile {
@@ -146,34 +178,19 @@ impl PlaybackFileDownload {
         if length == 0 {
             return None;
         }
-        let pinned = origin.version_pinned(&resource, length);
         let mut constraint = resource.clone();
-        let (scope, peer) = match &origin {
+        let peer = match &origin {
             RangeTarget::Peer {
                 target: RemoteAudioTarget::Library { music_id },
                 ..
-            } => (
-                serde_json::to_vec(&("peer", endpoint?, music_id, &resource, length)).ok()?,
-                Some((endpoint?.to_owned(), music_id.clone())),
-            ),
+            } => Some((endpoint?.to_owned(), music_id.clone())),
             RangeTarget::External { target, .. } => {
                 constraint.instance_id = Some(target.instance_id);
-                (
-                    serde_json::to_vec(&(
-                        "external",
-                        target.instance_id,
-                        target.revision,
-                        &target.version.etag,
-                        &resource,
-                        length,
-                    ))
-                    .ok()?,
-                    None,
-                )
+                None
             }
             _ => return None,
         };
-        let version = pinned.then(|| blake3::hash(&scope));
+        let version = origin.playback_version(endpoint, &resource, length);
         let source = CatalogSource {
             music_id,
             constraint,

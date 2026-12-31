@@ -1,35 +1,13 @@
-//! # 池化虚拟卡片网格组件
-//!
-//! 高性能虚拟网格实现，使用实体池来复用卡片实体。
-//! 基于 `pooled_list` 的行级虚拟化思路，将卡片按行分组，
-//! 仅渲染可见行的卡片并在滚动时复用。
-//!
-//! ## 核心概念
-//!
-//! - **行虚拟化**：每行包含 N 张卡片，仅渲染可见行+缓冲行
-//! - **数据绑定**：通过 `NeedCardRebind` 通知具体卡片更新内容
-//! - **异步封面**：通过 channel 在后台线程加载封面，主线程接收结果
-//! - **自适应列数**：根据容器宽度和卡片宽度自动计算列数（暂使用固定列数）
-//!
-//! ## 使用方式
-//!
-//! 1. 将卡片数据放入 `LocalCardItems` 组件
-//! 2. 将组件挂到 `PooledCardGrid` 容器（带 ScrollPosition）
-//! 3. 用 `create_pooled_card` 创建初始可见卡片
-//! 4. 系统自动处理滚动复用和 `NeedCardRebind` 通知
-//! 5. `card_rebind_system` 更新卡片文本和封面状态
-//! 6. `spawn_card_cover_tasks` / `handle_card_cover_results` 异步加载封面
+//! 目录和搜索共用卡片。按实际内容宽度分行，滚动、行复用和交互回收由 PooledList 负责。
 
 #[cfg(test)]
 mod artist_cover_tests;
-mod binding;
 mod card_builder;
 mod cover_tasks;
-mod geometry;
-mod state;
 mod systems;
 mod update;
 
+use super::missing_covers::CoverRetry;
 use crate::router_setup::*;
 use bevy::prelude::*;
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -37,145 +15,19 @@ use std::collections::HashSet;
 
 use crate::ui::catalog_source::{DetailRouteTarget, detail_route};
 
-// Re-exports for external consumers
-pub use binding::PooledCardGridBinding;
-pub(crate) use card_builder::create_catalog_card;
-pub use card_builder::{PooledCardGridBundle, create_pooled_card};
+pub(crate) use cover_tasks::centered_square_rect;
 pub use cover_tasks::{card_item_requests_remote_cover, should_attempt_cover_load};
-pub use geometry::{
-    calculate_columns, card_grid_content_height, card_position, fluid_desktop_card_geometry,
-    initial_card_visible_range, locked_mobile_two_column_geometry, visible_card_range,
-};
-pub(crate) use geometry::{card_dimensions, catalog_card_layout, library_folder_layout};
-pub use state::{MobileLockState, PooledCardGridState, ResolvedCardLayout};
+pub(crate) use update::sync_grid_layout;
 
-// ============================================================================
-// 几何解析
-// ============================================================================
-
-/// 一次解析得到的可见区几何指标。
-pub struct GridMetrics {
-    pub scroll_top: f32,
-    pub container_height: f32,
-    pub container_width: f32,
+fn install_grid_rows(app: &mut App) {
+    app.add_systems(PostUpdate, sync_grid_layout.after(bevy::ui::UiSystems::Layout))
+        .add_systems(
+            Update,
+            (update::bind_grid_rows, systems::project_cards)
+                .chain()
+                .in_set(ui_widget::PooledListSystems::Bind),
+        );
 }
-
-/// 根据 `PooledCardGridBinding` 解析 scroll/viewport/自身几何，返回统一指标。
-///
-/// 失败（所需组件缺失）时返回 `None`，调用者应跳过本帧该 grid。
-pub fn resolve_grid_metrics(
-    binding: &PooledCardGridBinding,
-    own_scroll: Option<&ScrollPosition>,
-    own_computed: Option<&ComputedNode>,
-    own_gt: Option<&UiGlobalTransform>,
-    q_scroll: &Query<&ScrollPosition>,
-    q_computed: &Query<&ComputedNode>,
-    q_gt: &Query<&UiGlobalTransform>,
-) -> Option<GridMetrics> {
-    match binding {
-        PooledCardGridBinding::SelfOwned => {
-            let scroll = own_scroll?;
-            let computed = own_computed?;
-            let isf = computed.inverse_scale_factor();
-            Some(GridMetrics {
-                scroll_top: ui_widget::effective_scroll_position(scroll, computed).y,
-                container_height: computed.size().y * isf,
-                container_width: computed_content_width(computed),
-            })
-        }
-        PooledCardGridBinding::External {
-            scroll_owner,
-            viewport_owner,
-        } => {
-            let scroll = q_scroll.get(*scroll_owner).ok()?;
-            let viewport_computed = q_computed.get(*viewport_owner).ok()?;
-            let viewport_gt = q_gt.get(*viewport_owner).ok()?;
-            let list_computed = own_computed?;
-            let list_gt = own_gt?;
-
-            let viewport_isf = viewport_computed.inverse_scale_factor();
-            let content_inset = viewport_computed.content_inset();
-            let viewport_height =
-                (viewport_computed.size().y - content_inset.min_inset.y - content_inset.max_inset.y) * viewport_isf;
-            let viewport_content_start =
-                viewport_gt.translation.y - viewport_computed.size().y * 0.5 + content_inset.min_inset.y;
-            let layout_scroll = viewport_computed.scroll_position.y;
-
-            let list_isf = list_computed.inverse_scale_factor();
-            let list_height = list_computed.size().y * list_isf;
-            let list_width = computed_content_width(list_computed);
-            let list_start = list_gt.translation.y - list_computed.size().y * 0.5;
-            let list_start_in_content = (list_start - viewport_content_start + layout_scroll) * viewport_isf;
-            let list_end_in_content = list_start_in_content + list_height;
-
-            let scroll_top = ui_widget::effective_scroll_position(scroll, viewport_computed).y;
-            let relative_scroll_top = (scroll_top - list_start_in_content).max(0.0);
-            let visible_start = scroll_top.max(list_start_in_content);
-            let visible_end = (scroll_top + viewport_height).min(list_end_in_content);
-            let visible_height = (visible_end - visible_start).max(0.0);
-
-            Some(GridMetrics {
-                scroll_top: relative_scroll_top,
-                container_height: visible_height,
-                container_width: list_width,
-            })
-        }
-    }
-}
-
-fn computed_content_width(computed: &ComputedNode) -> f32 {
-    let content_inset = computed.content_inset();
-    (computed.size().x - content_inset.min_inset.x - content_inset.max_inset.x) * computed.inverse_scale_factor()
-}
-
-// ============================================================================
-// 常量
-// ============================================================================
-
-/// 卡片尺寸参数
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CardDimensions {
-    pub width: f32,
-    pub height: f32,
-    pub gap: f32,
-    pub row_gap: f32,
-}
-
-impl Default for CardDimensions {
-    fn default() -> Self {
-        CARD_DIMS_DESKTOP
-    }
-}
-
-/// 桌面端卡片尺寸
-pub const CARD_DIMS_DESKTOP: CardDimensions = CardDimensions {
-    width: 180.0,
-    height: 228.0,
-    gap: 24.0,
-    row_gap: 24.0,
-};
-
-/// 移动端卡片尺寸
-pub const CARD_DIMS_MOBILE: CardDimensions = CardDimensions {
-    width: 150.0,
-    height: 198.0,
-    gap: 12.0,
-    row_gap: 12.0,
-};
-
-const CARD_DIMS_LIBRARY_FOLDER: CardDimensions = CardDimensions {
-    width: 240.0,
-    height: 64.0,
-    gap: 8.0,
-    row_gap: 8.0,
-};
-
-/// 默认列数
-pub const DEFAULT_COLUMNS: usize = 5;
-
-// ============================================================================
-// 插件
-// ============================================================================
 
 pub struct PooledCardGridPlugin;
 impl Plugin for PooledCardGridPlugin {
@@ -183,27 +35,17 @@ impl Plugin for PooledCardGridPlugin {
         if !app.is_plugin_added::<super::cover_images::CoverImagesPlugin>() {
             app.add_plugins(super::cover_images::CoverImagesPlugin);
         }
+        install_grid_rows(app);
         app.init_resource::<CardCoverChannel>()
             .add_systems(
                 Update,
-                (
-                    update::pooled_card_grid_breakpoint_system
-                        .run_if(resource_changed::<crate::ui::viewport::ViewportSize>),
-                    update::pooled_card_grid_resize_system,
-                    update::pooled_card_grid_system,
-                    systems::expand_pool_system,
-                    systems::card_rebind_system,
-                    systems::refresh_folder_details_visibility.after(systems::card_rebind_system),
-                    cover_tasks::request_catalog_covers,
-                    cover_tasks::handle_card_cover_results,
-                )
-                    .chain(),
+                cover_tasks::handle_card_cover_results.after(systems::project_cards),
             )
             .add_observer(cover_tasks::on_cover_settled)
             .add_systems(
                 PostUpdate,
-                cover_tasks::spawn_card_cover_tasks
-                    .after(bevy::ui::UiSystems::Layout)
+                (cover_tasks::request_catalog_covers, cover_tasks::spawn_card_cover_tasks)
+                    .after(bevy::ui::UiSystems::Clipping)
                     .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
             )
             .add_observer(systems::on_card_click);
@@ -216,7 +58,7 @@ impl Plugin for PooledCardGridPlugin {
 // ============================================================================
 
 /// 卡片数据项
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum CardItem {
     Album(AlbumCardItem),
     Artist(ArtistCardItem),
@@ -238,7 +80,7 @@ pub struct AlbumCardItem {
 }
 
 /// 艺术家卡片数据
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ArtistCardItem {
     pub catalog: Option<lianyin_share::structs::query::CatalogObjectRef>,
     /// 用户可见的艺术家名称；路由身份使用 `artist_name`。
@@ -249,35 +91,28 @@ pub struct ArtistCardItem {
     pub avatar_cover_hash: String,
 }
 
-pub fn detail_route_for_card(item: &CardItem) -> (&'static str, PageArgs) {
-    match item {
-        CardItem::Album(album) => detail_route(
+impl AlbumCardItem {
+    pub(crate) fn route(&self) -> (&'static str, PageArgs) {
+        detail_route(
             DetailRouteTarget::Album {
-                album_name: &album.album_name,
-                album_artist: &album.album_artist,
+                album_name: &self.album_name,
+                album_artist: &self.album_artist,
             },
-            album.catalog.as_ref(),
-            item.cover_hash(),
-        ),
-        CardItem::Artist(artist) => detail_route(
+            self.catalog.as_ref(),
+            &self.cover_hash,
+        )
+    }
+}
+
+impl ArtistCardItem {
+    pub(crate) fn route(&self) -> (&'static str, PageArgs) {
+        detail_route(
             DetailRouteTarget::Artist {
-                name: &artist.artist_name,
+                name: &self.artist_name,
             },
-            artist.catalog.as_ref(),
-            item.cover_hash(),
-        ),
-        CardItem::LibraryFolder(folder) => {
-            let params = library_detail_args(
-                &lianyin_share::structs::library::LibraryMeta {
-                    id: folder.library_id.clone(),
-                    path: folder.path.clone(),
-                    name: folder.name.clone(),
-                    cover_hash: folder.cover_hash.clone(),
-                },
-                folder.remote_context.as_ref().map(|remote| remote.endpoint_id.as_str()),
-            );
-            (crate::router_setup::R_LIBRARY_DETAIL, params)
-        }
+            self.catalog.as_ref(),
+            &self.avatar_cover_hash,
+        )
     }
 }
 
@@ -301,21 +136,24 @@ pub struct LibraryFolderCardItem {
     pub remote_context: Option<RemoteCoverContext>,
 }
 
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PooledCardLayoutKind {
-    Standard,
-    LibraryFolder,
-    CatalogAlbum,
-    CatalogArtist,
-}
-
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PooledCardGridWidthStrategy {
-    Default,
-    MobileLockedTwoColumn,
-}
-
 impl CardItem {
+    /// 跟随详情路由的身份规则。有目录 ID 时，显示名和封面都可独立更新。
+    fn same_target(&self, next: &Self) -> bool {
+        let (old_ref, new_ref, same_name) = match (self, next) {
+            (Self::Album(a), Self::Album(b)) => (
+                &a.catalog,
+                &b.catalog,
+                a.album_name == b.album_name && a.album_artist == b.album_artist,
+            ),
+            (Self::Artist(a), Self::Artist(b)) => (&a.catalog, &b.catalog, a.artist_name == b.artist_name),
+            (Self::LibraryFolder(a), Self::LibraryFolder(b)) => {
+                return a.library_id == b.library_id && a.remote_context == b.remote_context;
+            }
+            _ => return false,
+        };
+        old_ref == new_ref && (same_name || old_ref.as_ref().is_some_and(|r| !r.object_id.is_empty()))
+    }
+
     pub fn remote_detail_unavailable(&self) -> bool {
         let reference = match self {
             Self::Album(item) => item.catalog.as_ref(),
@@ -359,7 +197,22 @@ impl CardItem {
     }
 
     pub fn route(&self) -> (&'static str, PageArgs) {
-        detail_route_for_card(self)
+        match self {
+            Self::Album(album) => album.route(),
+            Self::Artist(artist) => artist.route(),
+            Self::LibraryFolder(folder) => {
+                let params = library_detail_args(
+                    &lianyin_share::structs::library::LibraryMeta {
+                        id: folder.library_id.clone(),
+                        path: folder.path.clone(),
+                        name: folder.name.clone(),
+                        cover_hash: folder.cover_hash.clone(),
+                    },
+                    folder.remote_context.as_ref().map(|remote| remote.endpoint_id.as_str()),
+                );
+                (crate::router_setup::R_LIBRARY_DETAIL, params)
+            }
+        }
     }
 
     pub fn remote_cover_context(&self) -> Option<&RemoteCoverContext> {
@@ -379,16 +232,8 @@ impl CardItem {
 pub struct LocalCardItems(pub Vec<CardItem>);
 
 impl LocalCardItems {
-    pub fn new(items: Vec<CardItem>) -> Self {
-        Self(items)
-    }
-
     pub fn len(&self) -> usize {
         self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 
     pub fn get(&self, index: usize) -> Option<&CardItem> {
@@ -396,144 +241,167 @@ impl LocalCardItems {
     }
 }
 
-/// A continuation leaves all previous indices valid. The visible-range system
-/// binds newly exposed indices and grows the pool if necessary.
+/// 追加不改变已有卡片身份。尾行未填满时，即使行数相同也要绑定新列。
 pub(crate) fn append_card_items(world: &mut World, grid: Entity, items: Vec<CardItem>) -> Option<usize> {
-    let inner = world
-        .get::<Children>(grid)?
-        .iter()
-        .find(|&child| world.get::<PooledCardGridInner>(child).is_some())?;
-    let count = world.get::<LocalCardItems>(grid)?.len() + items.len();
-    let height = set_grid_count(world, grid, count)?;
-    world.get_mut::<LocalCardItems>(grid)?.0.extend(items);
-    set_inner_height(world, inner, height);
+    let mut current = world.get_mut::<LocalCardItems>(grid)?;
+    if items.is_empty() {
+        return Some(current.len());
+    }
+    current.0.extend(items);
+    let count = current.len();
+    sync_row_count(world, grid, count);
     Some(count)
 }
 
-fn set_grid_count(world: &mut World, grid: Entity, count: usize) -> Option<Val> {
-    let mut config = world.get_mut::<PooledCardGrid>(grid)?;
-    if config.layout_kind == PooledCardLayoutKind::LibraryFolder && count != config.total_count {
-        // The number of occupied columns can change without a viewport resize.
-        config.last_width = 0.0;
-    }
-    config.total_count = count;
-    let height = card_grid_content_height(count, config.columns.max(1), &config.dims);
-    Some(Val::Px(height))
-}
-
-fn set_inner_height(world: &mut World, entity: Entity, height: Val) {
-    if let Some(mut node) = world.get_mut::<Node>(entity)
-        && (node.height != height || node.min_height != height)
-    {
-        node.height = height;
-        node.min_height = height;
-    }
-}
-
-/// Replace one grid's items, preserving its layout state, binding and scroll owner.
 pub(crate) fn replace_card_items(world: &mut World, grid: Entity, items: Vec<CardItem>) {
-    let count = items.len();
-    let Some(height) = set_grid_count(world, grid, count) else {
+    let mut visible = world
+        .get::<PooledCardGrid>(grid)
+        .zip(world.get::<ui_widget::PooledListState>(grid))
+        .map(|(layout, rows)| layout.visible_cards(rows))
+        .unwrap_or_default();
+    let Some(mut current) = world.get_mut::<LocalCardItems>(grid) else {
         return;
     };
-    world.entity_mut(grid).insert(LocalCardItems::new(items));
-    for entity in crate::ui::catalog_refresh::descendants(world, grid) {
-        if world.get::<PooledCardGridInner>(entity).is_some() {
-            set_inner_height(world, entity, height);
+    if current.0 == items {
+        return;
+    }
+    // 只检查行池持有的卡片是否需要重绑。屏外数据在滚入时自然绑定。
+    let count = items.len();
+    let mut rebind = current.len() != count;
+    let invalidate = visible.any(|index| match (current.get(index), items.get(index)) {
+        (Some(old), Some(new)) if old != new => {
+            rebind = true;
+            !old.same_target(new)
         }
-        if let Some(index) = world.get::<PooledCardItem>(entity).and_then(|card| card.data_index) {
-            // Retired absolute rows must not keep the old content extent alive after shrink.
-            if index >= count
-                && let Some(mut node) = world.get_mut::<Node>(entity)
-            {
-                node.top = Val::Px(0.0);
-                node.left = Val::Px(0.0);
-            }
-            world
-                .commands()
-                .entity(entity)
-                .insert(NeedCardRebind { target_index: index });
+        (Some(_), None) => true,
+        _ => false,
+    });
+    current.0 = items;
+    if rebind {
+        sync_row_count(world, grid, count);
+    }
+    if invalidate {
+        world.entity_mut(grid).insert(ui_widget::PooledListInvalidated);
+    }
+}
+
+/// 已测量的目录在交付新数据时同步行数，让当帧布局和路由恢复读取同一份内容高度。
+fn sync_row_count(world: &mut World, grid: Entity, count: usize) {
+    if let Some(layout) = world.get::<PooledCardGrid>(grid)
+        && layout.columns > 0
+    {
+        let rows = count.div_ceil(layout.columns);
+        if let Some(mut list) = world.get_mut::<ui_widget::PooledList>(grid) {
+            // 同行数也要标记配置变更，让行池更新可见内容，保留交互状态。
+            list.total_count = rows;
         }
     }
 }
 
-// ============================================================================
-// 组件
-// ============================================================================
-
-/// 池化卡片网格配置
-#[derive(Component)]
-#[require(ui_widget::EnhancedScroll, LocalCardItems)]
-pub struct PooledCardGrid {
-    /// 总卡片数
-    pub total_count: usize,
-    /// 列数
-    pub columns: usize,
-    /// 缓冲行数
-    pub buffer_rows: usize,
-    /// 上次记录的容器宽度，用于检测 resize
-    pub last_width: f32,
-    /// 当前卡片尺寸
-    pub dims: CardDimensions,
-    /// 页面级宽度策略
-    pub width_strategy: PooledCardGridWidthStrategy,
-    /// 网格内容类型，用于在断点变化时选择对应的最小卡片尺寸。
-    pub(crate) layout_kind: PooledCardLayoutKind,
+#[derive(Component, Default, PartialEq)]
+pub(crate) struct PooledCardGrid {
+    columns: usize,
+    column_gap: f32,
+    shape: card_builder::CardShape,
 }
 
-/// 内容容器标记（用于 resize 时更新高度）
-#[derive(Component)]
-pub struct PooledCardGridInner;
+impl PooledCardGrid {
+    pub(crate) fn catalog(items: Vec<CardItem>, inner_name: String) -> impl Bundle {
+        (
+            Self::rows(items, inner_name, ui_widget::PooledListBinding::SelfOwned),
+            ui_widget::EnhancedScroll,
+        )
+    }
 
-/// 池化卡片项标记
-#[derive(Component)]
-pub struct PooledCardItem {
-    pub data_index: Option<usize>,
+    pub(crate) fn folders(items: Vec<CardItem>, owner: Entity) -> impl Bundle {
+        Self::rows(
+            items,
+            "library_detail_folders_inner".into(),
+            ui_widget::PooledListBinding::External {
+                scroll_owner: owner,
+                viewport_owner: owner,
+            },
+        )
+    }
+
+    fn rows(items: Vec<CardItem>, name: String, binding: ui_widget::PooledListBinding) -> impl Bundle {
+        // 不预估窗口尺寸。首次布局后再交给行池分配可见内容。
+        let mut list = ui_widget::PooledListBundle::new(0, 1.0, 0.0);
+        list.binding = binding;
+        list.config.buffer_count = 2;
+        (
+            Self::default(),
+            LocalCardItems(items),
+            list,
+            children![(
+                Name::new(name),
+                ui_widget::PooledListContent,
+                Node {
+                    width: percent(100.0),
+                    flex_shrink: 0.0,
+                    ..default()
+                }
+            )],
+        )
+    }
+
+    pub(crate) fn visible_cards(&self, rows: &ui_widget::PooledListState) -> std::ops::Range<usize> {
+        rows.visible_range.start * self.columns..rows.visible_range.end * self.columns
+    }
 }
 
-/// 需要重新绑定数据的卡片
 #[derive(Component)]
-pub struct NeedCardRebind {
-    pub target_index: usize,
+pub(crate) struct PooledCardItem {
+    pub data_index: usize,
+    shape: card_builder::CardShape,
+    art: Entity,
 }
 
-/// 卡片数据组件（附在卡片实体上）
 #[derive(Component, Clone)]
+#[require(CoverRetry)]
 pub struct PooledCardData(pub CardItem);
 
-#[derive(Component, Clone, Copy, Debug, Default)]
-pub struct PooledCardClickPolicy {
-    pub disabled: bool,
+#[derive(Component)]
+enum CardText {
+    Name,
+    Subtitle,
+    MusicCount,
+    ChildrenCount,
 }
 
-/// 卡片名称文本标记
-#[derive(Component)]
-pub struct PooledCardName;
-
-/// 卡片副标题文本标记（艺术家名/统计等）
-#[derive(Component)]
-pub struct PooledCardSubtitle;
-
-/// 库目录卡片歌曲数文本标记，用于池化重绑时同步统计。
-#[derive(Component)]
-pub(super) struct PooledLibraryFolderMusicCount;
-
-/// 库目录卡片子文件夹数文本标记，用于池化重绑时同步统计。
-#[derive(Component)]
-pub(super) struct PooledLibraryFolderChildrenCount;
-
-/// 库目录卡片可选子文件夹统计标记，用于池化重绑时切换显示。
 #[derive(Component)]
 pub(super) struct PooledLibraryFolderChildrenStats;
 
 /// 卡片封面图标标记
-#[derive(Component)]
+#[derive(Component, Default)]
 pub struct PooledCardCover {
-    pub cover_hash: String,
-    pub entity: Entity,
-    pub loaded: bool,
-    /// 远端库目录封面补拉上下文；仅 `LibraryFolder` 卡片会在远端分支填充。
-    pub remote_context: Option<RemoteCoverContext>,
+    pub(crate) cover_hash: String,
+    pub(crate) loaded: bool,
+    pub(crate) remote_context: Option<RemoteCoverContext>,
+    retry: CoverRetry,
+}
+
+impl PooledCardCover {
+    pub(crate) fn new(hash: String, remote_context: Option<RemoteCoverContext>) -> Self {
+        Self {
+            loaded: hash.is_empty(),
+            cover_hash: hash,
+            remote_context,
+            retry: default(),
+        }
+    }
+
+    /// 已安装的图片可以跨来源复用，未完成的请求和重试次数只属于原绑定。
+    pub(crate) fn rebind(&mut self, hash: &str, remote: Option<&RemoteCoverContext>, installed: bool) -> bool {
+        let changed = self.cover_hash != hash;
+        if changed || self.remote_context.as_ref() != remote {
+            self.cover_hash = hash.to_owned();
+            self.remote_context = remote.cloned();
+            self.retry = default();
+            self.loaded = hash.is_empty() || (!changed && installed);
+        }
+        changed
+    }
 }
 
 /// Only recycled grid cards may hand their previous texture to the shared loader.
@@ -547,14 +415,6 @@ pub(crate) struct CachedCardCoverOnly;
 #[derive(Component)]
 pub struct PooledCardCoverFallback;
 
-/// 池需要扩展的标记 — 记录待分配的索引
-#[derive(Component)]
-pub(super) struct PoolDeficit(pub Vec<usize>);
-
-// ============================================================================
-// 异步封面加载
-// ============================================================================
-
 use super::cover_images::CoverLoadResult as CardCoverResult;
 
 #[derive(Resource)]
@@ -562,8 +422,6 @@ pub struct CardCoverChannel {
     sender: Sender<CardCoverResult>,
     receiver: Receiver<CardCoverResult>,
     loading: HashSet<Entity>,
-    /// 已发起远端拉取的 hash → 发起时间；超时后重试。
-    remote_pending: std::collections::HashMap<String, std::time::Instant>,
 }
 
 impl Default for CardCoverChannel {
@@ -573,7 +431,6 @@ impl Default for CardCoverChannel {
             sender,
             receiver,
             loading: HashSet::new(),
-            remote_pending: std::collections::HashMap::new(),
         }
     }
 }
@@ -585,85 +442,29 @@ impl Default for CardCoverChannel {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    // T2：用真实行池和卡片投影承接页面查询回执，只给无渲染器的用例补上视口尺寸。
+    pub(crate) fn mount_grid_rows(app: &mut App) {
+        app.add_plugins(ui_widget::PooledListPlugin);
+        install_grid_rows(app);
+    }
 
-    fn desktop_dims() -> CardDimensions {
-        CARD_DIMS_DESKTOP
+    pub(crate) fn settle_grid(app: &mut App) {
+        let world = app.world_mut();
+        for mut node in world
+            .query_filtered::<&mut ComputedNode, With<PooledCardGrid>>()
+            .iter_mut(world)
+        {
+            if node.size == Vec2::ZERO {
+                node.size = Vec2::new(736., 480.);
+                node.inverse_scale_factor = 1.;
+            }
+        }
+        app.update();
+        app.update();
     }
 
     #[test]
-    pub fn pooled_card_grid_external_refreshes_after_expand() {
-        // 场景：external binding 下，滚动到中段后数据量从 30 扩展到 120，
-        // 相同 scroll/viewport 参数应暴露更多可见索引（被 total_count clamp 解除）。
-        let dims = desktop_dims();
-        let columns = 4;
-        let buffer_rows = 2;
-        let scroll_top = 2000.0;
-        let container_height = 600.0;
-
-        let before = visible_card_range(scroll_top, container_height, columns, 30, buffer_rows, &dims);
-        let after = visible_card_range(scroll_top, container_height, columns, 120, buffer_rows, &dims);
-
-        assert!(before.end <= 30);
-        assert!(
-            after.end > before.end,
-            "expanded total should yield a larger end index (before={:?}, after={:?})",
-            before,
-            after
-        );
-        assert!(after.end <= 120);
-        assert!(after.start <= after.end);
-    }
-
-    #[test]
-    pub fn pooled_card_grid_external_recomputes_on_geometry_change() {
-        // 场景：外部 viewport 高度变化（例如 sticky header 收起 / 展开）时，
-        // 同一 scroll_top 应解析出不同的可见区大小。
-        let dims = desktop_dims();
-        let columns = 4;
-        let buffer_rows = 2;
-        let total = 200;
-        let scroll_top = 320.0;
-
-        let small_range = visible_card_range(scroll_top, 400.0, columns, total, buffer_rows, &dims);
-        let large_range = visible_card_range(scroll_top, 1200.0, columns, total, buffer_rows, &dims);
-
-        assert!(
-            large_range.end - large_range.start > small_range.end - small_range.start,
-            "larger viewport must yield a larger visible range"
-        );
-        assert!(large_range.start <= small_range.start);
-    }
-
-    #[test]
-    pub fn pooled_card_grid_self_owned_path_still_reuses_visible_range() {
-        // 场景：SelfOwned 下，scroll_top 递增应单调推进可见区起点，
-        // 并且相邻 scroll_top 的可见集合存在明显重叠（证明复用池化项不会撕裂）。
-        let dims = desktop_dims();
-        let columns = 5;
-        let buffer_rows = 2;
-        let total = 300;
-        let container_height = 800.0;
-
-        let range_a = visible_card_range(0.0, container_height, columns, total, buffer_rows, &dims);
-        let row_stride = dims.height + dims.gap;
-        let range_b = visible_card_range(row_stride, container_height, columns, total, buffer_rows, &dims);
-        let range_c = visible_card_range(row_stride * 4.0, container_height, columns, total, buffer_rows, &dims);
-
-        assert!(range_a.start <= range_b.start);
-        assert!(range_b.start <= range_c.start);
-
-        // A/B 之间应有大量重叠（只滚动一行）
-        let a_set: std::collections::HashSet<_> = range_a.clone().collect();
-        let b_set: std::collections::HashSet<_> = range_b.clone().collect();
-        let overlap = a_set.intersection(&b_set).count();
-        assert!(
-            overlap >= (a_set.len().min(b_set.len()) / 2),
-            "adjacent scroll positions must share the majority of visible indices"
-        );
-    }
-
-    #[test]
-    pub fn widget_lib_item_skips_cover_load_when_hash_empty() {
+    fn widget_lib_item_skips_cover_load_when_hash_empty() {
         // 空 cover_hash 绝不触发加载任务；非空才考虑下一步（本地磁盘 / 远端）。
         assert!(!should_attempt_cover_load(""));
         assert!(should_attempt_cover_load("abcd1234"));
@@ -693,7 +494,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    pub fn library_folder_card_requests_remote_cover_only_with_source() {
+    fn library_folder_card_requests_remote_cover_only_with_source() {
         // 有 cover_hash + 远端来源 → 会向远端发起补拉。
         let with_remote = LibraryFolderCardItem {
             library_id: "lib-remote".into(),

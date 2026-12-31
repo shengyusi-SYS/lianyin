@@ -9,7 +9,7 @@ use lianyin_share::EndpointId;
 use lianyin_share::structs::clock::EndpointClockBinding;
 use lianyin_share::structs::emit::ZoneSyncChangedMsg;
 use lianyin_share::structs::player_state::{
-    ExcludedDeviceInfo, ExclusionReason, PlaybackState, PreciseSyncFailure, ZoneAuthoritySummary,
+    ExcludedDeviceInfo, ExclusionReason, OutputFeedback, PlaybackState, PreciseSyncFailure, ZoneAuthoritySummary,
     ZoneCapabilitySnapshot, ZoneSyncSnapshot, ZoneSyncState,
 };
 use lianyin_share::structs::transport_profile::TransportProfileMetadata;
@@ -51,6 +51,13 @@ pub(super) enum ZoneOwnerPublicationError {
 }
 
 impl Zone {
+    /// Release the execution's membership, keeping the last observed binding
+    /// for comparison when DeviceManager next recomputes eligibility.
+    pub(super) fn retire_participant_projection(state: &mut ZoneState, device_id: &str) {
+        state.participants.retain(|id| id != device_id);
+        state.participant_epochs.remove(device_id);
+    }
+
     fn exclusion_reason_without_runtime_binding(result: &DeviceEligibilityResult) -> ExclusionReason {
         result.exclusion_reason.unwrap_or(ExclusionReason::Unavailable)
     }
@@ -76,7 +83,7 @@ impl Zone {
             DeviceLostReason::LocalRemoved
             | DeviceLostReason::LocalRemovedProven { .. }
             | DeviceLostReason::LocalRuntimeError(_)
-            | DeviceLostReason::HeadphonesDisconnected
+            | DeviceLostReason::HeadphonesDisconnected { .. }
             | DeviceLostReason::RemoteOffline
             | DeviceLostReason::RemoteDeviceGone
             | DeviceLostReason::RemoteRuntimeUnavailable
@@ -103,10 +110,7 @@ impl Zone {
             .filter(|device_id| !participants.contains(*device_id))
         {
             if excluded.iter().all(|device| &device.device_id != device_id) {
-                excluded.push(ExcludedDeviceInfo {
-                    device_id: device_id.clone(),
-                    reason: ExclusionReason::Unavailable,
-                });
+                excluded.push(ExcludedDeviceInfo::new(device_id.clone(), ExclusionReason::Unavailable));
             }
         }
 
@@ -286,6 +290,8 @@ impl Zone {
             .excluded_devices
             .into_iter()
             .filter(|device| state.device_ids.contains(&device.device_id))
+            // An old route notification or admission is not a fact in this process.
+            .map(|device| ExcludedDeviceInfo::new(device.device_id, device.reason))
             .collect();
         state.snapshot_version = state.snapshot_version.max(snapshot.snapshot_version);
         state.participant_epochs = committed
@@ -519,6 +525,17 @@ impl Zone {
     }
 
     pub(super) async fn emit_device_topology_snapshot(state: &mut ZoneState) {
+        Self::publish_output_snapshot(state, false).await;
+    }
+
+    /// A playback transition can accompany either the roster change or its
+    /// later release proof. Publish once against the resulting committed view.
+    pub(super) async fn emit_output_transition(state: &mut ZoneState) {
+        Self::record_player_control(state);
+        Self::publish_output_snapshot(state, true).await;
+    }
+
+    async fn publish_output_snapshot(state: &mut ZoneState, include_playback: bool) {
         let result = async {
             let (committed_sync, summary, authority, authority_changed) =
                 Self::commit_and_publish_zone_sync_snapshot(state).await?;
@@ -554,7 +571,7 @@ impl Zone {
                 authority_changed,
                 "projected topology authority from the committed Zone owner snapshot"
             );
-            if !authority_changed {
+            if !include_playback && !authority_changed {
                 return Ok::<(), anyhow::Error>(());
             }
             let Some(zone_id) = authority.snapshot.active_local_zone_id() else {
@@ -606,16 +623,22 @@ impl Zone {
             .retain(|device| !added_device_ids.contains(&device.device_id));
 
         for (device_id, reason) in removed {
-            if added_device_ids.contains(device_id) {
-                continue;
-            }
             if !state.device_ids.contains(device_id) {
                 continue;
             }
-            let exclusion = ExcludedDeviceInfo {
-                device_id: device_id.clone(),
-                reason: Self::exclusion_reason_from_device_lost_reason(reason),
-            };
+            if let DeviceLostReason::HeadphonesDisconnected { version } = reason {
+                state
+                    .output_routes
+                    .headphones_disconnected
+                    .insert(device_id.clone(), *version);
+            }
+            if added_device_ids.contains(device_id) {
+                continue;
+            }
+            let exclusion = ExcludedDeviceInfo::new(
+                device_id.clone(),
+                Self::exclusion_reason_from_device_lost_reason(reason),
+            );
             if let Some(existing) = state
                 .excluded_devices
                 .iter_mut()
@@ -739,8 +762,15 @@ impl Zone {
 
     pub(super) fn apply_supply_sync_eligibility(
         state: &mut ZoneState,
-        eligibility: Vec<crate::music_player::types::DeviceEligibilityResult>,
+        mut eligibility: Vec<crate::music_player::types::DeviceEligibilityResult>,
     ) {
+        // Device eligibility describes the session, not ownership of the old
+        // execution. Use the same exclusion and release wake as explicit Play.
+        let blocked = Self::precise_cleanup_conflicts(state, &state.device_ids);
+        for output in &mut eligibility {
+            output.eligible &= !blocked.contains(&output.device_id);
+        }
+        state.precise_cleanup_reassessment.extend(blocked);
         Self::apply_sync_eligibility_with_policy(state, eligibility, SyncRefreshPolicy::Runtime);
     }
 
@@ -776,19 +806,23 @@ impl Zone {
             .into_iter()
             .map(|result| (result.device_id.clone(), result))
             .collect();
+        state.output_routes.headphones_disconnected.clear();
         for device_id in state.device_ids.clone() {
             let Some(result) = eligibility_by_device.get(&device_id) else {
-                excluded_devices.push(ExcludedDeviceInfo {
-                    device_id,
-                    reason: ExclusionReason::Unavailable,
-                });
+                excluded_devices.push(ExcludedDeviceInfo::new(device_id, ExclusionReason::Unavailable));
                 continue;
             };
+            if let Some(version) = result.restricted_route_version {
+                state
+                    .output_routes
+                    .headphones_disconnected
+                    .insert(device_id.clone(), Some(version));
+            }
             let Some(runtime_binding_identity) = result.runtime_binding_identity.clone() else {
-                excluded_devices.push(ExcludedDeviceInfo {
+                excluded_devices.push(ExcludedDeviceInfo::new(
                     device_id,
-                    reason: Self::exclusion_reason_without_runtime_binding(result),
-                });
+                    Self::exclusion_reason_without_runtime_binding(result),
+                ));
                 continue;
             };
             let previous_exclusion = previous_excluded_devices
@@ -800,10 +834,7 @@ impl Zone {
                 && result.eligible
                 && !state.active_devices.contains_key(&device_id)
             {
-                excluded_devices.push(ExcludedDeviceInfo {
-                    device_id,
-                    reason: ExclusionReason::Unavailable,
-                });
+                excluded_devices.push(ExcludedDeviceInfo::new(device_id, ExclusionReason::Unavailable));
                 continue;
             }
 
@@ -844,7 +875,7 @@ impl Zone {
             }
 
             let reason = result.exclusion_reason.unwrap_or(ExclusionReason::Unavailable);
-            excluded_devices.push(ExcludedDeviceInfo { device_id, reason });
+            excluded_devices.push(ExcludedDeviceInfo::new(device_id, reason));
         }
 
         state.participants = participants;
@@ -942,15 +973,20 @@ impl Zone {
             {
                 continue;
             }
-            let path = path.get_or_insert_with(|| AudioPath {
-                execution_id: *execution_id,
-                source_id: *source_id,
-                source: state.source_preparation.source_format.clone(),
-                mixing: state.audio_inputs.mixing(),
-                supply: *actual_supply,
-                rate_hz: transport.sample_rate_hz,
-                channels: transport.channels,
-                outputs: Vec::with_capacity(participants.len()),
+            let path = path.get_or_insert_with(|| {
+                let track = state.track_for(*source_id);
+                AudioPath {
+                    execution_id: *execution_id,
+                    source_id: *source_id,
+                    source: track.and_then(|track| track.source_format.clone()),
+                    source_endpoint_id: track.and_then(|_| state.file_provider()),
+                    decoded_rate_hz: track.map(|track| track.sample_rate).filter(|rate| *rate > 0),
+                    mixing: state.audio_inputs.mixing(),
+                    supply: *actual_supply,
+                    rate_hz: transport.sample_rate_hz,
+                    channels: transport.channels,
+                    outputs: Vec::with_capacity(participants.len()),
+                }
             });
             path.outputs.push(AudioPathOutput {
                 device_id: id.clone(),
@@ -960,34 +996,52 @@ impl Zone {
         path.map(Box::new)
     }
 
-    pub(super) fn build_zone_sync_snapshot(state: &ZoneState) -> ZoneSyncSnapshot {
-        // A fenced member no longer participates even while its exact cleanup
-        // is still pending. This is a snapshot projection, not an execution edit.
-        let has_fenced_members = state
-            .device_ids
-            .iter()
-            .any(|id| state.zone_audio_hub.participant_is_fenced(id));
-        // Eligibility remains state.participants. A committed execution owns
-        // admitted membership; pending/failed additions are unavailable in this
-        // public projection without reducing their independent capability.
-        let committed = (true).then(|| state.zone_audio_hub.committed_execution()).flatten();
-        let participants: Vec<_> = committed
+    /// The same members drive both the public roster and last-output decisions.
+    /// Eligibility is the fallback only until an execution owns the roster.
+    pub(super) fn participating_outputs(state: &ZoneState) -> impl Iterator<Item = &DeviceId> {
+        let committed = state.zone_audio_hub.committed_execution();
+        committed
             .map_or(state.participants.as_slice(), |execution| {
                 execution.participants.as_slice()
             })
             .iter()
-            .filter(|id| {
+            .filter(move |id| {
                 (committed.is_none() || state.device_ids.contains(id))
-                    && (!has_fenced_members || !state.zone_audio_hub.participant_is_fenced(id))
+                    && !state.zone_audio_hub.participant_is_fenced(id)
             })
+    }
+
+    pub(super) fn build_zone_sync_snapshot(state: &ZoneState) -> ZoneSyncSnapshot {
+        let has_fenced_members = state
+            .device_ids
+            .iter()
+            .any(|id| state.zone_audio_hub.participant_is_fenced(id));
+        let committed = state.zone_audio_hub.committed_execution().is_some();
+        let protected = &state.output_routes.headphones_disconnected;
+        // An idle eligibility roster can include a protected output. Never
+        // change admission or the committed execution based on a display fact.
+        let participants: Vec<_> = Self::participating_outputs(state)
+            .filter(|id| committed || !protected.contains_key(*id))
             .cloned()
             .collect();
-        let excluded_devices = if committed.is_some() || has_fenced_members {
+        let mut excluded_devices = if committed || has_fenced_members || !protected.is_empty() {
             Self::merge_excluded_devices(state, &participants)
         } else {
             state.excluded_devices.clone()
         };
-        let sync_state = if (has_fenced_members || (committed.is_some() && !excluded_devices.is_empty()))
+        for device in &mut excluded_devices {
+            device.resume_version = protected.get(&device.device_id).copied().flatten();
+            device.feedback = if protected.contains_key(&device.device_id)
+                && matches!(
+                    device.reason,
+                    ExclusionReason::Unavailable | ExclusionReason::RuntimeRouteChanged
+                ) {
+                Some(OutputFeedback::HeadphonesDisconnected)
+            } else {
+                Self::member_admission_feedback(state, &device.device_id)
+            };
+        }
+        let sync_state = if (has_fenced_members || (committed && !excluded_devices.is_empty()))
             && state.sync_state == ZoneSyncState::Locked
         {
             ZoneSyncState::Degraded
@@ -1048,9 +1102,8 @@ mod tests {
     fn missing_runtime_binding_preserves_device_manager_exclusion_reason() {
         let result = DeviceEligibilityResult {
             device_id: "physical-output".to_string(),
-            eligible: false,
             exclusion_reason: Some(ExclusionReason::CapabilityMismatch),
-            runtime_binding_identity: None,
+            ..Default::default()
         };
 
         assert_eq!(

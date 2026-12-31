@@ -28,13 +28,25 @@ pub(super) fn copy_selected<T>(
     outcome
 }
 
-pub(super) fn copy_file(source: &Path, name: &Path, directory: &Path) -> Result<PathBuf> {
+#[derive(Clone, Copy)]
+pub(super) enum Destination {
+    Library,
+    OpenedDocument,
+}
+
+pub(super) fn copy_file(source: &Path, name: &Path, directory: &Path, mode: Destination) -> Result<PathBuf> {
     let filename = name.file_name().context("Selected file has no filename")?;
     let mut input = File::open(source)?;
     anyhow::ensure!(input.metadata()?.is_file(), "Selected item is not a file");
     std::fs::create_dir_all(directory)?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    std::io::copy(&mut input, temporary.as_file_mut())?;
+    let copied = std::io::copy(&mut input, temporary.as_file_mut())?;
+    if let Destination::OpenedDocument = mode {
+        anyhow::ensure!(copied > 0, "Empty audio document");
+        let destination = directory.join(filename);
+        temporary.persist(&destination)?;
+        return Ok(destination);
+    }
     temporary.as_file().sync_all()?;
     for suffix in 0u32.. {
         let filename = if suffix == 0 {
@@ -72,7 +84,7 @@ mod tests {
         let destination = root.path().join("Music");
         let missing = root.path().join("missing.wav");
         let outcome = copy_selected([&source, &missing, &source], &destination, |path, directory| {
-            copy_file(path, path, directory)
+            copy_file(path, path, directory, Destination::Library)
         });
         assert_eq!(outcome.copied.len(), 2);
         assert_eq!(outcome.failed, 1);
@@ -87,18 +99,31 @@ mod tests {
     }
 
     #[test]
+    fn ios_file_import_opening_a_document_refreshes_one_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("a song.wav");
+        let cache = root.path().join("Caches");
+        let copy = || copy_file(&source, &source, &cache, Destination::OpenedDocument).unwrap();
+        std::fs::write(&source, b"first").unwrap();
+        let opened = copy();
+        std::fs::write(&source, b"second").unwrap();
+        assert_eq!(copy(), opened);
+        assert_eq!(std::fs::read(opened).unwrap(), b"second");
+    }
+
+    #[test]
     fn ios_file_import_cancel_and_failed_selection_leave_no_published_file() {
         let root = tempfile::tempdir().unwrap();
         let destination = root.path().join("Music");
         let cancelled = copy_selected(std::iter::empty::<&Path>(), &destination, |path, directory| {
-            copy_file(path, path, directory)
+            copy_file(path, path, directory, Destination::Library)
         });
         assert!(cancelled.copied.is_empty());
         assert_eq!(cancelled.failed, 0);
         assert!(!destination.exists());
         let missing = root.path().join("missing.wav");
         let failed = copy_selected([missing.as_path()], &destination, |path, directory| {
-            copy_file(path, path, directory)
+            copy_file(path, path, directory, Destination::Library)
         });
         assert!(failed.copied.is_empty());
         assert_eq!(failed.failed, 1);

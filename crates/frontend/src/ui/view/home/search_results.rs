@@ -1,11 +1,22 @@
 //! Search owns fetching and result projection; the page owns input and request identity.
 
 use super::*;
+use crate::ui::view::catalog_header;
 use crate::{
     invoke_sender::InvokeSender,
-    ui::catalog_refresh::{self, CatalogQueryToken, RefreshCatalogView},
+    ui::{
+        catalog_refresh::{
+            self, CatalogCountText, CatalogEmptyState, CatalogQueryToken, CatalogResults, RefreshCatalogView,
+        },
+        view::music::{set_catalog_text, update_category_count},
+        widget::{
+            empty_state::{CatalogEmptyHint, catalog_empty},
+            pooled_card_grid::PooledCardGrid,
+            statistics::{format_duration, statistic},
+        },
+    },
 };
-use ui_widget::design_system::{ButtonKind, labelled_button};
+use ui_widget::design_system::{ButtonKind, labelled_button, set_flex_visible};
 
 enum SearchResultPayload {
     Music(Vec<MusicMeta>),
@@ -229,7 +240,8 @@ async fn query_search_results(
             return;
         }
 
-        let Some(container) = show_search_results(world, snapshot.page_entity, snapshot.endpoint_id.clone()) else {
+        let Some(container) = search_panels::show_results(world, snapshot.page_entity, snapshot.endpoint_id.clone())
+        else {
             return;
         };
         let retained_query = world
@@ -246,9 +258,10 @@ async fn query_search_results(
                     scope = "home_search",
                     action = "load_results",
                     error = ?error,
-                    "home search request failed; showing retry"
+                    retained_query,
+                    "home search request failed"
                 );
-                if background.is_some() || retained_query {
+                if retained_query {
                     return;
                 }
                 if snapshot.endpoint_id.is_some() {
@@ -265,15 +278,7 @@ async fn query_search_results(
             SearchResultPayload::Album(_) | SearchResultPayload::Artist(_) => Vec::new(),
         };
 
-        apply_search_results(
-            world,
-            container,
-            &snapshot,
-            payload,
-            total,
-            has_more,
-            background.is_some() || retained_query,
-        );
+        apply_search_results(world, container, &snapshot, payload, total, has_more, retained_query);
 
         info!(total_count, generation = snapshot.generation, "Search results rendered");
         world.entity_mut(container).insert(CompletedSearch {
@@ -283,6 +288,25 @@ async fn query_search_results(
     });
 
     Ok(cq)
+}
+
+fn clear_search_results(world: &mut World, container: Entity, centered: bool, gap: Val) {
+    let mut container = world.entity_mut(container);
+    container.despawn_children().remove::<MusicListDataSource>();
+    let mut node = container
+        .get_mut::<Node>()
+        .expect("search result container requires Node");
+    node.align_items = if centered {
+        AlignItems::Center
+    } else {
+        AlignItems::Stretch
+    };
+    node.justify_content = if centered {
+        JustifyContent::Center
+    } else {
+        JustifyContent::Start
+    };
+    node.row_gap = gap;
 }
 
 pub(super) fn show_unavailable(world: &mut World, container: Entity, reason: search_catalog::Unavailable) {
@@ -326,15 +350,13 @@ fn show_error(world: &mut World, container: Entity, key: &str, hint: Option<&str
 
 use crate::ui::widget::music_item_menu::SearchMusicList;
 #[derive(Component)]
-struct SearchCardGrid;
+struct DurationGroup;
 #[derive(Component)]
-struct SearchStatistics;
-#[derive(Component)]
-struct SearchResultsBody;
-#[derive(Component)]
-struct SearchEmptyState;
+struct DurationText;
 #[derive(Component)]
 struct SearchWindowNotice;
+#[derive(Component)]
+struct SearchSortControl;
 
 enum SearchRows {
     Music(Vec<MusicMeta>),
@@ -358,14 +380,76 @@ fn search_notice(text: Text) -> impl Bundle {
     )
 }
 
-fn statistics_bundle(icons: &SvgIconsArc, target: SearchTarget, count: usize, duration: u64) -> impl Bundle + use<> {
-    let builder = Statistics::new(icons);
-    match target {
-        SearchTarget::Music => builder.music(count).duration_ms(duration),
-        SearchTarget::Album => builder.album(count),
-        SearchTarget::Artist => builder.artist(count),
-    }
-    .build()
+fn statistics_bundle(icons: &SvgIconsArc, target: SearchTarget) -> impl Bundle + use<> {
+    let (icon, key) = match target {
+        SearchTarget::Music => (icons.music(), "music-index-track-count"),
+        SearchTarget::Album => (icons.disc_3(), "catalog-album-count"),
+        SearchTarget::Artist => (icons.users(), "catalog-artist-count"),
+    };
+    let time = (target == SearchTarget::Music).then(|| icons.clock());
+    (
+        Name::new("statistics"),
+        Node {
+            align_items: AlignItems::Center,
+            flex_wrap: FlexWrap::Wrap,
+            ..default()
+        },
+        Children::spawn(SpawnWith(move |parent: &mut ChildSpawner| {
+            parent.spawn(statistic(icon, CatalogCountText { key, value: 0 }));
+            if let Some(time) = time {
+                parent.spawn((
+                    DurationGroup,
+                    Node {
+                        align_items: AlignItems::Center,
+                        ..default()
+                    },
+                    children![
+                        (
+                            Text::new("·"),
+                            ui_widget::ui_text_font(12.),
+                            ThemeTextColor(tokens::TEXT_MUTED),
+                            Node {
+                                margin: UiRect::horizontal(px(6.)),
+                                ..default()
+                            }
+                        ),
+                        statistic(time, DurationText),
+                    ],
+                ));
+            }
+        })),
+    )
+}
+
+// Discovery can rename or add a source while the same empty results stay mounted.
+pub(super) fn refresh_empty_hint(world: &mut World, page: Entity, container: Entity) {
+    let empty = ui_widget::retained::rows::<CatalogEmptyState>(world, container)
+        .next()
+        .map(|(id, _)| id);
+    let Some(empty) = empty.filter(|&id| world.get::<Node>(id).is_some_and(|node| node.display != Display::None))
+    else {
+        return;
+    };
+    let hint = ui_widget::retained::rows::<CatalogEmptyHint>(world, empty)
+        .next()
+        .map(|(id, _)| id);
+    let (Some(hint), Some(state)) = (hint, world.get::<SearchState>(page)) else {
+        return;
+    };
+    let i18n = world.resource::<crate::i18n::I18n>();
+    let message = if state.discovered_clients.is_empty() {
+        i18n.t("search-empty-local-hint")
+    } else {
+        let source = state
+            .discovered_clients
+            .get(state.active_tab.wrapping_sub(1))
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| i18n.t("search-tab-local"));
+        let mut args = FluentArgs::new();
+        args.set("source", source);
+        i18n.t_args("search-empty-source-hint", &args)
+    };
+    set_catalog_text(world, hint, message);
 }
 
 fn apply_search_results(
@@ -375,10 +459,9 @@ fn apply_search_results(
     payload: SearchResultPayload,
     total: u64,
     has_more: bool,
-    background: bool,
+    retained_query: bool,
 ) {
     let i18n = world.resource::<crate::i18n::I18n>().clone();
-    let icons = world.resource::<ResSvgIcons>().icons.clone();
     let count = payload.len();
     let duration = match &payload {
         SearchResultPayload::Music(items) => items.iter().map(|item| u64::from(item.duration_ms)).sum(),
@@ -386,40 +469,22 @@ fn apply_search_results(
     };
     let rows = match payload {
         SearchResultPayload::Music(items) => SearchRows::Music(items),
-        SearchResultPayload::Album(items) => SearchRows::Cards(
-            items
-                .into_iter()
-                .map(|info| {
-                    let name = if info.album.is_empty() {
-                        i18n.t("library-unknown-album")
-                    } else {
-                        info.album.clone()
-                    };
-                    let artist = if info.album_artist.is_empty() {
-                        i18n.t("library-unknown-artist")
-                    } else {
-                        info.album_artist.clone()
-                    };
-                    let artist = super::super::music::release_subtitle(&artist, &info.version);
-                    CardItem::Album(AlbumCardItem {
-                        catalog: Some(lianyin_share::structs::query::CatalogObjectRef {
-                            object_id: info.object_id.clone(),
-                            scope: info.scope.clone(),
-                        }),
-                        name,
-                        artist,
-                        album_name: info.album,
-                        album_artist: info.album_artist,
-                        song_count: info.track_count as usize,
-                        cover_hash: if info.album_cover_hash.is_empty() {
-                            info.cover_hash
-                        } else {
-                            info.album_cover_hash
-                        },
+        SearchResultPayload::Album(items) => {
+            let unknown_album = i18n.t("library-unknown-album");
+            let unknown_artist = i18n.t("library-unknown-artist");
+            SearchRows::Cards(
+                items
+                    .into_iter()
+                    .map(|info| {
+                        CardItem::Album(super::super::albums::album_card_item(
+                            info,
+                            &unknown_album,
+                            &unknown_artist,
+                        ))
                     })
-                })
-                .collect(),
-        ),
+                    .collect(),
+            )
+        }
         SearchResultPayload::Artist(items) => {
             let unknown = i18n.t("library-unknown-artist");
             SearchRows::Cards(
@@ -432,16 +497,23 @@ fn apply_search_results(
     };
     let missing_remote_identity =
         matches!(&rows, SearchRows::Cards(items) if items.iter().any(CardItem::remote_detail_unavailable));
-    let descendants = catalog_refresh::descendants(world, container);
-    let mounted = background
-        .then(|| {
-            descendants.iter().copied().find(|entity| match &rows {
-                SearchRows::Music(_) => world.get::<SearchMusicList>(*entity).is_some(),
-                SearchRows::Cards(_) => world.get::<SearchCardGrid>(*entity).is_some(),
-            })
-        })
-        .flatten();
+    let mut parts = if world
+        .get::<CompletedSearch>(container)
+        .is_some_and(|previous| previous.query.target == snapshot.target)
+    {
+        catalog_refresh::layout_nodes(world, container)
+    } else {
+        Vec::new()
+    };
+    let mounted = parts.iter().copied().find(|&entity| match &rows {
+        SearchRows::Music(_) => world.get::<SearchMusicList>(entity).is_some(),
+        SearchRows::Cards(_) => world.get::<PooledCardGrid>(entity).is_some(),
+    });
     if let Some(mounted) = mounted {
+        if !retained_query {
+            catalog_refresh::reset_scroll_viewport(world, mounted);
+            SearchMusicList::clear_feedback(world, mounted);
+        }
         match rows {
             SearchRows::Music(items) => crate::ui::widget::pooled_music_list::replace_music_list_source(
                 world,
@@ -450,41 +522,11 @@ fn apply_search_results(
             ),
             SearchRows::Cards(items) => crate::ui::widget::pooled_card_grid::replace_card_items(world, mounted, items),
         }
-        for entity in descendants {
-            if world.get::<SearchStatistics>(entity).is_some() {
-                world.entity_mut(entity).despawn_children().insert(statistics_bundle(
-                    &icons,
-                    snapshot.target,
-                    count,
-                    duration,
-                ));
-            }
-        }
     } else {
+        let icons = world.resource::<ResSvgIcons>().icons.clone();
         clear_search_results(world, container, false, Val::ZERO);
-        let empty = (
-            SearchEmptyState,
-            bevy::ui::Node {
-                flex_direction: bevy::ui::FlexDirection::Column,
-                flex_grow: 1.0,
-                flex_shrink: 1.0,
-                flex_basis: bevy::ui::Val::Percent(0.0),
-                align_items: bevy::ui::AlignItems::Center,
-                justify_content: bevy::ui::JustifyContent::Center,
-                padding: bevy::ui::UiRect::vertical(bevy::ui::Val::Px(48.0)),
-                ..Default::default()
-            },
-            children![(
-                Text::new(i18n.t("search-no-results")),
-                bevy::text::TextFont {
-                    font_size: bevy::text::FontSize::Px(14.0),
-                    ..Default::default()
-                },
-                ThemeTextColor(tokens::TEXT_MUTED)
-            )],
-        );
         let stats = (
-            SearchResultsBody,
+            CatalogResults,
             bevy_flair::prelude::ClassList::new("home-search-width home-search-inset"),
             (bevy::ui::Node {
                 align_items: bevy::ui::AlignItems::Center,
@@ -495,10 +537,7 @@ fn apply_search_results(
                 ..Default::default()
             },),
             children![
-                (
-                    SearchStatistics,
-                    statistics_bundle(&icons, snapshot.target, count, duration)
-                ),
+                statistics_bundle(&icons, snapshot.target),
                 (bevy::ui::Node {
                     flex_grow: 1.0,
                     flex_shrink: 1.0,
@@ -506,21 +545,10 @@ fn apply_search_results(
                     ..Default::default()
                 },),
                 (
-                    Node {
-                        display: if snapshot.target == SearchTarget::Music
-                            && snapshot.match_mode != SearchMatchMode::Exact
-                        {
-                            Display::None
-                        } else {
-                            Display::Flex
-                        },
-                        ..default()
-                    },
-                    children![(
-                        ui_widget::design_system::icon_button_root(i18n.t("sort-dialog-title"), ButtonKind::Ghost),
-                        children![ui_widget::design_system::button_icon(icons.sort())],
-                        observe(on_home_search_sort_button_activate),
-                    )],
+                    SearchSortControl,
+                    Name::new("search-result-sort"),
+                    catalog_header::sort(&i18n, &icons),
+                    observe(on_home_search_sort_button_activate),
                 ),
             ],
         );
@@ -532,7 +560,10 @@ fn apply_search_results(
                     search_notice(Text::new(i18n.t("search-remote-detail-unavailable"))),
                 ));
             }
-            parent.spawn(empty);
+            parent.spawn((
+                CatalogEmptyState,
+                catalog_empty(i18n.t("search-no-results"), String::new()),
+            ));
             parent.spawn(stats);
         });
         match rows {
@@ -573,7 +604,7 @@ fn apply_search_results(
                     Children::spawn(Spawn(inner)),
                 );
                 world.entity_mut(container).with_child((
-                    SearchResultsBody,
+                    CatalogResults,
                     ui_widget::scroll_viewport_frame(),
                     Children::spawn(SpawnWith(move |builder: &mut bevy::ecs::hierarchy::ChildSpawner| {
                         let list = builder.spawn(list).id();
@@ -582,77 +613,26 @@ fn apply_search_results(
                 ));
             }
             SearchRows::Cards(items) => {
-                let dims = crate::ui::widget::pooled_card_grid::card_dimensions(
-                    world.resource::<crate::ui::viewport::ViewportSize>(),
-                );
-                let columns = calculate_columns(800.0, &dims);
-                let range = initial_card_visible_range(count, columns, &dims);
-                let pooled = items
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| range.contains(index))
-                    .map(|(index, item)| {
-                        (
-                            create_pooled_card(index, item, columns, &dims, &icons, &i18n),
-                            PooledCardClickPolicy {
-                                disabled: item.remote_detail_unavailable(),
-                            },
-                        )
-                    })
-                    .collect::<Vec<_>>();
-
-                let height = card_grid_content_height(count, columns, &dims);
-                let (name, inner_name) = if snapshot.target == SearchTarget::Album {
-                    ("search_album_grid", "search_album_grid_inner")
+                let name = if snapshot.target == SearchTarget::Album {
+                    "search_album_grid"
                 } else {
-                    ("search_artist_grid", "search_artist_grid_inner")
+                    "search_artist_grid"
                 };
-                let inner = (
-                    Name::new(inner_name),
-                    PooledCardGridInner,
+                let grid = (
+                    Name::new(name),
+                    PooledCardGrid::catalog(items, format!("{name}_inner")),
+                    bevy_flair::prelude::ClassList::new("home-search-inset"),
                     Node {
-                        position_type: PositionType::Relative,
-                        width: Val::Percent(100.0),
-                        height: Val::Px(height),
-                        min_height: Val::Px(height),
-                        flex_shrink: 0.0,
+                        flex_direction: FlexDirection::Column,
+                        flex_grow: 1.0,
+                        flex_basis: Val::ZERO,
+                        min_height: Val::ZERO,
+                        overflow: Overflow::scroll_y(),
                         ..default()
                     },
-                    Children::spawn(SpawnIter(pooled.into_iter())),
-                );
-                let grid = (
-                    SearchCardGrid,
-                    LocalCardItems::new(items),
-                    Name::new(name),
-                    PooledCardGridBundle::new(count, columns, dims),
-                    PooledCardClickPolicy { disabled: false },
-                    (
-                        bevy::ui::Node {
-                            flex_direction: bevy::ui::FlexDirection::Column,
-                            flex_grow: 1.0,
-                            flex_shrink: 1.0,
-                            flex_basis: bevy::ui::Val::Percent(0.0),
-                            padding: bevy::ui::UiRect::horizontal(bevy::ui::Val::Px(12.0)),
-                            overflow: bevy::ui::Overflow {
-                                x: bevy::ui::OverflowAxis::Hidden,
-                                y: bevy::ui::OverflowAxis::Scroll,
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        },
-                        crate::ui::viewport::WidthLayout(|node, viewport| {
-                            let inset = if viewport >= crate::ui::viewport::ViewportSize::Medium {
-                                24.
-                            } else {
-                                12.
-                            };
-                            node.padding = UiRect::horizontal(px(inset));
-                        }),
-                    ),
-                    Children::spawn(Spawn(inner)),
                 );
                 world.entity_mut(container).with_child((
-                    SearchResultsBody,
+                    CatalogResults,
                     ui_widget::scroll_viewport_frame(),
                     Children::spawn(SpawnWith(move |builder: &mut bevy::ecs::hierarchy::ChildSpawner| {
                         let grid = builder.spawn(grid).id();
@@ -661,21 +641,28 @@ fn apply_search_results(
                 ));
             }
         }
+        parts = catalog_refresh::layout_nodes(world, container);
     }
-    for entity in catalog_refresh::descendants(world, container) {
-        let display = if world.get::<SearchEmptyState>(entity).is_some() {
-            Some(if count == 0 { Display::Flex } else { Display::None })
-        } else if world.get::<SearchResultsBody>(entity).is_some() {
-            Some(if count == 0 { Display::None } else { Display::Flex })
+    catalog_refresh::show_empty_state(world, &parts, count == 0);
+    if count == 0 {
+        refresh_empty_hint(world, snapshot.page_entity, container);
+    } else {
+        update_category_count(world, &parts, count);
+    }
+    for entity in parts {
+        if world.get::<SearchSortControl>(entity).is_some() {
+            let sortable = snapshot.target != SearchTarget::Music || snapshot.match_mode == SearchMatchMode::Exact;
+            ui_widget::focus::set_flex(world, entity, count > 0 && sortable, container);
+        } else if world.get::<DurationGroup>(entity).is_some() {
+            set_flex_visible(world, entity, duration != 0);
+        } else if duration != 0 && world.get::<DurationText>(entity).is_some() {
+            set_catalog_text(world, entity, format_duration(duration));
         } else if world.get::<RemoteSearchDetailNotice>(entity).is_some() {
-            Some(if missing_remote_identity {
-                Display::Flex
-            } else {
-                Display::None
-            })
+            set_flex_visible(world, entity, missing_remote_identity);
         } else if world.get::<SearchWindowNotice>(entity).is_some() {
-            let truncated = has_more || total > count as u64;
-            if let Some(mut text) = world.get_mut::<Text>(entity) {
+            let truncated = count > 0 && (has_more || total > count as u64);
+            set_flex_visible(world, entity, truncated);
+            if truncated {
                 let mut args = FluentArgs::new();
                 args.set("shown", count as i64);
                 args.set("total", total as i64);
@@ -684,17 +671,8 @@ fn apply_search_results(
                 } else {
                     "search-results-truncated"
                 };
-                text.0 = i18n.t_args(key, &args);
+                set_catalog_text(world, entity, i18n.t_args(key, &args));
             }
-            Some(if truncated { Display::Flex } else { Display::None })
-        } else {
-            None
-        };
-        if let Some(display) = display
-            && let Some(mut node) = world.get_mut::<Node>(entity)
-            && node.display != display
-        {
-            node.display = display;
         }
     }
 }

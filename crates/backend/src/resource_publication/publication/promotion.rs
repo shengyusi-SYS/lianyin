@@ -40,10 +40,7 @@ pub(crate) fn save_to_library(
             selection,
         } => (original_id, content_key, selection),
     };
-    let target = db
-        .find_default_library()?
-        .and_then(super::super::retention::MainLibrary::active)
-        .context("main library unavailable")?;
+    let target = MainLibrary::current(db)?.context("main library unavailable")?;
     for candidate in placement::copies_for_destination(db, &key, Some(&target.id))? {
         let (ResourceLocator::LocalFile { path }, Some(observation)) = (candidate.locator, candidate.observation)
         else {
@@ -76,10 +73,7 @@ pub(crate) fn save_cached_file(
     selected: ResourceObservation,
     original: &MusicId,
 ) -> Result<()> {
-    let target = db
-        .find_default_library()?
-        .and_then(super::super::retention::MainLibrary::active)
-        .context("main library unavailable")?;
+    let target = MainLibrary::current(db)?.context("main library unavailable")?;
     promote(
         db,
         key,

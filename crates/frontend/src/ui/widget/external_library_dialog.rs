@@ -2,7 +2,7 @@
 use crate::{
     i18n::I18n,
     plugin::{AsyncTask, svg_icon::ResSvgIcons},
-    ui::{layout::OrdinarySkinScope, popup::PopupLayer},
+    ui::popup::PopupLayer,
 };
 use bevy::{
     a11y::AccessibilityNode,
@@ -22,6 +22,7 @@ use ui_widget::{
     design_system::{self as ds, ButtonKind},
 };
 
+mod cue;
 mod sources;
 pub(super) use sources::{SourceChooserOpener, SourceFocus, resume};
 
@@ -114,8 +115,7 @@ fn open(
             "external-source-form",
             request.opener,
             (title, None),
-            i18n.t("close"),
-            close_icon,
+            auth.then(|| (i18n.t("close"), close_icon)),
         ) else {
             return;
         };
@@ -130,14 +130,11 @@ fn open(
                 "dialog ly-standard-dialog ordinary-external-form password-form",
             ));
         }
-        world.entity_mut(shell.body).insert((
-            Name::new("external_source_body"),
-            ClassList::new("ly-dialog-body ly-standard-dialog-body ordinary-external-form-body"),
-        ));
-        world.entity_mut(shell.footer).insert((
-            Name::new("external_source_footer"),
-            ClassList::new("ly-dialog-footer ly-standard-dialog-footer"),
-        ));
+        crate::ui::popup::dialog_slot(world, shell.body, "ordinary-external-form-body")
+            .insert(Name::new("external_source_body"));
+        world
+            .entity_mut(shell.footer)
+            .insert(Name::new("external_source_footer"));
 
         let owner = world
             .spawn((
@@ -159,16 +156,23 @@ fn open(
                     continue;
                 }
                 let props = match field {
-                    Field::Name => super::user_text_input::required_name(),
+                    Field::Name => ui_widget::TextInputProps {
+                        placeholder: i18n.t("external-source-name-hint"),
+                        ..super::user_text_input::required_name()
+                    },
                     Field::Url => ui_widget::TextInputProps {
-                        placeholder: "https://example.com".into(),
+                        placeholder: "https://music.example.com".into(),
                         ..super::user_text_input::external_source_url()
                     },
-                    Field::Password => ui_widget::TextInputProps {
-                        masked: true,
+                    Field::Username | Field::Password => ui_widget::TextInputProps {
+                        placeholder: if auth {
+                            String::new()
+                        } else {
+                            i18n.t("external-source-optional")
+                        },
+                        masked: field == Field::Password,
                         ..default()
                     },
-                    Field::Username => ui_widget::TextInputProps::default(),
                 };
                 let label = i18n.t(key);
                 let mut accessible = accesskit::Node::new(if field == Field::Password {
@@ -233,7 +237,7 @@ fn open(
         if !auth {
             world.spawn((
                 ChildOf(buttons),
-                ds::labelled_button(i18n.t("cancel"), ButtonKind::Ghost, None),
+                ds::labelled_button(i18n.t("library-detail-back"), ButtonKind::Ghost, None),
                 observe(|event: On<TapActivate>, mut commands: Commands| {
                     commands.trigger(RequestClose { source: event.entity });
                 }),
@@ -283,69 +287,36 @@ pub(crate) fn mount_source_dialog(
     id: &'static str,
     opener: Entity,
     heading: (String, Option<String>),
-    close_label: String,
-    close_icon: bevy_resvg::prelude::UiSvg,
+    close: Option<(String, bevy_resvg::prelude::UiSvg)>,
 ) -> Option<(Entity, Entity, ds::DialogShell)> {
     if !world.entities().contains(popup) {
         return None;
     }
     let (title, description) = heading;
     let heading = title.clone();
-    let focus_close = (!matches!(id, "external-source-form" | "external-source-chooser"))
-        .then(|| bsn! { template(|_| Ok(AutoFocus)) });
+    let close = close.map(|(label, icon)| bsn! { @ds::modal_close_button(label, icon) });
     let description = description.map(|text| bsn! { Text(text) ClassList::new("ordinary-source-description") });
-    let root = match world.spawn_scene(ds::modal(
-        id.into(),
+    let ds::MountedDialog {
+        root,
+        panel,
+        slots: shell,
+    } = crate::ui::popup::mount_standard_dialog(
+        world,
+        popup,
         opener,
+        id,
+        title,
+        "ordinary-external-form",
         bsn_list! {
-            @ds::dialog_shell(bsn_list! {
-                Node::default() ClassList::new("ordinary-source-heading") Children [
-                    Text(heading) ClassList::new("ly-dialog-title")
-                    --
-                    {description}
-                ]
+            Node::default() ClassList::new("ordinary-source-heading") Children [
+                Text(heading) ClassList::new("ly-dialog-title")
                 --
-                @ds::icon_button(close_label, bsn_list!{ @ds::svg_icon(close_icon) ClassList::new("button-icon") }, ButtonKind::Ghost)
-                    Name::new("external_source_close")
-                    @{focus_close}
-                    on(|event: On<TapActivate>, mut commands: Commands| {
-                        commands.trigger(RequestClose { source: event.entity });
-                    })
-            }, (), ())
+                {description}
+            ]
+            --
+            {close}
         },
-    )) {
-        Ok(entity) => entity.id(),
-        Err(error) => {
-            tracing::error!(?error, id, "could not mount external library dialog");
-            return None;
-        }
-    };
-    let panel = world.get::<ds::ModalParts>(root).expect("modal panel").dialog;
-    let shell = world
-        .get::<Children>(panel)
-        .and_then(|children| children.iter().find_map(|child| world.get::<ds::DialogShell>(child)))
-        .cloned()
-        .expect("external source dialog shell");
-    world
-        .entity_mut(panel)
-        .insert(ClassList::new("dialog ly-standard-dialog ordinary-external-form"));
-    if let Some(mut accessible) = world.get_mut::<AccessibilityNode>(panel) {
-        accessible.set_label(title);
-    }
-    world
-        .entity_mut(shell.header)
-        .insert(ClassList::new("ly-dialog-header ly-standard-dialog-header"));
-    world
-        .entity_mut(shell.body)
-        .insert(ClassList::new("ly-dialog-body ly-standard-dialog-body"));
-    world
-        .entity_mut(shell.footer)
-        .insert(ClassList::new("ly-dialog-footer ly-standard-dialog-footer"));
-    world.entity_mut(root).insert((
-        ChildOf(popup),
-        OrdinarySkinScope,
-        ClassList::new("barrier ly-standard-dialog-overlay"),
-    ));
+    )?;
     Some((root, panel, shell))
 }
 
@@ -723,6 +694,67 @@ mod tests {
         app.world_mut().spawn(PopupLayer);
         app
     }
+
+    // T2: one async publication outlives the chooser and replaces only its own progress.
+    #[tokio::test]
+    async fn cue_progress_becomes_an_actionable_result_even_when_scan_is_busy() {
+        use super::super::folder_browser::{BrowserSelected, PathBrowserPurpose};
+        use lianyin_share::structs::invoke::{ImportCueReturn, LibraryInitialScan};
+        use ui_widget::controls::toast::ToastContainer;
+
+        let mut app = app();
+        let world = app.world_mut();
+        let container = world.spawn(ToastContainer).id();
+        let opener = world.spawn_empty().id();
+        world.trigger(BrowserSelected::File {
+            purpose: PathBrowserPurpose::ImportCue { opener },
+            path: "/music/disc.cue".into(),
+        });
+        world.flush();
+        let progress = world.get::<Children>(container).unwrap()[0];
+        world.despawn(opener);
+        let task = world.resource_mut::<Tasks>().0.pop().unwrap();
+        let (ivk_tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (result, ()) = tokio::join!(task.0.unwrap()(crate::invoke_sender::InvokeSender { ivk_tx }), async {
+            let Some(Ivk::ImportCue(reply, _)) = rx.recv().await else {
+                panic!("expected import")
+            };
+            reply
+                .send(Ok(ImportCueReturn::Published {
+                    library_id: "main".into(),
+                    reused: false,
+                    initial_scan: LibraryInitialScan::AlreadyRunning,
+                }))
+                .unwrap();
+        });
+        result.unwrap().apply(world);
+        world.flush();
+        assert!(!world.entities().contains(progress));
+        assert!(
+            world
+                .query::<&Text>()
+                .iter(world)
+                .any(|t| t.0 == "Tracks saved. The main library is already scanning.")
+        );
+        let entity = button_with_text(world, "Manage library");
+        world.trigger(TapActivate { entity });
+        world.flush();
+        assert!(world.query::<&Text>().iter(world).any(|t| t.0 == "Main library"));
+        app.update();
+        let mut read = app.world_mut().resource_mut::<Tasks>().0.pop().unwrap();
+        let (ivk_tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (_, ()) = tokio::join!(
+            read.0.take().unwrap()(crate::invoke_sender::InvokeSender { ivk_tx }),
+            async {
+                let Some(Ivk::GetLibrary(reply, request)) = rx.recv().await else {
+                    panic!("expected a library lookup, not another import or scan");
+                };
+                assert_eq!(request.ids, Some(vec!["main".to_owned()]));
+                reply.send(Ok(vec![])).unwrap();
+            }
+        );
+    }
+
     fn field(world: &mut World, field: Field, text: &str) {
         let id = world
             .query::<(Entity, &FormField)>()

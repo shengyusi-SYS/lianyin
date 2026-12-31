@@ -27,8 +27,9 @@ use lianyin_share::structs::{
     },
 };
 use ui_widget::{
-    controls::toast::{ShowToast, ToastContainer, ToastLevel, toast_item_bundle},
-    design_system::{ButtonKind, button_icon, labelled_button},
+    controls::toast::{ShowToast, ToastContainer, ToastLevel, dismiss_on_activate, toast_with_action},
+    design_system::{self as ds, ButtonKind, button_icon, labelled_button},
+    focus,
 };
 use uuid::Uuid;
 
@@ -55,7 +56,7 @@ impl Plugin for AssistedActivationPlugin {
             .add_systems(Startup, initialize)
             .add_systems(
                 Update,
-                (sync_entries, sync_request_actions, sync_request_rows, render_cards)
+                (sync_entries, sync_request_rows, render_cards, sync_request_actions)
                     .chain()
                     .run_if(needs_sync),
             )
@@ -195,23 +196,35 @@ pub(crate) struct AssistedActivationDeviceRow(pub String);
 
 fn sync_request_rows(
     state: Res<AssistedUi>,
-    mut rows: Query<(Entity, &AssistedActivationDeviceRow, &Node, &ChildOf)>,
+    rows: Query<(Entity, &AssistedActivationDeviceRow, &Node)>,
     mut commands: Commands,
 ) {
     let matching = state.view.outgoing.as_ref().filter(|op| !terminal(op.phase));
-    for (entity, device, node, parent) in &mut rows {
-        let display = if matching.is_some_and(|op| op.endpoint_id == device.0) {
-            Display::None
-        } else {
-            Display::Flex
-        };
-        if display != node.display {
-            let fallback = parent.parent();
-            commands.queue(move |world: &mut World| {
-                ui_widget::focus::set_display(world, entity, display, fallback);
-            });
-        }
+    for (entity, device, node) in &rows {
+        let visible = matching.is_none_or(|op| op.endpoint_id != device.0);
+        sync_visibility(&mut commands, entity, node, visible);
     }
+}
+
+fn sync_visibility(commands: &mut Commands, entity: Entity, node: &Node, visible: bool) {
+    if (node.display != Display::None) != visible {
+        commands.queue(move |world: &mut World| {
+            let parent = world.get::<ChildOf>(entity).map_or(entity, ChildOf::parent);
+            focus::set_flex(world, entity, visible, parent);
+        });
+    }
+}
+
+fn sync_busy(commands: &mut Commands, entity: Entity, busy: bool, disabled: bool) {
+    if busy != disabled {
+        commands.queue(move |world: &mut World| ds::set_disabled(world, entity, busy));
+    }
+}
+
+fn sync_pending_card(world: &mut World, entity: Entity, visible: bool) {
+    let parent = world.get::<ChildOf>(entity).map_or(entity, ChildOf::parent);
+    focus::set_flex(world, entity, visible, parent);
+    crate::ui::view::settings::sync_pending_section(world, parent);
 }
 
 pub(crate) fn request_button(endpoint_id: String, eligible: bool, i18n: &I18n) -> impl Bundle + use<> {
@@ -250,10 +263,7 @@ pub(crate) fn result_notice(
 fn request_notice(area: RequestNoticeArea, i18n: &I18n, icons: &crate::plugin::svg_icon::SvgIconsArc) -> impl Bundle {
     (
         area,
-        Node {
-            display: Display::None,
-            ..default()
-        },
+        focus::flex_node(Node::default(), false),
         ClassList::new("assisted-request-card"),
         children![
             (
@@ -294,20 +304,24 @@ fn request_notice(area: RequestNoticeArea, i18n: &I18n, icons: &crate::plugin::s
 
 fn sync_request_actions(
     state: Res<AssistedUi>,
+    helper_actions: Query<(Entity, Has<InteractionDisabled>), With<HelperAction>>,
     i18n: Res<I18n>,
     mut buttons: Query<(
         Entity,
         &ChildOf,
         &Children,
         &mut RequestNoticeButton,
-        &mut Node,
+        &Node,
         Has<InteractionDisabled>,
     )>,
     areas: Query<&RequestNoticeArea>,
     mut labels: Query<&mut Text>,
     mut commands: Commands,
 ) {
-    for (entity, parent, children, mut button, mut node, disabled) in &mut buttons {
+    for (entity, disabled) in &helper_actions {
+        sync_busy(&mut commands, entity, state.helper_pending.is_some(), disabled);
+    }
+    for (entity, parent, children, mut button, node, disabled) in &mut buttons {
         let current = areas
             .get(parent.parent())
             .ok()
@@ -336,24 +350,11 @@ fn sync_request_actions(
             }
             button.0 = current;
         }
-        let display = if button.0.is_some() {
-            Display::Flex
-        } else {
-            Display::None
-        };
-        if node.display != display {
-            node.display = display;
-        }
+        sync_visibility(&mut commands, entity, node, button.0.is_some());
         let busy = state.cancel_pending.is_some()
             || state.start_pending
             || matches!(button.0, Some(NoticeAction::Retry(_))) && state.view.local_activation_in_progress;
-        if busy != disabled {
-            if busy {
-                commands.entity(entity).insert(InteractionDisabled);
-            } else {
-                commands.entity(entity).remove::<InteractionDisabled>();
-            }
-        }
+        sync_busy(&mut commands, entity, busy, disabled);
     }
 }
 
@@ -428,7 +429,7 @@ fn sync_entries(
     state: Res<AssistedUi>,
     i18n: Res<I18n>,
     mut commands: Commands,
-    mut buttons: Query<(Entity, &RequestButton, &mut Node, Has<InteractionDisabled>)>,
+    buttons: Query<(Entity, &RequestButton, &Node, Has<InteractionDisabled>)>,
     copy_parent: Query<&ChildOf>,
     mut notices: Query<(&ChildOf, &RequestNoticeText, &mut Text, &mut Node), Without<RequestButton>>,
     areas: Query<(Entity, &RequestNoticeArea, &Node), (Without<RequestButton>, Without<RequestNoticeText>)>,
@@ -436,45 +437,28 @@ fn sync_entries(
     let access = state.authorization.as_ref().map(|view| view.access);
     let busy = state.start_pending || state.cancel_pending.is_some() || state.view.local_activation_in_progress;
     for (entity, area, node) in &areas {
-        let display = if area.display_operation(&state).is_some() {
-            Display::Flex
-        } else {
-            Display::None
-        };
+        let show = area.display_operation(&state).is_some();
         // A failed request can retain its notice for retry while releasing local activation.
-        if node.display != display
-            || (display == Display::Flex && state.is_changed() && matches!(area, RequestNoticeArea::Connection))
+        if (node.display != Display::None) != show
+            || (show && state.is_changed() && matches!(area, RequestNoticeArea::Connection))
         {
-            commands.queue(move |world: &mut World| {
-                if let Some(parent) = world.get::<ChildOf>(entity).map(ChildOf::parent) {
-                    ui_widget::focus::set_display(world, entity, display, parent);
-                    crate::ui::view::settings::sync_pending_section(world, parent);
-                }
-            });
+            commands.queue(move |world: &mut World| sync_pending_card(world, entity, show));
         }
     }
 
-    for (entity, button, mut node, disabled) in &mut buttons {
+    for (entity, button, node, disabled) in &buttons {
         let already_requested = state
             .view
             .outgoing
             .as_ref()
             .is_some_and(|op| op.endpoint_id == button.endpoint_id && (!terminal(op.phase) || retryable(op)));
-        let display = if entry_available(access, button.eligible) && !already_requested {
-            Display::Flex
-        } else {
-            Display::None
-        };
-        if node.display != display {
-            node.display = display;
-        }
-        if busy != disabled {
-            if busy {
-                commands.entity(entity).insert(InteractionDisabled);
-            } else {
-                commands.entity(entity).remove::<InteractionDisabled>();
-            }
-        }
+        sync_visibility(
+            &mut commands,
+            entity,
+            node,
+            entry_available(access, button.eligible) && !already_requested,
+        );
+        sync_busy(&mut commands, entity, busy, disabled);
     }
 
     for (parent, part, mut text, mut node) in &mut notices {
@@ -621,19 +605,24 @@ fn complete_action(world: &mut World, action: Action, failure: Option<Failure>, 
 /// Page-owned request card; the operation itself remains application-owned.
 #[derive(Component, Default)]
 struct IncomingCard {
-    rendered: Option<(Operation, Option<Choice>, bool, bool)>,
+    rendered: Option<(Operation, Option<Choice>, bool)>,
 }
+
+#[derive(Component)]
+struct HelperAction;
 
 pub(crate) fn incoming_card() -> impl Bundle {
     (
         IncomingCard::default(),
-        Node {
-            display: Display::None,
-            flex_direction: FlexDirection::Column,
-            flex_shrink: 0.0,
-            min_width: Val::ZERO,
-            ..default()
-        },
+        focus::flex_node(
+            Node {
+                flex_direction: FlexDirection::Column,
+                flex_shrink: 0.0,
+                min_width: Val::ZERO,
+                ..default()
+            },
+            false,
+        ),
         ClassList::new("ly-network-incoming-activation"),
     )
 }
@@ -674,16 +663,11 @@ fn render_cards(
                 .get::<IncomingCard>(body)
                 .is_some_and(|card| card.rendered.is_some())
             {
-                world.entity_mut(body).despawn_children();
-                if let Some(mut card) = world.get_mut::<IncomingCard>(body) {
-                    card.rendered = None;
-                }
-                if let Some(parent) = world.get::<ChildOf>(body).map(ChildOf::parent) {
-                    ui_widget::focus::set_display(world, body, Display::None, parent);
-                    crate::ui::view::settings::sync_pending_section(world, parent);
-                } else if let Some(mut node) = world.get_mut::<Node>(body) {
-                    node.display = Display::None;
-                }
+                sync_pending_card(world, body, false);
+                world
+                    .entity_mut(body)
+                    .despawn_children()
+                    .insert(IncomingCard::default());
             }
         }
         return;
@@ -703,21 +687,16 @@ fn render_cards(
         )
     };
     for body in cards {
-        let next = (operation.clone(), choice, pending, signed_in);
-        if world
-            .get::<IncomingCard>(body)
-            .is_some_and(|card| card.rendered.as_ref() == Some(&next))
+        if let Some((shown, previous_choice, previous_session)) =
+            world.get::<IncomingCard>(body).and_then(|card| card.rendered.as_ref())
         {
-            continue;
-        }
-        world.entity_mut(body).despawn_children();
-        if let Some(mut node) = world.get_mut::<Node>(body)
-            && node.display != Display::Flex
-        {
-            node.display = Display::Flex;
-            if let Some(parent) = world.get::<ChildOf>(body).map(ChildOf::parent) {
-                crate::ui::view::settings::sync_pending_section(world, parent);
+            if shown == &operation && *previous_choice == choice && *previous_session == signed_in {
+                continue;
             }
+            focus::leave_subtree(world, body, body);
+            world.entity_mut(body).despawn_children();
+        } else {
+            sync_pending_card(world, body, true);
         }
         let icon = world.resource::<ResSvgIcons>().icons.shield_check();
         let endpoint: String = operation.endpoint_id.chars().take(8).collect();
@@ -801,21 +780,19 @@ fn render_cards(
                             Action::Prepare(_, Choice::TemporaryLogin) if !signed_in => ButtonKind::Primary,
                             _ => ButtonKind::Ghost,
                         };
-                        let mut button = parent.spawn((
+                        parent.spawn((
+                            HelperAction,
                             labelled_button(i18n.t(key), kind, None),
                             observe(move |_: On<Activate>, mut commands: Commands| {
                                 commands.trigger(action.clone());
                             }),
                         ));
-                        if pending {
-                            button.insert(InteractionDisabled);
-                        }
                     }
                 })),
             ));
         });
         if let Some(mut card) = world.get_mut::<IncomingCard>(body) {
-            card.rendered = Some(next);
+            card.rendered = Some((operation.clone(), choice, signed_in));
         }
     }
     if operation.phase == Phase::AccountRequired
@@ -865,16 +842,17 @@ fn sync_arrival(
     let mut args = FluentArgs::new();
     args.set("name", op.display_name.clone());
     let message = i18n.t_args("settings-assisted-incoming", &args);
+    let label = i18n.t("button-view");
     let toast = world
         .spawn((
-            toast_item_bundle(&message, &ToastLevel::Info, 6000),
+            toast_with_action(&message, &ToastLevel::Info, 6000, move |row, owner| {
+                row.spawn((
+                    labelled_button(label, ButtonKind::Ghost, None),
+                    PageLink::push(page_location(R_SETTINGS_NETWORK, PageArgs::new())),
+                    dismiss_on_activate(owner),
+                ));
+            }),
             ChildOf(container),
-            crate::ui::layout::OrdinarySkinScope,
-            ClassList::new("assisted-arrival-toast"),
-        ))
-        .with_child((
-            labelled_button(i18n.t("button-view"), ButtonKind::Ghost, None),
-            PageLink::push(page_location(R_SETTINGS_NETWORK, PageArgs::new())),
         ))
         .id();
     let mut state = world.resource_mut::<AssistedUi>();
@@ -1085,7 +1063,7 @@ mod tests {
             .add_observer(|event: On<Action>, mut actions: ResMut<CapturedActions>| {
                 actions.0.push(event.event().clone());
             })
-            .add_systems(Update, render_cards.run_if(needs_sync));
+            .add_systems(Update, (render_cards, sync_request_actions).chain().run_if(needs_sync));
         let icons = crate::plugin::svg_icon::Icons::new(app.world().resource::<AssetServer>().clone());
         app.insert_resource(ResSvgIcons { icons });
         let toasts = app.world_mut().spawn(ToastContainer).id();
@@ -1139,13 +1117,19 @@ mod tests {
             matches!(app.world().resource::<CapturedActions>().0.as_slice(), [Action::Prepare(value, Choice::CurrentSession)] if *value == id)
         );
         assert_eq!(app.world().get::<Node>(card).unwrap().display, Display::Flex);
-        let children_before = app.world().get::<Children>(card).unwrap().iter().collect::<Vec<_>>();
+        let button = app
+            .world_mut()
+            .query_filtered::<Entity, With<HelperAction>>()
+            .iter(app.world())
+            .next()
+            .unwrap();
+        app.world_mut().resource_mut::<AssistedUi>().helper_pending = Some(id);
         app.update();
-        assert_eq!(
-            app.world().get::<Children>(card).unwrap().iter().collect::<Vec<_>>(),
-            children_before,
-            "unchanged projection must retain card controls"
+        assert!(
+            app.world().get::<InteractionDisabled>(button).is_some(),
+            "waiting must keep the same control"
         );
+        app.world_mut().resource_mut::<AssistedUi>().helper_pending = None;
         operation.phase = Phase::ConfirmAccount;
         operation.account_ref = Some("internal-account-never-display".into());
         app.world_mut().resource_mut::<AssistedUi>().selection = Some((id, Choice::TemporaryLogin));
@@ -1171,7 +1155,8 @@ mod tests {
         // Leaving the page does not lose the pending request or approve it.
         app.world_mut().despawn(card);
         app.update();
-        let remounted = app.world_mut().spawn(incoming_card()).id();
+        let area = app.world_mut().spawn(Node::default()).id();
+        let remounted = app.world_mut().spawn((incoming_card(), ChildOf(area))).id();
         app.update();
         assert_eq!(app.world().get::<Node>(remounted).unwrap().display, Display::Flex);
         assert_eq!(app.world().resource::<CapturedActions>().0.len(), 1);
@@ -1179,7 +1164,7 @@ mod tests {
         app.world_mut()
             .trigger(AssistedActivationChanged(AssistedActivationView {
                 revision: 3,
-                incoming: Some(operation),
+                incoming: Some(operation.clone()),
                 ..default()
             }));
         app.update();
@@ -1188,6 +1173,23 @@ mod tests {
             app.world()
                 .get::<Children>(remounted)
                 .is_none_or(|children| children.is_empty())
+        );
+        operation.operation_id = Uuid::from_u128(2);
+        operation.phase = Phase::AccountRequired;
+        operation.account_ref = None;
+        app.world_mut()
+            .trigger(AssistedActivationChanged(AssistedActivationView {
+                revision: 4,
+                incoming: Some(operation),
+                ..default()
+            }));
+        app.update();
+        assert_eq!(app.world().get::<Node>(remounted).unwrap().display, Display::Flex);
+        assert!(
+            !app.world()
+                .get::<bevy::input_focus::tab_navigation::TabNavigationDisabled>(remounted)
+                .unwrap()
+                .0
         );
     }
     #[test]

@@ -1,6 +1,7 @@
 //! Production adapter: real content and measured UI geometry feed the shared
 //! renderer. Playback, image requests and window scheduling keep their owners.
 use super::*;
+use crate::ui::layout::glass;
 use bevy::ecs::system::SystemParam;
 use bevy::{
     image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor},
@@ -8,9 +9,6 @@ use bevy::{
     window::RequestRedraw,
 };
 use lianyin_player_scene::{self as render, Geometry, SceneActivity, SceneAssets, SceneInput, SceneSystems, TextRun};
-
-#[derive(Component)]
-pub(crate) struct PlayerUiCamera;
 
 #[derive(Resource, Default)]
 pub(super) struct LiveCover {
@@ -47,7 +45,14 @@ pub(crate) fn install(app: &mut App) {
         .add_systems(PostUpdate, redraw.after(SceneSystems::Geometry))
         .add_systems(
             PostUpdate,
-            sync_glass
+            (
+                glass::sync_shell.run_if(not(state::player_page_active)),
+                // Retain the last capture while occluded. Changes made under a
+                // panel are still visible to the system on its first frame back.
+                sync_glass
+                    .run_if(state::player_page_active)
+                    .run_if(|input: Option<Res<SceneInput>>| input.is_none_or(|i| i.visible)),
+            )
                 .after(SceneSystems::Geometry)
                 .before(bevy::ui::UiSystems::PostLayout),
         );
@@ -136,7 +141,6 @@ struct Queries<'w, 's> {
     live: Res<'w, LiveCover>,
     ordinary_theme: Option<Res<'w, ui_widget::UiTheme>>,
     pane: Res<'w, PlayerPagePaneState>,
-    projection: Option<Res<'w, CurrentZonePlaybackProjection>>,
     navigation: Res<'w, PageNavigationState>,
     occluded: Res<'w, Occluded>,
     rem: Option<Res<'w, RemSize>>,
@@ -273,15 +277,6 @@ fn project_input(
     );
     changed |= replace_if_changed(&mut input.cover_visible, queries.pane.active == PlayerPagePane::Cover);
     changed |= replace_if_changed(
-        &mut input.playing,
-        queries
-            .projection
-            .as_ref()
-            .and_then(|p| p.snapshot())
-            .and_then(|s| s.playback_state)
-            == Some(PlaybackState::Playing),
-    );
-    changed |= replace_if_changed(
         &mut input.visible,
         queries
             .navigation
@@ -406,19 +401,14 @@ fn effect_preferences(preferences: Res<preferences::Preferences>, mut effects: R
     });
 }
 
-/// One backdrop belongs to the main UI camera. The active route selects either
-/// the live UI prefix or the full-window player's external scene image.
+/// The player dock uses the same theme and zoom as the page. A new
+/// background frame invalidates the blur, not the dock material.
 fn sync_glass(
-    mut commands: Commands,
-    navigation: Res<PageNavigationState>,
-    ordinary_theme: Option<Res<ui_widget::UiTheme>>,
+    mut view: glass::GlassView,
     preferences: Res<preferences::Preferences>,
-    cover: Res<LiveCover>,
-    appearances: Query<&PlayerAppearance>,
-    ui_scale: Res<UiScale>,
+    appearances: Query<Ref<PlayerAppearance>>,
     output: Option<Res<render::SceneOutput>>,
     activity: Res<SceneActivity>,
-    input: Option<Res<SceneInput>>,
     mut docks: Query<
         (
             Entity,
@@ -427,235 +417,46 @@ fn sync_glass(
         ),
         With<chrome::Dock>,
     >,
-    mut cameras: Query<(Entity, Option<&mut bevy_liquid_glass::GlassBackdrop>), With<PlayerUiCamera>>,
-    shell_panes: Query<(
-        Entity,
-        Ref<crate::ui::layout::ShellGlassPane>,
-        Has<crate::ui::layout::ShellNavigationBar>,
-        Ref<ComputedNode>,
-        Option<&bevy_liquid_glass::GlassNode>,
-    )>,
-    breakpoint: Option<Res<crate::ui::viewport::ViewportSize>>,
-    mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    use bevy_liquid_glass::{
-        GlassBackdrop, GlassBackdropRefresh, GlassBlurQuality, GlassLighting, GlassNode, GlassShadow, GlassShape,
-        GlassStyle,
-    };
+    use bevy_liquid_glass::{GlassLighting, GlassNode, GlassShape, GlassStyle};
     use lianyin_share::structs::settings::PlayerToolbarStyle;
-    if !navigation.current().is_some_and(|page| page.route_id == R_PLAYER) {
-        use crate::ui::layout::{NAVIGATION_HEIGHT, ShellGlassPane};
-        let Some(theme) = ordinary_theme else { return };
-        if shell_panes.is_empty() {
-            for (entity, old) in &mut cameras {
-                apply_glass_backdrop(&mut commands, &mut redraw, entity, old, None, false);
-            }
-            return;
-        }
-        let surface = theme.color(&ui_widget::tokens::BG_CARD);
-        let refresh = preferences.is_changed()
-            || theme.is_changed()
-            || navigation.is_changed()
-            || breakpoint.as_ref().is_some_and(|value| value.is_changed());
-        for (entity, pane, bottom_navigation, size, old) in &shell_panes {
-            if old.is_some() && !refresh && !pane.is_changed() && !size.is_changed() {
-                continue;
-            }
-            let pane = *pane;
-            let shape = GlassShape {
-                corner_radius: match pane {
-                    ShellGlassPane::Navigation => NAVIGATION_HEIGHT / 2.0,
-                    ShellGlassPane::Playback => {
-                        if breakpoint.as_deref().copied().unwrap_or_default()
-                            >= crate::ui::viewport::ViewportSize::Large
-                        {
-                            24.0
-                        } else {
-                            22.0
-                        }
-                    }
-                },
-                roundness: 2.0,
-            };
-            let (optics, mut style) = match pane {
-                ShellGlassPane::Navigation => (
-                    preferences.shell_glass.navigation,
-                    GlassStyle {
-                        fresnel_range: 18.0,
-                        glare_range: 14.0,
-                        shadow: GlassShadow {
-                            color: Color::srgba(0.0, 0.0, 0.0, 0.16),
-                            offset: Vec2::new(0.0, 5.0),
-                            blur: 18.0,
-                            spread: -8.0,
-                        },
-                        ..default()
-                    },
-                ),
-                ShellGlassPane::Playback => (
-                    preferences.shell_glass.playback,
-                    GlassStyle {
-                        shadow: GlassShadow {
-                            color: Color::srgba(0.0, 0.0, 0.0, 0.24),
-                            offset: Vec2::new(0.0, 8.0),
-                            blur: 28.0,
-                            spread: -14.0,
-                        },
-                        ..default()
-                    },
-                ),
-            };
-            apply_glass_optics(&mut style, optics, surface, 1.0);
-            if matches!(pane, ShellGlassPane::Navigation) && !bottom_navigation {
-                let short_side = size.size().min_element() * size.inverse_scale_factor();
-                fit_toolbar_refraction(&mut style, short_side);
-            }
-            if old.is_none_or(|old| old.shape != shape || old.style != style) {
-                commands.entity(entity).insert(GlassNode { shape, style });
-                redraw.write(RequestRedraw);
-            }
-        }
-        let backdrop = GlassBackdrop {
-            source: None,
-            blur_radius: preferences.shell_glass.blur * ui_scale.0,
-            blur_quality: GlassBlurQuality::HalfResolution,
-            refresh: GlassBackdropRefresh::EveryFrame,
-        };
-        for (entity, old) in &mut cameras {
-            apply_glass_backdrop(&mut commands, &mut redraw, entity, old, Some(&backdrop), false);
-        }
-        return;
-    }
-    if input.as_ref().is_some_and(|input| !input.visible) {
-        return;
-    }
-    let glass = preferences.value.toolbar == PlayerToolbarStyle::Glass;
-    // Keep the on-demand backdrop and materials resident while the route is
-    // cached. Removing them on departure would recreate a black first capture.
-    // Hidden scene cameras stop and publish no changes, so no blur is requested.
-    let active = glass && !docks.is_empty() && output.is_some();
+    let Ok(appearance) = appearances.single() else { return };
+    let enabled = preferences.value.toolbar == PlayerToolbarStyle::Glass;
+    let source = output.as_ref().filter(|_| enabled && !docks.is_empty());
+    let unit = appearance.unit();
     let p = preferences.value.glass;
-    let unit = appearances.iter().next().map_or(1.0, PlayerAppearance::unit);
-    // Backdrop blur uses window logical pixels (DPI only), while GlassNode
-    // lengths use UI logical pixels. Edge falloff is quadratic in its range.
-    let blur = p.blur * unit * ui_scale.0;
-    let rim_scale = unit.sqrt();
-    let theme = theme::Theme::for_player(cover.palette, preferences.value.light_mode, ordinary_theme.as_deref());
     for (entity, mut classes, old) in &mut docks {
-        if classes.contains("is-simple") == glass {
-            if glass {
-                classes.remove("is-simple");
-            } else {
-                classes.add("is-simple");
-            }
+        if !preferences.is_changed()
+            && !appearance.is_changed()
+            && !classes.is_added()
+            && old.is_some() == source.is_some()
+        {
+            continue;
         }
-        if active {
-            // These persisted values are Native controls, not Web uniforms.
-            // Optical distances share the port's original model. Stable lighting
-            // has a separate calibrated glare default; see the migration record.
-            let mut style = GlassStyle {
-                lighting: GlassLighting::Stable,
-                fresnel_range: 36.0 * rim_scale,
-                glare_range: 30.0 * rim_scale,
-                fresnel_hardness: 0.5,
-                ..default()
-            };
-            apply_glass_optics(&mut style, p.optics, theme.surface(), unit);
-            let next = GlassNode {
+        ui_widget::design_system::set_class(&mut classes, "is-simple", !enabled);
+        let node = source.map(|_| {
+            // Edge falloff is quadratic in its range.
+            let rim = unit.sqrt();
+            GlassNode {
                 shape: GlassShape {
-                    corner_radius: 24.0 * unit,
-                    roundness: 4.0,
+                    corner_radius: 24. * unit,
+                    roundness: 4.,
                 },
-                style,
-            };
-            if old.is_none_or(|old| old.shape != next.shape || old.style != next.style) {
-                commands.entity(entity).insert(next);
-                redraw.write(RequestRedraw);
+                style: GlassStyle {
+                    lighting: GlassLighting::Stable,
+                    fresnel_range: 36. * rim,
+                    glare_range: 30. * rim,
+                    fresnel_hardness: 0.5,
+                    ..glass::style(p.optics, appearance.surface(), unit)
+                },
             }
-        } else if old.is_some() {
-            commands.entity(entity).remove::<GlassNode>();
-        }
+        });
+        view.pane(entity, old, node);
     }
-    let backdrop = active.then(|| GlassBackdrop {
-        source: output.as_ref().map(|output| output.image.clone()),
-        blur_radius: blur,
-        blur_quality: GlassBlurQuality::HalfResolution,
-        refresh: GlassBackdropRefresh::OnDemand,
-    });
-    for (entity, old) in &mut cameras {
-        apply_glass_backdrop(
-            &mut commands,
-            &mut redraw,
-            entity,
-            old,
-            backdrop.as_ref(),
-            activity.changed,
-        );
-    }
-}
-
-/// In glass.wesl the largest displacement is at grazing incidence:
-/// tan(π/2 − asin(1/n)) = sqrt(n² − 1). Include the outer dispersion channel.
-/// Keep weak refraction unchanged and smoothly limit stronger shifts to half
-/// the lens radius, so pixels at the rim cannot pull in a distant cover.
-fn fit_toolbar_refraction(style: &mut bevy_liquid_glass::GlassStyle, short_side: f32) {
-    let radius = short_side * 0.5;
-    let peak = style.refraction_distance
-        * std::f32::consts::SQRT_2
-        * 1000.
-        * (style.refractive_index.powi(2) - 1.).sqrt()
-        * (1. + style.dispersion * 0.02);
-    let knee = radius * 0.25;
-    if peak > knee {
-        let ratio = knee / peak;
-        style.refraction_distance *= ratio * (2. - ratio);
-    }
-}
-
-fn apply_glass_optics(
-    style: &mut bevy_liquid_glass::GlassStyle,
-    optics: lianyin_share::structs::settings::GlassOptics,
-    surface: Color,
-    unit: f32,
-) {
-    style.refraction_thickness = optics.thickness * unit;
-    style.refraction_distance = optics.distance * unit;
-    style.dispersion = optics.dispersion;
-    style.refractive_index = optics.ior;
-    style.fresnel_strength = optics.fresnel;
-    style.glare_strength = optics.glare;
-    style.tint = surface.with_alpha(optics.opacity);
-}
-
-fn apply_glass_backdrop(
-    commands: &mut Commands,
-    redraw: &mut MessageWriter<RequestRedraw>,
-    entity: Entity,
-    old: Option<Mut<bevy_liquid_glass::GlassBackdrop>>,
-    next: Option<&bevy_liquid_glass::GlassBackdrop>,
-    refresh: bool,
-) {
-    match (old, next) {
-        (Some(mut old), Some(next)) => {
-            if old.source != next.source
-                || old.blur_radius != next.blur_radius
-                || old.blur_quality != next.blur_quality
-                || old.refresh != next.refresh
-            {
-                *old = next.clone();
-                redraw.write(RequestRedraw);
-            } else if refresh {
-                old.set_changed();
-            }
-        }
-        (None, Some(next)) => {
-            commands.entity(entity).insert(next.clone());
-            redraw.write(RequestRedraw);
-        }
-        (Some(_), None) => {
-            commands.entity(entity).remove::<bevy_liquid_glass::GlassBackdrop>();
-        }
-        (None, None) => {}
+    if let Some(output) = source {
+        view.backdrop(p.blur * unit, Some(&output.image), activity.changed);
+    } else {
+        view.clear_backdrop();
     }
 }
 

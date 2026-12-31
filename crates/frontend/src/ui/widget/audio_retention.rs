@@ -83,6 +83,7 @@ pub(crate) fn row(
                 ..default()
             },
             (
+                ui_widget::ControlledSelect,
                 Preference {
                     root,
                     committed: policy,
@@ -96,15 +97,14 @@ pub(crate) fn row(
 
 fn on_change(
     ev: On<SelectChanged>,
-    mut controls: Query<(&Preference, &mut Select), Without<InteractionDisabled>>,
+    controls: Query<&Preference, Without<InteractionDisabled>>,
     mut commands: Commands,
 ) {
     let entity = ev.source;
-    let Ok((state, mut select)) = controls.get_mut(entity) else {
+    let Ok(state) = controls.get(entity) else {
         return;
     };
     let committed = state.committed;
-    select.selected = Some(key(committed));
     let value = match ev.value.as_str() {
         "inherit" if state.root.is_some() => None,
         value => {
@@ -161,27 +161,37 @@ fn on_change(
 
 pub(crate) fn sync(world: &mut World, root: Option<&str>, policy: LibraryRetention) {
     let i18n = world.resource::<I18n>().clone();
+    let mut changed = false;
     for (mut state, mut select, mut choices) in world
         .query::<(&mut Preference, &mut Select, &mut SelectOptions)>()
         .iter_mut(world)
     {
-        if state.root.as_deref() != root {
+        if state.root.as_deref() != root || state.committed == policy {
             continue;
         }
         if state.committed.inherited != policy.inherited {
             choices.0 = options(&i18n, policy, root.is_some());
         }
+        if state.committed.selected != policy.selected {
+            select.selected = Some(key(policy));
+        }
         state.committed = policy;
-        select.selected = Some(key(policy));
+        changed = true;
+    }
+    if !changed {
+        return;
     }
     for (id, mut text, mut node) in world.query::<(&Hint, &mut Text, &mut Node)>().iter_mut(world) {
         if id.0.as_deref() == root {
-            text.0 = hint(&i18n, policy);
-            node.display = if text.0.is_empty() {
+            text.set_if_neq(Text::new(hint(&i18n, policy)));
+            let display = if text.0.is_empty() {
                 Display::None
             } else {
                 Display::Flex
             };
+            if node.display != display {
+                node.display = display;
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 //! The visible dialog owns reads and retries. Submitted edits retain their existing owner.
 use super::*;
+use ui_widget::{ThemeTextColor, tokens};
 
 #[derive(Component, Clone)]
 struct PendingDetail {
@@ -51,15 +52,16 @@ pub(super) fn open(world: &mut World, target: MusiclistDetailDialogTarget, gener
     let Some(popup) = world.query_filtered::<Entity, With<PopupLayer>>().iter(world).next() else {
         return;
     };
-    let title = world.resource::<crate::i18n::I18n>().t("musiclist-detail");
-    let icon = world.resource::<ResSvgIcons>().icons.x();
+    let i18n = world.resource::<crate::i18n::I18n>();
+    let title = i18n.t("musiclist-detail");
+    let close_button = (i18n.t("close"), world.resource::<ResSvgIcons>().icons.x());
     let root = ui_widget::spawn_task_dialog_with_footer(
         &mut world.commands(),
         popup,
         &title,
         680.0,
         720.0,
-        icon,
+        close_button,
         Spawn(Node::default()),
         Spawn(Node::default()),
     );

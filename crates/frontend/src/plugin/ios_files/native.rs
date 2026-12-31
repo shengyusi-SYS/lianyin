@@ -3,13 +3,11 @@ use anyhow::{Context, Result};
 use bevy::window::RawHandleWrapper;
 use block2::RcBlock;
 use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, Bool, ProtocolObject},
 };
-use objc2_foundation::{
-    NSArray, NSError, NSFileCoordinator, NSFileCoordinatorReadingOptions, NSObject, NSObjectProtocol, NSString, NSURL,
-};
+use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString, NSURL};
 use objc2_ui_kit::{
     UIActivityType, UIActivityViewController, UIDocumentPickerDelegate, UIDocumentPickerViewController,
     UIViewController,
@@ -17,14 +15,15 @@ use objc2_ui_kit::{
 use raw_window_handle::RawWindowHandle;
 use std::{
     cell::RefCell,
-    ffi::CStr,
-    os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
 use tokio::sync::oneshot;
 
-use super::copy::{ImportOutcome, copy_file, copy_selected};
+use super::{
+    copy::{Destination, ImportOutcome, copy_selected},
+    document::coordinated_copy,
+};
 
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 enum Completion {
@@ -168,53 +167,13 @@ pub(crate) async fn import_audio(handle: RawHandleWrapper) -> Result<ImportOutco
     tokio::task::spawn_blocking(move || {
         let directory = lianyin_share::ios_media_dir()?;
         Ok(copy_selected(urls, &directory, |url, directory| {
-            coordinated_copy(&url, directory)
+            coordinated_copy(&url, directory, Destination::Library)
         }))
     })
     .await
     .context("File import worker stopped")?
 }
-struct ScopedAccess<'a> {
-    url: &'a NSURL,
-    accessed: bool,
-}
-impl Drop for ScopedAccess<'_> {
-    fn drop(&mut self) {
-        if self.accessed {
-            unsafe {
-                self.url.stopAccessingSecurityScopedResource();
-            }
-        }
-    }
-}
-fn url_path(url: &NSURL) -> PathBuf {
-    // NSURL remains alive while its file-system representation is copied.
-    let bytes = unsafe { CStr::from_ptr(url.fileSystemRepresentation().as_ptr()) }.to_bytes();
-    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
-}
-fn coordinated_copy(url: &NSURL, directory: &Path) -> Result<PathBuf> {
-    let _access = ScopedAccess {
-        url,
-        accessed: unsafe { url.startAccessingSecurityScopedResource() },
-    };
-    let coordinator = NSFileCoordinator::initWithFilePresenter(NSFileCoordinator::alloc(), None);
-    let name = url_path(url);
-    let result = RefCell::new(None);
-    let block = RcBlock::new(|actual: std::ptr::NonNull<NSURL>| {
-        // NSFileCoordinator grants access during this synchronous accessor.
-        *result.borrow_mut() = Some(copy_file(&url_path(unsafe { actual.as_ref() }), &name, directory));
-    });
-    let mut error = None;
-    coordinator.coordinateReadingItemAtURL_options_error_byAccessor(
-        url,
-        NSFileCoordinatorReadingOptions::WithoutChanges,
-        Some(&mut error),
-        &block,
-    );
-    drop(block);
-    anyhow::ensure!(error.is_none(), "The selected file could not be read");
-    result.into_inner().context("The selected file was not provided")?
-}
+
 /// Keep the generated artifact alive until the system finishes delivery.
 pub(crate) async fn share_file(handle: RawHandleWrapper, files: tempfile::TempDir, path: PathBuf) -> Result<bool> {
     let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);

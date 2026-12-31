@@ -8,8 +8,12 @@ use crate::ui::{
 pub mod bootstrap;
 pub mod context_reader;
 pub mod current_zone;
+pub(crate) mod output_names;
+pub(crate) mod outputs;
 pub(crate) mod selection_feedback;
+mod source;
 pub mod zone_summary_reader;
+pub(crate) use source::{SourceProblem, can_retry_source, common_source_problem, source_notices};
 
 pub struct PlaybackProjectionPlugin;
 
@@ -22,21 +26,6 @@ impl Plugin for PlaybackProjectionPlugin {
 
 fn seed_projection_from_cache(cache: Res<PlayerStateCache>, mut projection: ResMut<CurrentZonePlaybackProjection>) {
     refresh_current_zone_projection(&mut projection, &cache);
-}
-
-/// Empty notices acknowledge a previous failure without blocking the new execution.
-pub(crate) fn source_notices(
-    state: &lianyin_share::structs::player_state::PlayerState,
-) -> &[lianyin_share::structs::player_state::SourceFailureNotice] {
-    state.source_failure.as_ref().map_or(&[], |failure| &failure.notices)
-}
-
-/// Retry only when the zone accepts Play. Other outputs may still be playing.
-pub(crate) fn can_retry_source(state: &lianyin_share::structs::player_state::PlayerState) -> bool {
-    use lianyin_share::structs::player_state::{PlaybackControlAction, PlaybackState};
-    playback_control_for_display(state.playback_control, state.playback_state).next_action
-        == PlaybackControlAction::Play
-        && (state.playback_state == Some(PlaybackState::Error) || !source_notices(state).is_empty())
 }
 
 /// Compatibility display when an older snapshot has no owner control projection.

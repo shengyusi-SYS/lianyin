@@ -2,21 +2,15 @@
 use std::collections::HashMap;
 
 use bevy::{ecs::world::CommandQueue, prelude::*};
-use lianyin_share::structs::{
-    emit::RemoteEndpointContent,
-    invoke::{
-        DiscoveredClientInfo, GetRemoteSharedLibrariesInvoke, GetRemoteSharedMusiclistsInvoke, InvokeSenderTrait,
-        RemoteBrowseAvailability, RemoteBrowseReadFailure,
-    },
+use lianyin_share::structs::invoke::{
+    DiscoveredClientInfo, GetRemoteSharedLibrariesInvoke, GetRemoteSharedMusiclistsInvoke, InvokeSenderTrait,
+    RemoteBrowseAvailability, RemoteBrowseReadFailure, RemoteBrowseSourceResult,
 };
 
 use crate::{
     plugin::AsyncTask,
     router_setup::{PageNavigationSet, PageNavigationState},
-    ui::ui_event::{
-        NetworkRelationshipsRefreshed, RemoteSharedLibrariesChanged, RemoteSharedMusiclistsChanged,
-        has_catalog_read_permission,
-    },
+    ui::ui_event::{NetworkRelationshipsRefreshed, has_catalog_read_permission},
 };
 use bevy_ui_router::prelude::{RouteQueries, RouteScroll, RouteScrollCommandsExt};
 use ui_widget::{PullToRefresh, PullToRefreshState, RefreshRequested, controls::toast::ShowToast};
@@ -97,7 +91,7 @@ enum BrowseTarget {
 
 /// Presentation state on the existing empty label; directory contents remain in TabData.
 #[derive(Component)]
-pub(super) struct RemoteEmptyCaption {
+struct RemoteEmptyCaption {
     kind: BrowseKind,
     endpoint: String,
     confirmed: bool,
@@ -122,15 +116,18 @@ pub(super) fn remote_empty_caption(
     )
 }
 
-pub(super) fn patch_remote_empty_caption(world: &mut World, label: Entity, caption: String) {
-    let confirmed = if let Some(mut state) = world.get_mut::<RemoteEmptyCaption>(label) {
-        if state.caption != caption {
-            state.caption.clone_from(&caption);
-        }
-        state.confirmed
-    } else {
-        true
+pub(super) fn patch_remote_empty_caption(world: &mut World, panel: Entity, caption: String) {
+    let label = ui_widget::retained::rows::<RemoteEmptyCaption>(world, panel)
+        .next()
+        .map(|(entity, _)| entity);
+    let Some(label) = label else { return };
+    let Some(mut state) = world.get_mut::<RemoteEmptyCaption>(label) else {
+        return;
     };
+    if state.caption != caption {
+        state.caption.clone_from(&caption);
+    }
+    let confirmed = state.confirmed;
     if confirmed
         && let Some(mut text) = world.get_mut::<Text>(label)
         && text.0 != caption
@@ -487,35 +484,14 @@ pub(super) fn request_remote(world: &mut World, owner: Entity) {
                     })
                     .await;
                 cq.push(move |world: &mut World| {
-                    finish(world, owner, &endpoint, sequence, result, |world, result| {
-                        let reply = result
-                            .iter()
-                            .find(|entry| entry.endpoint_id == endpoint)
-                            .map(|entry| &entry.items);
-                        let mut data = world.resource_mut::<super::library::RemoteLibraryTabData>();
-                        if data.tabs.iter().any(|(id, _, _)| id == &endpoint) {
-                            match reply {
-                                Some(Ok(items)) if items.is_empty() => {
-                                    data.confirmed_empty.insert(endpoint.clone());
-                                }
-                                Some(Ok(_)) => {
-                                    data.confirmed_empty.remove(&endpoint);
-                                }
-                                Some(Err(RemoteBrowseReadFailure::AccessDenied)) => {
-                                    data.tabs.retain(|(id, _, _)| id != &endpoint);
-                                    data.confirmed_empty.remove(&endpoint);
-                                    data.offline.remove(&endpoint);
-                                    data.read_failed.remove(&endpoint);
-                                }
-                                _ => {}
-                            }
-                        }
-                        let (content, failed) = merge_source(&data.tabs, &endpoint, result);
-                        if let Some(content) = content {
-                            world.trigger(RemoteSharedLibrariesChanged(content));
-                        }
-                        failed
-                    });
+                    finish(
+                        world,
+                        owner,
+                        &endpoint,
+                        sequence,
+                        result,
+                        super::library::apply_remote_read,
+                    );
                 });
             }
             BrowseKind::Musiclists => {
@@ -525,14 +501,14 @@ pub(super) fn request_remote(world: &mut World, owner: Entity) {
                     })
                     .await;
                 cq.push(move |world: &mut World| {
-                    finish(world, owner, &endpoint, sequence, result, |world, result| {
-                        let previous = &world.resource::<super::musiclists::RemoteMusiclistTabData>().tabs;
-                        let (content, failed) = merge_source(previous, &endpoint, result);
-                        if let Some(content) = content {
-                            world.trigger(RemoteSharedMusiclistsChanged(content));
-                        }
-                        failed
-                    });
+                    finish(
+                        world,
+                        owner,
+                        &endpoint,
+                        sequence,
+                        result,
+                        super::musiclists::apply_remote_read,
+                    );
                 });
             }
         }
@@ -545,8 +521,8 @@ fn finish<T>(
     owner: Entity,
     endpoint: &str,
     sequence: u64,
-    result: anyhow::Result<T>,
-    apply: impl FnOnce(&mut World, T) -> Option<RemoteBrowseReadFailure>,
+    result: anyhow::Result<Vec<RemoteBrowseSourceResult<T>>>,
+    apply: impl FnOnce(&mut World, &str, Result<Vec<T>, RemoteBrowseReadFailure>),
 ) {
     let Some(mut state) = world.get_mut::<BrowseRefresh>(owner) else {
         return;
@@ -558,24 +534,21 @@ fn finish<T>(
     state.in_flight.remove(endpoint);
     let target = BrowseTarget::Remote(endpoint.to_owned());
     settle_manual(world, owner, &target, false);
-    let outcome = match result {
-        Ok(result) => apply(world, result),
+    // Only the device snapshot owns the list of sources and their names. The
+    // accepted read can replace the directory of the requested endpoint only.
+    let reply = match result {
+        Ok(results) => results
+            .into_iter()
+            .find(|entry| entry.endpoint_id == endpoint)
+            .map(|entry| entry.items)
+            .unwrap_or(Err(RemoteBrowseReadFailure::Failed)),
         Err(error) => {
             debug!(%error, "browse source refresh failed; retaining content");
-            Some(RemoteBrowseReadFailure::Failed)
+            Err(RemoteBrowseReadFailure::Failed)
         }
     };
-    if kind == BrowseKind::Library {
-        let mut data = world.resource_mut::<super::library::RemoteLibraryTabData>();
-        let failed = outcome.is_some_and(|failure| {
-            failure != RemoteBrowseReadFailure::Revalidating && failure != RemoteBrowseReadFailure::AccessDenied
-        });
-        if failed && data.tabs.iter().any(|(id, _, _)| id == endpoint) {
-            data.read_failed.insert(endpoint.to_owned());
-        } else if outcome.is_none() && data.read_failed.contains(endpoint) {
-            data.read_failed.remove(endpoint);
-        }
-    }
+    let outcome = reply.as_ref().err().copied();
+    apply(world, endpoint, reply);
     let active = world
         .get_resource::<PageNavigationState>()
         .and_then(|router| router.current().and_then(|page| page.instance()))
@@ -588,58 +561,7 @@ fn finish<T>(
         let message = world.resource::<crate::i18n::I18n>().t("browse-refresh-failed");
         world.commands().trigger(ShowToast::warning(message));
     }
-    let endpoint = endpoint.to_owned();
-    // The page observers have queued the existing empty/card reconciliation.
-    // Patch that label after it has adopted the directory result.
-    world.commands().queue(move |world: &mut World| {
-        if world
-            .get::<BrowseRefresh>(owner)
-            .is_some_and(|state| state.signals.contains_key(&endpoint) && !state.in_flight.contains_key(&endpoint))
-        {
-            sync_empty_read(world, kind, &endpoint, EmptyReadPresentation::Settled(outcome));
-        }
-    });
-}
-
-// A directory result never owns entry visibility or the source name. Both come
-// from the current client snapshot, already projected into the existing tabs.
-fn merge_source<T: Clone + PartialEq>(
-    previous: &[(String, String, Vec<T>)],
-    endpoint: &str,
-    results: Vec<RemoteEndpointContent<Result<Vec<T>, RemoteBrowseReadFailure>>>,
-) -> (
-    Option<Vec<RemoteEndpointContent<Vec<T>>>>,
-    Option<RemoteBrowseReadFailure>,
-) {
-    let result = results
-        .into_iter()
-        .find(|entry| entry.endpoint_id == endpoint)
-        .map(|entry| entry.items);
-    let replacement = match result {
-        Some(Ok(items)) => items,
-        Some(Err(failure)) => return (None, Some(failure)),
-        None => return (None, Some(RemoteBrowseReadFailure::Failed)),
-    };
-    if !previous
-        .iter()
-        .any(|(id, _, items)| id == endpoint && *items != replacement)
-    {
-        return (None, None);
-    }
-    let mut replacement = Some(replacement);
-    let content = previous
-        .iter()
-        .map(|(id, name, items)| RemoteEndpointContent {
-            endpoint_id: id.clone(),
-            display_name: name.clone(),
-            items: if id == endpoint {
-                replacement.take().unwrap_or_else(|| items.clone())
-            } else {
-                items.clone()
-            },
-        })
-        .collect();
-    (Some(content), None)
+    sync_empty_read(world, kind, endpoint, EmptyReadPresentation::Settled(outcome));
 }
 
 fn on_relationships_refreshed(
@@ -659,14 +581,14 @@ fn on_relationships_refreshed(
         }
         // Publish source entries independently of catalogue responses, including empty sources.
         if let Some(data) = world.get_resource::<super::library::RemoteLibraryTabData>()
-            && let Some(content) = project_sources_with(&data.tabs, &clients, retain_library_source)
+            && let Some(sources) = changed_sources(&data.tabs, &clients, retain_library_source)
         {
-            world.trigger(RemoteSharedLibrariesChanged(content));
+            super::library::sync_remote_sources(world, &sources);
         }
         if let Some(data) = world.get_resource::<super::musiclists::RemoteMusiclistTabData>()
-            && let Some(content) = project_sources(&data.tabs, &clients)
+            && let Some(sources) = changed_sources(&data.tabs, &clients, retain_source)
         {
-            world.trigger(RemoteSharedMusiclistsChanged(content));
+            super::musiclists::sync_remote_sources(world, &sources);
         }
         for owner in owners {
             let Some(state) = world.get::<BrowseRefresh>(owner) else {
@@ -749,49 +671,39 @@ fn on_relationships_refreshed(
     });
 }
 
-fn project_sources<T: Clone>(
+fn changed_sources<'a, T>(
     tabs: &[(String, String, Vec<T>)],
-    clients: &[DiscoveredClientInfo],
-) -> Option<Vec<RemoteEndpointContent<Vec<T>>>> {
-    project_sources_with(tabs, clients, retain_source)
-}
-
-fn project_sources_with<T: Clone>(
-    tabs: &[(String, String, Vec<T>)],
-    clients: &[DiscoveredClientInfo],
+    clients: &'a [DiscoveredClientInfo],
     retain: impl Fn(&DiscoveredClientInfo, bool) -> bool,
-) -> Option<Vec<RemoteEndpointContent<Vec<T>>>> {
+) -> Option<Vec<(&'a str, &'a str)>> {
     let mut sources: Vec<_> = clients
         .iter()
         .filter_map(|info| {
-            let previous = tabs.iter().find(|(id, _, _)| id == &info.endpoint_id);
+            let published = tabs.iter().any(|(id, _, _)| id == &info.endpoint_id);
             let name = if info.nickname.is_empty() {
                 &info.display_name
             } else {
                 &info.nickname
             };
-            retain(info, previous.is_some()).then_some((&info.endpoint_id, name, previous))
+            retain(info, published).then_some((info.endpoint_id.as_str(), name.as_str()))
         })
         .collect();
-    sources.sort_by(|left, right| left.0.cmp(right.0));
-    sources.dedup_by(|left, right| left.0 == right.0);
-    if sources
+    sources.sort_by_key(|&(id, _)| id);
+    sources.dedup_by_key(|(id, _)| *id);
+    let same = sources
         .iter()
-        .map(|(id, name, _)| (*id, *name))
-        .eq(tabs.iter().map(|(id, name, _)| (id, name)))
-    {
-        return None;
-    }
-    Some(
-        sources
-            .into_iter()
-            .map(|(id, name, previous)| RemoteEndpointContent {
-                endpoint_id: id.clone(),
-                display_name: name.clone(),
-                items: previous.map_or_else(Vec::new, |(_, _, items)| items.clone()),
-            })
-            .collect(),
-    )
+        .copied()
+        .eq(tabs.iter().map(|(id, name, _)| (id.as_str(), name.as_str())));
+    (!same).then_some(sources)
+}
+
+/// Move each retained directory by endpoint, even when labels or order change.
+pub(super) fn reconcile_sources<T>(tabs: &mut Vec<(String, String, Vec<T>)>, sources: &[(&str, &str)]) {
+    let mut previous: HashMap<_, _> = tabs.drain(..).map(|(id, _, items)| (id, items)).collect();
+    tabs.extend(sources.iter().map(|&(id, name)| {
+        let (id, items) = previous.remove_entry(id).unwrap_or_else(|| (id.to_owned(), Vec::new()));
+        (id, name.to_owned(), items)
+    }));
 }
 
 fn sync_activity(

@@ -4,7 +4,7 @@
 use super::*;
 use futures_util::FutureExt;
 use lianyin_share::structs::{
-    invoke::{PlayLibraryInvoke, PlayPlaylistInvoke},
+    invoke::{PlayLibraryInvoke, PlayPlaylistInvoke, PlayResourceFileInvoke, ResourceFileTarget},
     query::PlayCursor,
     resource::ResourceReadConstraint,
     zone_control::{ZoneQueueRef, ZoneQueueSourceReference, ZoneQueueSubmissionEntry},
@@ -323,7 +323,7 @@ async fn zone_shared_content_collectors_and_cross_zone_play_keep_occurrences() {
         for music_id in &ids[..2] {
             let (entry, _) = context
                 .handler
-                .submit_selection_content(&crate::handler::selection::SelectionInput::Music(LianYinInvoke {
+                .submit_selection_content(crate::handler::selection::SelectionInput::Music(LianYinInvoke {
                     selection: None,
                     music_id: music_id.clone(),
                     guard: current_guard.clone(),
@@ -496,3 +496,234 @@ async fn zone_shared_content_collectors_and_cross_zone_play_keep_occurrences() {
 
 #[cfg(not(feature = "local-preview"))]
 include!("private_tests/content_selection.rs");
+
+fn opened_request(db: &AppDb, files: Vec<PathBuf>) -> PlayResourceFileInvoke {
+    PlayResourceFileInvoke {
+        guard: crate::test_harness::current_playback_guard(db),
+        file: ResourceFileTarget::Opened(lianyin_share::frontend_wake::ForegroundActivation {
+            files,
+            ..Default::default()
+        }),
+        selection: None,
+        queue_name: "Opened".into(),
+    }
+}
+
+// Commit the real workspace without starting a network receiver for the sample addresses.
+async fn submit_files(
+    handler: &Handler,
+    files: Vec<PathBuf>,
+) -> anyhow::Result<lianyin_share::structs::zone_control::ZoneEntryRef> {
+    let input = handler
+        .prepare_file_selection(opened_request(&handler.db, files))
+        .await?;
+    handler
+        .submit_selection_content(input)
+        .await
+        .map(|(selected, _)| selected)
+}
+
+// T2: file manager, exact resource binding and edits share the real workspace.
+#[tokio::test]
+#[serial]
+async fn opened_audio_files_keep_catalog_identity_and_only_reuse_an_unedited_queue() {
+    use lianyin_share::structs::{invoke::RenamePlaylistInvoke, library::Library, zone_control::ZoneSelectedFile};
+
+    let _lock = handler_test_lock().lock().await;
+    let context = HandlerTestContext::new_with_playback("opened-audio-files", true).await;
+    let journey = std::panic::AssertUnwindSafe(async {
+        let zone = context.create_zone("files").await;
+        context.seed_persisted_zone(&zone).unwrap();
+        context.seed_active_authority(&zone).await;
+        let handler = &context.handler;
+        let db = &handler.db;
+        let dir = context.temp_dir.join("managed");
+        fs::create_dir(&dir).unwrap();
+        db.create_library(&Library::new("library".into(), &dir).unwrap())
+            .unwrap();
+        let a = context.temp_dir.join("Ordinary song.wav");
+        let b = dir.join("Ordinary song.wav");
+        let wav = crate::music_player::audio_input::test_wav_mono(48_000, std::iter::repeat_n(0, 96_000));
+        fs::write(&a, wav).unwrap();
+        fs::write(&b, b"second").unwrap();
+        let version = lianyin_media::file_identity::resource_file_version(&fs::metadata(&b).unwrap()).unwrap();
+        let mut known = lianyin_media::metadata::get_basic_music_info_from_version(&b, version);
+        known.private.library_id = Some("library".into());
+        let known_id = known.meta.id.clone();
+        db.observe_local_resources(&[(known, version)]).unwrap();
+
+        let first = submit_files(handler, vec![a.clone()]).await.unwrap();
+        let standalone = db.find_music_scan_entry_by_local_path(&a).unwrap().unwrap();
+        assert!(standalone.library_id.is_none());
+        let matches = db.search_musics("Ordinary", 0, 10).unwrap().items;
+        assert_eq!(matches.len(), 2, "same filename, distinct resources");
+        let id = matches.into_iter().find(|item| item.id != known_id).unwrap().id;
+        assert_eq!(db.get_list_music_ids(&first.queue_id).unwrap(), [id.clone()]);
+        let second = submit_files(handler, vec![b.clone(), dir.clone(), a.clone(), b.clone()])
+            .await
+            .unwrap();
+        assert_eq!(second.queue_id, first.queue_id);
+        assert_eq!(
+            db.get_list_music_ids(&second.queue_id).unwrap(),
+            [known_id.clone(), id, known_id]
+        );
+        assert_eq!(
+            db.find_music_scan_entry_by_local_path(&b)
+                .unwrap()
+                .unwrap()
+                .library_id
+                .as_deref(),
+            Some("library")
+        );
+        let entries = db.get_list_entry_ids(&second.queue_id).unwrap();
+        assert_eq!(entries[0], second.entry_id);
+        let bindings = db.get_queue_entry_sources(&second.queue_id, &entries).unwrap();
+        assert!(matches!(
+            &bindings[&entries[1]].file,
+            Some(ZoneSelectedFile::Instance { instance_id, .. }) if *instance_id == standalone.observation.instance_id
+        ));
+        assert!(submit_files(handler, vec![dir]).await.is_err());
+        handler
+            .rename_playlist(RenamePlaylistInvoke {
+                zone_target: second.target.clone(),
+                remote: None,
+                playlist_id: second.queue_id.clone(),
+                expected_name: "Opened".into(),
+                name: "Keep".into(),
+            })
+            .await
+            .unwrap()
+            .receipt
+            .result
+            .unwrap();
+        // Exercise the actual playback admission with a readable WAV. A user
+        // rename detaches the old queue even when the source is the same.
+        handler.play_resource_file(opened_request(db, vec![a])).await.unwrap();
+        let queues = db.read_zone_queue_directory(second.target).unwrap().queues;
+        let third = queues.iter().find(|queue| queue.name == "Opened").unwrap();
+        assert_ne!(third.id, second.queue_id);
+        assert_eq!(queues.len(), 2);
+        assert_eq!(db.get_list_entry_ids(&second.queue_id).unwrap(), entries);
+    })
+    .catch_unwind()
+    .await;
+    context.cleanup().await;
+    if let Err(panic) = journey {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+// One ordinary Zone queue can carry exact files and independent network sources.
+#[tokio::test]
+#[serial]
+async fn opened_playlist_preserves_occurrences_and_refreshes_only_its_own_queue() {
+    use lianyin_share::structs::{
+        audio_input::QueueAudioSource,
+        invoke::{PlaybackActionFailure, SavePlaylistAsMusiclistInvoke},
+    };
+
+    let _lock = handler_test_lock().lock().await;
+    let context = HandlerTestContext::new_with_playback("opened-playlist", true).await;
+    let journey = std::panic::AssertUnwindSafe(async {
+        let zone = context.create_zone("files").await;
+        context.seed_persisted_zone(&zone).unwrap();
+        context.seed_active_authority(&zone).await;
+        let handler = &context.handler;
+        let db = &handler.db;
+        let path = context.temp_dir.join("Trip.m3u8");
+        let song = context.temp_dir.join("First song.wav");
+        let other = context.temp_dir.join("sub");
+        fs::create_dir(&other).unwrap();
+        let copy = other.join("Trip.m3u8");
+        let wav = crate::music_player::audio_input::test_wav_mono(48_000, std::iter::repeat_n(0, 96_000));
+        fs::write(&song, wav).unwrap();
+        fs::write(
+            &path,
+            concat!(
+                "\u{feff}#EXTM3U\nmissing.wav\nFirst song.wav\n",
+                "#EXTINF:-1,Live\nhttps://example.org/a.m3u8\n",
+                "./First song.wav\nhttps://example.org/a.m3u8\n",
+            ),
+        )
+        .unwrap();
+        fs::write(&copy, "First song.wav\n").unwrap();
+        let first = submit_files(handler, vec![path.clone()]).await.unwrap();
+        let ids = db.get_list_music_ids(&first.queue_id).unwrap();
+        assert_eq!(ids.len(), 4);
+        assert_eq!(ids[0..2], ids[2..]);
+        let entries = db.get_list_entry_ids(&first.queue_id).unwrap();
+        assert_eq!(first.entry_id, entries[0]);
+        assert_ne!(entries[0], entries[2]);
+        let sources = db.get_queue_entry_sources(&first.queue_id, &entries).unwrap();
+        assert!(sources[&entries[0]].file.is_some());
+        assert!(matches!(&sources[&entries[1]].audio_source,
+            Some(QueueAudioSource::Link { url }) if url == "https://example.org/a.m3u8"));
+        assert_eq!(
+            db.read_zone_queue_source_music(&ids[1..2]).unwrap()[0].meta.title,
+            "Live"
+        );
+        assert_eq!(db.get_music_list(&first.queue_id).unwrap().unwrap().name, "Trip");
+        let saved = handler
+            .save_playlist_as_musiclist(SavePlaylistAsMusiclistInvoke {
+                queue: ZoneQueueRef {
+                    target: first.target.clone(),
+                    queue_id: first.queue_id.clone(),
+                },
+                name: "Saved".into(),
+                expected_version: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(db.get_list_music_ids(&saved.musiclist.id).unwrap(), ids);
+        let saved_entries = db.get_list_entry_ids(&saved.musiclist.id).unwrap();
+        let saved_sources = db.get_queue_entry_sources(&saved.musiclist.id, &saved_entries).unwrap();
+        assert_eq!(
+            saved_sources[&saved_entries[1]].audio_source,
+            sources[&entries[1]].audio_source
+        );
+        let second = submit_files(handler, vec![copy.clone()]).await.unwrap();
+        assert_ne!(second.queue_id, first.queue_id, "same name in different directories");
+        assert_eq!(
+            db.get_list_music_ids(&second.queue_id).unwrap(),
+            ids[..1],
+            "exported bare name"
+        );
+        let mix = submit_files(handler, vec![song, path.clone(), copy]).await.unwrap();
+        assert_ne!(mix.queue_id, first.queue_id);
+        assert_eq!(
+            db.get_list_music_ids(&mix.queue_id).unwrap(),
+            [&ids[..1], &ids[..], &ids[..1]].concat()
+        );
+        fs::write(&path, "#EXTINF:-1,New name\nhttps://example.org/a.m3u8\n").unwrap();
+        let refreshed = submit_files(handler, vec![path.clone()]).await.unwrap();
+        assert_eq!(refreshed.queue_id, first.queue_id);
+        assert_eq!(db.get_list_music_ids(&first.queue_id).unwrap(), ids[1..2]);
+        assert_eq!(
+            db.read_zone_queue_source_music(&ids[1..2]).unwrap()[0].meta.title,
+            "New name"
+        );
+        fs::write(&path, "#EXTM3U\n#EXT-X-TARGETDURATION:10\nFirst song.wav\n").unwrap();
+        let stem = "A".repeat(lianyin_share::user_text::NAME_MAX_CHARACTERS);
+        let local = context.temp_dir.join(format!("{stem}B.m3u"));
+        fs::write(&local, "Trip.m3u8\nFirst song.wav\n").unwrap();
+        handler
+            .play_resource_file(opened_request(db, vec![local]))
+            .await
+            .unwrap();
+        let queues = db.read_zone_queue_directory(first.target).unwrap().queues;
+        let playing = queues.iter().find(|q| q.name == stem).unwrap();
+        assert_eq!(db.get_list_music_ids(&playing.id).unwrap(), ids[..1]);
+        let error = handler
+            .play_resource_file(opened_request(db, vec![path]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&PlaybackActionFailure::LocalHlsManifest));
+        assert_eq!(db.get_list_music_ids(&first.queue_id).unwrap(), ids[1..2]);
+    })
+    .catch_unwind()
+    .await;
+    context.cleanup().await;
+    if let Err(panic) = journey {
+        std::panic::resume_unwind(panic);
+    }
+}

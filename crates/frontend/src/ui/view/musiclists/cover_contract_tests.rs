@@ -1,7 +1,6 @@
 use bevy::{asset::AssetPlugin, prelude::*};
 use bevy_resvg::prelude::SvgPlugin;
 use lianyin_share::structs::{
-    emit::RemoteEndpointContent,
     invoke::FavoritedMusiclistInfo,
     music_list::MusicList,
     musiclist_display::MusicListDisplayMeta,
@@ -14,7 +13,6 @@ use super::{
         musiclist_card_display_data_with_remote_context,
     },
     loaders::favorited_musiclist_card_display_data,
-    observers::remote_musiclist_tab_cache_entries,
 };
 use crate::ui::widget::pooled_card_grid::{PooledCardCover, RemoteCoverContext};
 
@@ -133,16 +131,12 @@ fn musiclist_favorites_tab_uses_display_meta_cover_without_local_rederivation() 
 
 #[test]
 fn remote_musiclist_tab_keeps_resolved_cover_hash_through_cache_and_render() {
-    let payload = vec![RemoteEndpointContent {
-        endpoint_id: "endpoint-a".to_string(),
-        display_name: "Endpoint A".to_string(),
-        items: vec![sample_meta()],
-    }];
-
-    let cached = remote_musiclist_tab_cache_entries(&payload);
-    assert_eq!(cached.len(), 1);
-    assert_eq!(cached[0].2[0].resolved_cover_hash, "display-cover");
-
+    let mut world = World::new();
+    world.init_resource::<super::RemoteMusiclistTabData>();
+    world.init_resource::<super::MusiclistImportState>();
+    super::sync_remote_sources(&mut world, &[("endpoint-a", "Endpoint A")]);
+    super::apply_remote_read(&mut world, "endpoint-a", Ok(vec![sample_meta()]));
+    let cached = &world.resource::<super::RemoteMusiclistTabData>().tabs;
     let data = musiclist_card_display_data_with_remote_context(
         &cached[0].2[0],
         Some(RemoteCoverContext {

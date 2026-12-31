@@ -1,12 +1,13 @@
 use bevy::{ecs::world::CommandQueue, prelude::*};
-use lianyin_share::structs::{
-    permission::Permissions,
-    player_state::{PlaybackControlAction, PlaybackState},
-};
+use lianyin_share::structs::{permission::Permissions, player_state::PlaybackState};
 
 use crate::ui::{
-    playback_display_clock::PlaybackDisplayClock, playback_projection::current_zone::CurrentZonePlaybackProjection,
-    ui_event::WarningEvent, widget::control_bar::handlers::control_bar_capabilities,
+    playback_display_clock::PlaybackDisplayClock,
+    playback_projection::SourceProblem,
+    playback_projection::current_zone::CurrentZonePlaybackProjection,
+    playback_projection::output_names::{ZoneOutputNames, output_display_name},
+    ui_event::WarningEvent,
+    widget::control_bar::handlers::control_bar_capabilities,
 };
 
 pub(crate) const PLAYBACK_ACTION_FAILED_KEY: &str = "playback-action-failed";
@@ -127,7 +128,7 @@ pub(super) fn playback_action_was_cancelled(error: &anyhow::Error) -> bool {
 fn playback_failure_warning_key(error: &anyhow::Error) -> &'static str {
     use lianyin_share::structs::{
         invoke::PlaybackActionFailure,
-        request::{PlaybackSourceCause as Cause, PlaybackSourceFailure, PlaybackSourceIo as Io},
+        request::PlaybackSourceFailure,
         zone_control::{ZoneAccessError, ZoneCommandAttemptError, ZoneCommandError, ZoneInputFailure},
     };
 
@@ -151,11 +152,8 @@ fn playback_failure_warning_key(error: &anyhow::Error) -> &'static str {
     if playback_action_unconfirmed(error) {
         return "playback-action-unconfirmed";
     }
-    if error
-        .downcast_ref::<PlaybackSourceFailure>()
-        .is_some_and(|failure| matches!(failure.cause, Cause::TransportTimeout | Cause::Io(Io::TimedOut)))
-    {
-        return "playback-source-timeout";
+    if let Some(failure) = error.downcast_ref::<PlaybackSourceFailure>() {
+        return SourceProblem::from(*failure).message;
     }
     let failure = error.downcast_ref::<PlaybackActionFailure>().copied().or_else(|| {
         error
@@ -163,6 +161,8 @@ fn playback_failure_warning_key(error: &anyhow::Error) -> &'static str {
             .find_map(|cause| cause.downcast_ref::<PlaybackActionFailure>().copied())
     });
     match failure {
+        Some(PlaybackActionFailure::NoReadableAudioFiles) => "opened-files-unavailable",
+        Some(PlaybackActionFailure::LocalHlsManifest) => "opened-playlist-hls",
         Some(PlaybackActionFailure::RemoteSourceConnection) => "playback-source-connection-failed",
         Some(PlaybackActionFailure::RemoteSourceAccessDenied) => "playback-source-access-denied",
         Some(PlaybackActionFailure::RemoteSourceUnavailable) => "playback-source-unavailable",
@@ -174,6 +174,8 @@ fn playback_failure_warning_key(error: &anyhow::Error) -> &'static str {
 pub(super) fn warn_on_current_zone_playback_error(
     projection: Option<Res<CurrentZonePlaybackProjection>>,
     mut feedback: ResMut<PlaybackFailureFeedbackState>,
+    directories: Query<&ZoneOutputNames>,
+    i18n: Res<crate::i18n::I18n>,
     cache: Option<Res<crate::ui::player_state_cache::PlayerStateCache>>,
     mut commands: Commands,
 ) {
@@ -198,6 +200,24 @@ pub(super) fn warn_on_current_zone_playback_error(
     let Some(target) = projection.as_deref().and_then(CurrentZonePlaybackProjection::target) else {
         return;
     };
+    if notices.is_empty() {
+        // The normal playback path needs neither a cloned target nor a notice set.
+        if cache.is_none() {
+            feedback.source_notices.remove(target);
+        }
+        if !entered_error {
+            return;
+        }
+        let key = cache
+            .as_deref()
+            .and_then(|cache| crate::ui::playback_projection::outputs::output_failure_key(cache, target))
+            .unwrap_or(PLAYBACK_RUNTIME_FAILED_KEY);
+        commands.trigger(WarningEvent {
+            i18n_key: key.to_string(),
+            args: Default::default(),
+        });
+        return;
+    }
     let observed = feedback.source_notices.entry(target.clone()).or_default();
     observed.retain(|id| notices.iter().any(|notice| notice.notice_id == *id));
     for notice in notices {
@@ -205,45 +225,11 @@ pub(super) fn warn_on_current_zone_playback_error(
             continue;
         }
         use lianyin_share::structs::player_state::SourceFailureNoticeScope;
-        use lianyin_share::structs::request::{
-            PlaybackSourceCause as Cause, PlaybackSourceIo as Io, PlaybackSourceScope, PlaybackSourceStage,
-        };
-        let reason = match notice.failure.cause {
-            Cause::Io(Io::PermissionDenied) | Cause::HttpStatus(401 | 403) => "access",
-            Cause::SourceResolutionUnavailable | Cause::Io(Io::NotFound) | Cause::HttpStatus(404 | 410) => {
-                "unavailable"
-            }
-            Cause::HttpStatus(500..=599) => "service",
-            Cause::TransportTimeout | Cause::Io(Io::TimedOut) => "timeout",
-            Cause::TransportConnection
-            | Cause::Transport
-            | Cause::Io(
-                Io::BrokenPipe | Io::ConnectionRefused | Io::ConnectionReset | Io::ConnectionAborted | Io::NotConnected,
-            ) => "connection",
-            Cause::Unsupported
-                if notice.failure.stage == PlaybackSourceStage::Read
-                    && notice.failure.scope == PlaybackSourceScope::InputStream =>
-            {
-                "webpage"
-            }
-            Cause::DecodeError
-            | Cause::Unsupported
-            | Cause::LimitError
-            | Cause::ResetRequired
-            | Cause::Io(Io::InvalidData | Io::Unsupported) => "decode",
-            _ => "unknown",
-        };
-        let mut args = std::collections::HashMap::from([("reason".into(), reason.to_owned())]);
+        let problem = SourceProblem::from(notice.failure);
+        let mut args = std::collections::HashMap::from([("reason".into(), i18n.t(problem.message))]);
         let key = match &notice.scope {
             SourceFailureNoticeScope::CommonSource => {
-                let can_retry = matches!(
-                    playback_state,
-                    Some(PlaybackState::Stopped | PlaybackState::Paused | PlaybackState::Error)
-                ) && snapshot
-                    .and_then(|state| state.playback_control)
-                    .is_some_and(|control| {
-                        control.next_action == PlaybackControlAction::Play && !control.waiting_for_playback
-                    })
+                let can_retry = snapshot.is_some_and(crate::ui::playback_projection::can_retry_source)
                     && cache.as_deref().is_some_and(|cache| {
                         control_bar_capabilities(cache, &target.zone_id)
                             .is_ok_and(|caps| caps.allows(Permissions::ZONE_TRANSPORT))
@@ -255,19 +241,25 @@ pub(super) fn warn_on_current_zone_playback_error(
                 }
             }
             SourceFailureNoticeScope::Target { device_id } => {
-                args.insert("target".into(), device_id.clone());
+                let cached = cache
+                    .as_deref()
+                    .and_then(|cache| cache.saved_output_name(target, device_id));
+                let name = output_display_name(target, device_id, directories.iter(), cached, &i18n)
+                    .unwrap_or_else(|| i18n.t("zone-clients-output"));
+                args.insert("target".into(), name);
+                if problem.retryable
+                    && let Some(status) = cache.as_deref().and_then(|cache| {
+                        crate::ui::playback_projection::outputs::recovery_key(cache, target, device_id)
+                    })
+                {
+                    args.insert("reason".into(), i18n.t(status));
+                }
                 "playback-source-target-failed"
             }
         };
         commands.trigger(WarningEvent {
             i18n_key: key.into(),
             args,
-        });
-    }
-    if entered_error && notices.is_empty() {
-        commands.trigger(WarningEvent {
-            i18n_key: PLAYBACK_RUNTIME_FAILED_KEY.to_string(),
-            args: Default::default(),
         });
     }
 }
@@ -374,8 +366,8 @@ mod tests {
             ),
             (
                 "playback-source-service-unavailable",
-                "音源服务暂时不可用，请稍后重试。",
-                "The audio source service is temporarily unavailable. Please try again later.",
+                "音源服务暂时不可用。",
+                "The audio source service is temporarily unavailable.",
             ),
             (
                 "playback-source-timeout",
@@ -489,6 +481,9 @@ mod tests {
 
     #[test]
     fn playback_runtime_error_system_emits_warning_only_on_entry_edge() {
+        use lianyin_share::structs::player_state::{
+            PreciseSyncFailure, ZoneAuthoritySummary, ZoneSyncSnapshot, ZoneSyncState,
+        };
         let mut cache = PlayerStateCache::default();
         assert!(cache.apply_control_authority_snapshot(&ZoneControlAuthoritySnapshot {
             local_endpoint_id: Some(crate::zone_test_support::target("").host_endpoint_id),
@@ -496,7 +491,13 @@ mod tests {
             authority: ZoneControlAuthorityState::Active {
                 target: crate::zone_test_support::target("zone-a".to_string())
             },
-            summaries: Vec::new(),
+            summaries: vec![ZoneAuthoritySummary {
+                zone_id: "zone-a".into(),
+                sync_state: ZoneSyncState::Frozen,
+                snapshot_version: Some(1),
+                can_accept_controls: false,
+                is_available: false,
+            }],
         }));
 
         let mut app = App::new();
@@ -535,10 +536,21 @@ mod tests {
         );
 
         apply_state(&mut app, PlaybackState::Paused);
+        assert!(
+            app.world_mut()
+                .resource_mut::<PlayerStateCache>()
+                .apply_zone_sync_snapshot(&ZoneSyncSnapshot {
+                    zone_id: "zone-a".into(),
+                    snapshot_version: 1,
+                    sync_state: ZoneSyncState::Frozen,
+                    sync_failure: Some(PreciseSyncFailure::TeardownUnproven),
+                    ..Default::default()
+                })
+        );
         apply_state(&mut app, PlaybackState::Error);
         assert_eq!(
             app.world().resource::<CapturedWarnings>().0,
-            vec!["playback-runtime-failed", "playback-runtime-failed"]
+            vec!["playback-runtime-failed", "zone-output-teardown-unproven"]
         );
     }
     // T2: real cache/authority projection and scheduled WarningEvent observers;
@@ -571,6 +583,32 @@ mod tests {
                 },
             }],
         };
+        // A generic error or a single failed output does not make the
+        // current track a source retry. A common failure with Play does.
+        let mut state = PlayerState {
+            playback_state: Some(PlaybackState::Error),
+            playback_control: Some(lianyin_share::structs::player_state::PlaybackControlProjection {
+                next_action: lianyin_share::structs::player_state::PlaybackControlAction::Play,
+                waiting_for_playback: false,
+            }),
+            ..Default::default()
+        };
+        use crate::ui::playback_projection::can_retry_source;
+        assert!(!can_retry_source(&state));
+        state.source_failure = Some(notices.clone());
+        assert!(!can_retry_source(&state));
+        state.source_failure.as_mut().unwrap().notices[0].scope = SourceFailureNoticeScope::CommonSource;
+        assert!(can_retry_source(&state));
+        state.source_failure.as_mut().unwrap().notices[0].failure = PlaybackSourceFailure {
+            stage: PlaybackSourceStage::Codec,
+            scope: PlaybackSourceScope::Decode,
+            cause: PlaybackSourceCause::Unsupported,
+        };
+        assert!(!can_retry_source(&state));
+        state.source_failure.as_mut().unwrap().notices[0].failure = failure;
+        state.playback_control.as_mut().unwrap().waiting_for_playback = true;
+        assert!(!can_retry_source(&state));
+
         let mut cache = PlayerStateCache::default();
         assert!(cache.apply_control_authority_snapshot(&ZoneControlAuthoritySnapshot {
             local_endpoint_id: Some(crate::zone_test_support::target("").host_endpoint_id),
@@ -615,6 +653,19 @@ mod tests {
             refresh_current_zone_projection_resource(app.world_mut());
             app.update();
         };
+        // The notification must work even if the output settings page was never opened.
+        app.world_mut().resource_mut::<PlayerStateCache>().apply_zone_roster(&[
+            lianyin_share::structs::player_state::ZoneInfo {
+                id: "zone-a".into(),
+                name: "Study".into(),
+                devices: vec!["target-a".into()],
+                output_device_names: [("target-a".to_owned(), "Desk speaker".to_owned())].into(),
+                playback_state: PlaybackState::Playing,
+                current_track: None,
+                volume: 1.0,
+                sort_order: 0,
+            },
+        ]);
         apply(&mut app, Some(notices.clone()));
         assert_eq!(
             app.world().resource::<CapturedWarnings>().0,
@@ -623,7 +674,7 @@ mod tests {
         let messages = &app.world().resource::<CapturedMessages>().0;
         assert_eq!(messages.len(), 1);
         let message = &messages[0];
-        assert!(message.contains("target-a"));
+        assert!(message.contains("Desk speaker"));
         assert!(message.contains("Reading the audio source timed out."));
         assert!(!message.contains("Press Play"));
 

@@ -241,17 +241,15 @@ fn parse(
                         }
                         let name = url.path_segments().and_then(|mut s| s.next_back()).unwrap_or_default();
                         let name = decode_name(name)?;
-                        let extension = name.rsplit('.').next().unwrap_or_default().to_owned();
-                        if lianyin_media::metadata::normalize_audio_format(&extension).is_none() {
+                        let Some(format) = lianyin_media::metadata::audio_file_format(std::path::Path::new(&name))
+                        else {
                             continue;
-                        }
+                        };
                         let mut music = Music::default();
                         music.meta.title = name.clone();
                         music.meta.file_name = name;
                         music.meta.size = accepted.size.unwrap_or(0);
-                        music.detail.format = lianyin_media::normalize_audio_format(&extension)
-                            .unwrap_or(&extension)
-                            .to_owned();
+                        music.detail.format = format.to_owned();
                         result.files.push(ExternalEntry {
                             native_id: url.path().to_owned(),
                             music,

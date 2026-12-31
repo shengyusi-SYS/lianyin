@@ -1,4 +1,5 @@
 //! 文件管理跟随明确实例；目录资料和资源观察分别用于显示与操作。
+use super::statistics::{format_dsd, format_file_size};
 use crate::{plugin::AsyncTask, ui::popup::PopupLayer};
 use bevy::{ecs::world::CommandQueue, prelude::*};
 use lianyin_share::structs::{
@@ -110,7 +111,7 @@ impl Plugin for MusicDetailDialogPlugin {
         artwork::install(app);
         like::install(app);
         positions::install(app);
-        app.add_systems(Update, crate::ui::observer::cache_actions::sync_play_buttons)
+        app.add_systems(Update, crate::ui::observer::file_actions::sync_play_buttons)
             .add_observer(open_music_detail)
             .add_observer(refresh_music_detail)
             .add_observer(save_music_detail)
@@ -333,7 +334,10 @@ fn audio_facts(music: &Music) -> Vec<(&'static str, String)> {
         (
             "music-detail-sample-rate",
             (detail.sample_rate > 0)
-                .then(|| format!("{} Hz", detail.sample_rate))
+                .then(|| {
+                    format_dsd(&detail.codec, detail.sample_rate, false)
+                        .unwrap_or_else(|| format!("{} Hz", detail.sample_rate))
+                })
                 .unwrap_or_default(),
         ),
         (
@@ -343,19 +347,6 @@ fn audio_facts(music: &Music) -> Vec<(&'static str, String)> {
                 .unwrap_or_default(),
         ),
     ]
-}
-
-pub(crate) fn format_file_size(bytes: u64) -> String {
-    let units = ["B", "KB", "MB", "GB", "TB"];
-    let unit = units
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(index, _)| bytes >= 1000u64.pow(*index as u32));
-    match unit {
-        Some((index, unit)) if index > 0 => format!("{:.1} {unit}", bytes as f64 / 1000_f64.powi(index as i32)),
-        _ => format!("{bytes} B"),
-    }
 }
 
 fn detail_target(state: &MusicDetailState) -> MusicFileDetailTarget {
@@ -404,7 +395,7 @@ fn save_detail(world: &mut World, owner: Entity, request: SaveToLibraryInvoke) {
     let generation = state.generation;
     state.busy = true;
     presentation::sync_controls(world, owner);
-    world.trigger(crate::ui::observer::cache_actions::save(
+    world.trigger(crate::ui::observer::file_actions::save(
         request,
         move |world, outcome| {
             if live_detail(world, owner).is_none_or(|state| state.generation != generation) {
@@ -1264,10 +1255,9 @@ mod tests {
         // content remains visible while that read completes.
         let cover = app
             .world_mut()
-            .query::<&PooledCardCover>()
+            .query_filtered::<Entity, With<PooledCardCover>>()
             .single(app.world())
-            .unwrap()
-            .entity;
+            .unwrap();
         let fallback = app
             .world_mut()
             .query_filtered::<Entity, With<PooledCardCoverFallback>>()

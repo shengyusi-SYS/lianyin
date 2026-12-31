@@ -166,6 +166,35 @@ fn pointer_policy_blocks_native_actions_and_menu_close_after_drag() {
 }
 
 #[test]
+fn tab_press_ends_on_drag_without_stealing_selection() {
+    let mut app = app();
+    app.add_plugins((bevy::ui_widgets::TabPlugin, crate::TabBarPlugin));
+    let bar = app
+        .world_mut()
+        .spawn(crate::compact_tab_bar(&["Local", "Remote"], 0))
+        .id();
+    let tab = crate::tab_button(app.world(), bar, 1).unwrap();
+    let pointer = PointerId::Mouse;
+    let primary = PointerButton::Primary;
+    frame(&mut app, pointer, PointerAction::Press(primary), 20., Some(tab));
+    assert!(app.world().get::<bevy::ui::Pressed>(tab).is_some());
+    frame(
+        &mut app,
+        pointer,
+        PointerAction::Move { delta: Vec2::X * 40. },
+        60.,
+        Some(tab),
+    );
+    assert!(app.world().get::<bevy::ui::Pressed>(tab).is_none());
+    frame(&mut app, pointer, PointerAction::Release(primary), 60., Some(tab));
+    assert_eq!(app.world().get::<crate::TabBar>(bar).unwrap().active_index, 0);
+    frame(&mut app, pointer, PointerAction::Press(primary), 60., Some(tab));
+    frame(&mut app, pointer, PointerAction::Release(primary), 60., Some(tab));
+    assert_eq!(app.world().get::<crate::TabBar>(bar).unwrap().active_index, 1);
+    assert!(app.world().get::<bevy::ui::Pressed>(tab).is_none());
+}
+
+#[test]
 fn pointer_policy_allows_small_motion_and_keyboard_during_another_drag() {
     let mut app = app();
     let first = app.world_mut().spawn(Button).id();

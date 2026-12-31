@@ -190,6 +190,12 @@ pub enum RemoteSongCoverResult {
 
 pub type GetRemoteSongCoverReturn = RemoteSongCoverResult;
 
+/// Only transport interruptions and temporary service failures carry this
+/// context. Absence, policy and stale references must not start a retry.
+#[derive(Debug, thiserror::Error)]
+#[error("cover transfer temporarily unavailable")]
+pub struct CoverTemporarilyUnavailable;
+
 /// 按需补全封面：后端从 DB 查找来源端点自动路由下载（调用方无需知道 endpoint_id）
 #[derive(Default)]
 pub struct EnsureCoversInvoke {

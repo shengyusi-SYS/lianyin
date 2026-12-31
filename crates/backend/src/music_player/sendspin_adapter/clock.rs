@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::Mutex;
 use sendspin::sync::{Clock, ClockHealthSnapshot, ClockSync, ClockUpdateOutcome};
 
+use crate::music_player::sync::{monotonic_clock::monotonic_usec, queue_depth::PRECISE_START_SAFETY_MARGIN_MS};
+
 /// Local PCM timestamps and scheduled starts already belong to this clock.
 /// A fresh Sendspin DefaultClock has a different epoch on Windows/macOS and
 /// a different OS clock source on Linux; zero offset cannot bridge them.
@@ -13,7 +15,7 @@ struct ZoneClock;
 
 impl Clock for ZoneClock {
     fn now_micros(&self) -> i64 {
-        crate::music_player::sync::monotonic_clock::monotonic_usec()
+        monotonic_usec()
     }
 }
 
@@ -21,6 +23,7 @@ impl Clock for ZoneClock {
 pub(crate) struct CanonicalEndpointClock {
     clock: Arc<dyn Clock>,
     same_clock: bool,
+    local_delta_us: i64,
     diagnostic_id: u64,
     sync: Arc<Mutex<ClockSync>>,
     session_epoch: Arc<AtomicU64>,
@@ -47,13 +50,31 @@ impl CanonicalEndpointClock {
         } else {
             ClockSync::new(Arc::clone(&clock))
         };
+        let before = clock.now_micros();
         Self {
             sync: Arc::new(Mutex::new(sync)),
+            local_delta_us: monotonic_usec().saturating_sub(before),
             clock,
             same_clock,
             diagnostic_id: NEXT_CLOCK_DIAGNOSTIC_ID.fetch_add(1, Ordering::Relaxed),
             session_epoch: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    /// Only compare elapsed time on this machine. A suspended renderer clock
+    /// can leave a perfectly fresh-looking estimate in the previous epoch.
+    pub(crate) fn suspend_gap_us(&mut self) -> Option<i64> {
+        if self.same_clock {
+            return None;
+        }
+        let before = self.clock.now_micros();
+        let continuous = monotonic_usec();
+        let after = self.clock.now_micros();
+        // Bracket the continuous reading so preemption cannot look like sleep.
+        let lower = continuous.saturating_sub(after);
+        let previous_upper = std::mem::replace(&mut self.local_delta_us, continuous.saturating_sub(before));
+        let gap = lower.saturating_sub(previous_upper);
+        (gap > PRECISE_START_SAFETY_MARGIN_MS as i64 * 1_000).then_some(gap)
     }
 
     pub(crate) fn capability(&self) -> EndpointClockCapability {
@@ -74,6 +95,8 @@ impl CanonicalEndpointClock {
     /// Fence every previously minted capability before replacing the session owner.
     pub(crate) fn reset_session(&mut self) -> EndpointClockCapability {
         self.session_epoch.fetch_add(1, Ordering::AcqRel);
+        // A running renderer holds the raw Arc, not the epoch-checked capability.
+        self.sync.lock().reset();
         let sync = if self.same_clock {
             ClockSync::new_same_clock(Arc::clone(&self.clock))
         } else {
@@ -107,7 +130,7 @@ impl EndpointClockCapability {
         self.diagnostic_id
     }
 
-    fn validate(&self) -> Result<(), ClockCapabilityError> {
+    pub(crate) fn validate(&self) -> Result<(), ClockCapabilityError> {
         (self.session_epoch.load(Ordering::Acquire) == self.captured_epoch)
             .then_some(())
             .ok_or(ClockCapabilityError::StaleSession)
@@ -432,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_gate0_integration_clock_owner_session_reset_fences_old_capability() {
+    fn endpoint_clock_session_reset_fences_old_capability_and_renderer() {
         let clock = Arc::new(ManualEndpointClock::new(1_000_000));
         let mut owner = CanonicalEndpointClock::new(clock.clone());
         let old_capability = owner.capability();
@@ -440,10 +463,16 @@ mod tests {
         assert!(old_capability.shares_owner_with(&old_renderer_clock));
 
         settle_capability(&old_capability, &clock, 1_000_000);
-        clock.set(1_900_100 + 5_000_001);
-        assert!(old_capability.health().unwrap().stale);
+        // After suspend the renderer clock can still see a fresh, settled
+        // filter even though its mapping to the remote Zone is no longer valid.
+        assert!(!old_capability.health().unwrap().stale);
+        assert!(owner.suspend_gap_us().is_none());
+        owner.local_delta_us -= 26_780_000;
+        assert!(owner.suspend_gap_us().unwrap() > 26_000_000);
+        assert!(owner.suspend_gap_us().is_none());
 
         let new_capability = owner.reset_session();
+        assert!(!old_renderer_clock.lock().is_synchronized());
         assert_eq!(old_capability.health(), Err(ClockCapabilityError::StaleSession));
         assert_eq!(
             old_capability.update(10_000_000, 10_005_000, 10_005_000, 10_000_100),

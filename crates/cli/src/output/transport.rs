@@ -1,6 +1,9 @@
 use super::*;
 use lianyin_local_ipc::contract::PlaybackCommand;
-use lianyin_share::structs::{invoke::PlaybackReceipt, player_state::PlayerState};
+use lianyin_share::structs::{
+    invoke::PlaybackReceipt,
+    player_state::{OutputFeedback, PlayerState, PreciseSyncFailure, ZoneOutputStatus},
+};
 
 pub(super) fn render(lines: &mut Vec<String>, data: &Value, command: &PlaybackCommand, ctx: &Context) -> Result<()> {
     match command {
@@ -212,6 +215,7 @@ pub(super) fn status(lines: &mut Vec<String>, data: &Value, ctx: &Context) -> Re
             lianyin_share::volume::gain_to_percent(volume)
         ));
     }
+    let mut excluded_details = Vec::new();
     if let Some(sync) = data.get("sync").filter(|value| !value.is_null()) {
         if let Some(value) = sync["source_preference"].as_str() {
             summary.push(label(ctx, value).into());
@@ -222,26 +226,34 @@ pub(super) fn status(lines: &mut Vec<String>, data: &Value, ctx: &Context) -> Re
         if let Some(outputs) = sync["participants"].as_array() {
             summary.push(message!(ctx, "{} outputs", "{} 个输出", outputs.len()));
         }
-        if let Some(phase) = sync["sync_state"]
-            .as_str()
-            .filter(|phase| !matches!(*phase, "Locked" | "Disabled"))
-        {
-            summary.push(label(ctx, phase).into());
-        }
-        field(
-            ctx,
-            lines,
-            ctx.locale.text("Sync failure", "同步失败"),
-            sync,
-            "/sync_failure",
+        let excluded = sync["excluded_devices"].as_array().map_or(&[][..], Vec::as_slice);
+        let status = ZoneOutputStatus::from_execution(
+            sync["execution_active"] == true,
+            decode(&sync["sync_failure"])?,
+            decode(&sync["sync_state"])?,
+            excluded.len(),
         );
-        if let Some(excluded) = sync["excluded_devices"].as_array().filter(|items| !items.is_empty()) {
-            let reasons = excluded
-                .iter()
-                .filter_map(|item| item["reason"].as_str())
-                .map(|value| label(ctx, value))
-                .collect::<Vec<_>>()
-                .join(", ");
+        if let Some(message) = output_status_label(status, ctx) {
+            summary.push(message.into());
+        }
+        if !excluded.is_empty() {
+            let mut reasons = Vec::with_capacity(excluded.len());
+            for device in excluded {
+                let reason = match status.feedback(decode(&device["feedback"])?) {
+                    Some(OutputFeedback::HeadphonesDisconnected) => {
+                        ctx.locale.text("headphones disconnected", "耳机已断开")
+                    }
+                    Some(OutputFeedback::Preparing) => ctx.locale.text("preparing output", "正在准备输出"),
+                    Some(OutputFeedback::Recovering) => ctx.locale.text("recovering", "正在恢复"),
+                    None => label(ctx, string(device, "/reason")?),
+                };
+                reasons.push(reason);
+                if ctx.details {
+                    let id = string(device, "/device_id")?;
+                    excluded_details.push(message!(ctx, "Excluded: {id} · {reason}", "未参与：{id} · {reason}"));
+                }
+            }
+            let reasons = reasons.join(", ");
             summary.push(message!(
                 ctx,
                 "{} outputs excluded: {reasons}",
@@ -343,17 +355,7 @@ pub(super) fn status(lines: &mut Vec<String>, data: &Value, ctx: &Context) -> Re
                 lines.push(parts.join(" · "));
             }
         }
-        if let Some(excluded) = data.pointer("/sync/excluded_devices").and_then(Value::as_array) {
-            for device in excluded {
-                lines.push(message!(
-                    ctx,
-                    "Excluded: {} · {}",
-                    "未参与：{} · {}",
-                    string(device, "/device_id")?,
-                    label(ctx, string(device, "/reason")?)
-                ));
-            }
-        }
+        lines.extend(excluded_details);
     }
     if let Some(failure) = state.source_failure {
         for notice in failure.notices {
@@ -366,6 +368,19 @@ pub(super) fn status(lines: &mut Vec<String>, data: &Value, ctx: &Context) -> Re
         line.retain(lianyin_share::user_text::is_allowed_single_line_character);
     }
     Ok(())
+}
+
+fn output_status_label(status: ZoneOutputStatus, ctx: &Context) -> Option<&'static str> {
+    use ZoneOutputStatus::*;
+    Some(match status {
+        Inactive | Active => return None,
+        Stabilizing => ctx.locale.text("stabilizing sync", "同步调整中"),
+        Failed(PreciseSyncFailure::NoReadyParticipants) => ctx.locale.text("no output is ready", "没有就绪的输出"),
+        Failed(PreciseSyncFailure::AllParticipantsFailed) => ctx.locale.text("all outputs failed", "所有输出均不可用"),
+        Failed(PreciseSyncFailure::TeardownUnproven) => {
+            ctx.locale.text("output shutdown unconfirmed", "无法确认输出已停止")
+        }
+    })
 }
 
 fn time(ms: u64) -> String {
@@ -404,7 +419,7 @@ pub(super) fn label<'a>(ctx: &Context, value: &'a str) -> &'a str {
         "PermissionRevoked" => ctx.locale.text("permission revoked", "授权已撤回"),
         "LeaseExpired" => ctx.locale.text("lease expired", "使用权已到期"),
         "RuntimeRouteChanged" => ctx.locale.text("output route changed", "输出连接已变化"),
-        "Unavailable" => ctx.locale.text("unavailable", "不可用"),
+        "Unavailable" | "RemoteDefaultOutputUnavailable" => ctx.locale.text("unavailable", "不可用"),
         _ => value,
     }
 }

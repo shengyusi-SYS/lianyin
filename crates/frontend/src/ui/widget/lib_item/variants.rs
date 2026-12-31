@@ -9,6 +9,7 @@ use lianyin_share::structs::library::{Library, RootLibraryScrapeStatsSnapshot};
 use ui_widget::design_system::{self as ds, ButtonKind};
 use ui_widget::{ThemeBorderColor, ThemeHoverBackgroundColor, ThemeTextColor, tokens};
 
+use super::super::catalog_cover::CatalogCover;
 use super::cover::library_cover_bundle;
 use super::{CatalogLibraryOpen, UiLibraryItem, WidgetLibItem};
 
@@ -358,7 +359,7 @@ impl WidgetLibItem {
         );
 
         let cover = (
-            library_cover_bundle(self.icons.clone(), lib.meta.cover_hash.clone(), 48.0),
+            library_cover_bundle(self.icons.clone(), lib.meta.cover_hash.clone(), None, 48.0),
             ClassList::new("ordinary-home-media-cover"),
         );
 
@@ -506,8 +507,7 @@ impl WidgetLibItem {
                 (
                     Name::new("local_library_details"),
                     Node::default(),
-                    ds::icon_button_root(action_label, ButtonKind::Ghost),
-                    children![ds::button_icon(self.icons.more())],
+                    ds::icon_button_bundle(action_label, self.icons.more(), ButtonKind::Ghost),
                     observe(super::actions::open_local_library_actions),
                 ),
             ),
@@ -545,6 +545,12 @@ pub(crate) fn patch_local_library_card(
         .iter_descendants(entity)
         .collect();
     for child in descendants {
+        if let Some(cover) = world.get::<CatalogCover>(child) {
+            if !cover.matches(&lib.meta.cover_hash, None) {
+                CatalogCover::bind(world, child, lib.meta.cover_hash.clone(), None);
+            }
+            continue;
+        }
         crate::ui::widget::catalog_update_dialog::refresh_target_source(
             world,
             child,

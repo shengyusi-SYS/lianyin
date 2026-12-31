@@ -33,64 +33,50 @@ struct FinalValues(Vec<f32>);
 // T2: the public slider scene and actual Bevy layout with a fractional thumb size.
 // Synthetic ComputedNode values cannot expose position-dependent size rounding.
 #[test]
-fn native_and_legacy_slider_thumbs_keep_physical_size_while_advancing() {
-    for legacy in [false, true] {
-        let mut app = crate::router_setup::test_support::normal_ui_layout_app_with_native_widgets();
-        let slider = if legacy {
-            app.world_mut()
-                .spawn(ui_widget::slider(
-                    ui_widget::SliderProps {
-                        max: 100.0,
-                        ..default()
-                    },
-                    (),
-                ))
-                .id()
-        } else {
-            app.world_mut().spawn_scene(ds::slider(0.0, 0.0, 100.0)).unwrap().id()
-        };
-        app.world_mut().entity_mut(slider).insert(Node {
-            width: px(160.0),
-            height: px(30.0),
-            ..default()
-        });
-        let thumb = app.world().get::<Children>(slider).unwrap().iter().last().unwrap();
-        app.world_mut().entity_mut(thumb).insert(Node {
-            position_type: PositionType::Absolute,
-            width: px(10.5),
-            height: px(10.5),
-            ..default()
-        });
-        app.finish();
-        app.cleanup();
+fn native_slider_thumb_keeps_physical_size_while_advancing() {
+    let mut app = crate::router_setup::test_support::normal_ui_layout_app_with_native_widgets();
+    let slider = app.world_mut().spawn_scene(ds::slider(0.0, 0.0, 100.0)).unwrap().id();
+    app.world_mut().entity_mut(slider).insert(Node {
+        width: px(160.0),
+        height: px(30.0),
+        ..default()
+    });
+    let thumb = app.world().get::<ds::DesignSlider>(slider).unwrap().thumb;
+    app.world_mut().entity_mut(thumb).insert(Node {
+        position_type: PositionType::Absolute,
+        width: px(10.5),
+        height: px(10.5),
+        ..default()
+    });
+    app.finish();
+    app.cleanup();
+    app.update();
+    app.update();
+    let mut widths = Vec::new();
+    let mut centers = Vec::new();
+    for value in 0..=80 {
+        app.world_mut()
+            .entity_mut(slider)
+            .insert(SliderValue(value as f32 * 0.25));
         app.update();
         app.update();
-        let mut widths = Vec::new();
-        let mut centers = Vec::new();
-        for value in 0..=80 {
-            app.world_mut()
-                .entity_mut(slider)
-                .insert(SliderValue(value as f32 * 0.25));
-            app.update();
-            app.update();
-            widths.push(app.world().get::<ComputedNode>(thumb).unwrap().size().x);
-            centers.push(app.world().get::<UiGlobalTransform>(thumb).unwrap().translation.x);
-        }
-        let min = widths.iter().copied().fold(f32::INFINITY, f32::min);
-        let max = widths.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        assert!(
-            min > 0.0,
-            "fixture must lay out a visible physical thumb, measured {min}..{max}"
-        );
-        assert!(
-            max - min < 0.001,
-            "legacy={legacy}: advancing changed physical thumb width: {min}..{max}"
-        );
-        assert!(
-            centers.last().unwrap() - centers.first().unwrap() > 20.0,
-            "progress must still move the thumb"
-        );
+        widths.push(app.world().get::<ComputedNode>(thumb).unwrap().size().x);
+        centers.push(app.world().get::<UiGlobalTransform>(thumb).unwrap().translation.x);
     }
+    let min = widths.iter().copied().fold(f32::INFINITY, f32::min);
+    let max = widths.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        min > 0.0,
+        "fixture must lay out a visible physical thumb, measured {min}..{max}"
+    );
+    assert!(
+        max - min < 0.001,
+        "advancing changed physical thumb width: {min}..{max}"
+    );
+    assert!(
+        centers.last().unwrap() - centers.first().unwrap() > 20.0,
+        "progress must still move the thumb"
+    );
 }
 
 fn app() -> App {
@@ -556,25 +542,13 @@ fn player_control_panel_exposes_page_scale_and_lazy_glass_disclosure() {
         // model value: an early visual projection used to show the raw tick
         // for one frame, then snap back to the normalized preference.
         let world = app.world_mut();
-        let descendants = world
-            .query::<&Children>()
-            .query(world)
-            .iter_descendants(scale)
-            .collect::<Vec<_>>();
-        let thumb = descendants
-            .iter()
-            .find(|&&entity| world.get::<bevy::ui_widgets::SliderThumb>(entity).is_some())
-            .and_then(|&entity| world.get::<Node>(entity))
-            .unwrap();
+        let slider = world.get::<ds::DesignSlider>(scale).unwrap();
+        let thumb = world.get::<Node>(slider.thumb).unwrap();
         let Val::Px(left) = thumb.left else {
             panic!("native thumb has a pixel position")
         };
         assert!((left - (tick - 50.0) / 75.0 * 100.0).abs() < 0.01);
-        let fill = descendants
-            .iter()
-            .find(|&&entity| world.get::<ds::SliderFill>(entity).is_some())
-            .and_then(|&entity| world.get::<Node>(entity))
-            .unwrap();
+        let fill = world.get::<Node>(slider.fill).unwrap();
         let Val::Percent(width) = fill.width else {
             panic!("slider fill has a percentage width")
         };

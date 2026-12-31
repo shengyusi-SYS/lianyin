@@ -1,4 +1,4 @@
-use crate::{i18n::I18n, plugin::svg_icon::ResSvgIcons, ui::layout::OrdinarySkinScope, ui::popup::PopupLayer};
+use crate::{i18n::I18n, plugin::svg_icon::ResSvgIcons, ui::popup::PopupLayer};
 use bevy::{
     a11y::AccessibilityNode,
     input_focus::AutoFocus,
@@ -58,53 +58,26 @@ pub(crate) fn on_open_sort_dialog(
         let heading = title.clone();
         let close = catalog.then(|| {
             bsn! {
-            @ds::icon_button(close_label, bsn_list! { @ds::svg_icon(close_icon) ClassList::new("button-icon") }, ButtonKind::Ghost)
-                Name::new("sort-dialog-close")
-                on(|event: On<Activate>, mut commands: Commands| {
-                    commands.trigger(RequestClose { source: event.entity });
-                })
+                @ds::modal_close_button(close_label, close_icon) Name::new("sort-dialog-close")
             }
         });
-        let root = match world.spawn_scene(ds::modal(
-            "sort".into(),
+        let Some(ds::MountedDialog { root, slots: shell, .. }) = crate::ui::popup::mount_standard_dialog(
+            world,
+            popup,
             opener,
+            "sort",
+            title,
+            "ordinary-sort-dialog",
             bsn_list! {
-                @ds::dialog_shell(bsn_list! {
-                    Text(heading) ClassList::new("ly-dialog-title") template(|_| Ok(AutoFocus))
-                    -- {close}
-                }, (), ())
+                Text(heading) ClassList::new("ly-dialog-title") template(|_| Ok(AutoFocus))
+                -- {close}
             },
-        )) {
-            Ok(entity) => entity.id(),
-            Err(error) => {
-                error!(?error, "could not mount sort dialog");
-                return;
-            }
+        ) else {
+            return;
         };
-        let panel = world
-            .get::<ds::ModalParts>(root)
-            .expect("modal supplies its panel")
-            .dialog;
-        let shell = world
-            .get::<Children>(panel)
-            .and_then(|children| children.iter().find_map(|entity| world.get::<ds::DialogShell>(entity)))
-            .cloned()
-            .expect("sort dialog supplies its shell");
-        world
-            .entity_mut(panel)
-            .insert(ClassList::new("dialog ly-standard-dialog ordinary-sort-dialog"));
-        if let Some(mut accessible) = world.get_mut::<AccessibilityNode>(panel) {
-            accessible.set_label(title);
-        }
-        world.entity_mut(shell.header).insert(ClassList::new(
-            "ly-dialog-header ly-standard-dialog-header ordinary-sort-header",
-        ));
-        world
-            .entity_mut(shell.body)
-            .insert((
-                Name::new("sort_dialog_options"),
-                ClassList::new("ly-dialog-body ly-standard-dialog-body ordinary-sort-body"),
-            ))
+        ui_widget::focus::set_display(world, shell.footer, Display::None, opener);
+        crate::ui::popup::dialog_slot(world, shell.body, "ordinary-sort-body")
+            .insert(Name::new("sort_dialog_options"))
             .with_children(|rows| {
                 for (index, option) in options.into_iter().enumerate() {
                     let current = catalog && option.is_current;
@@ -142,10 +115,5 @@ pub(crate) fn on_open_sort_dialog(
                     });
                 }
             });
-        world.entity_mut(root).insert((
-            ChildOf(popup),
-            OrdinarySkinScope,
-            ClassList::new("barrier ly-standard-dialog-overlay"),
-        ));
     });
 }

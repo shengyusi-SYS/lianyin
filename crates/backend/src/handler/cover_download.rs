@@ -1,24 +1,38 @@
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::Future;
-use std::pin::Pin;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
 
-use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use tokio::sync::mpsc;
+use futures_util::{StreamExt, future::BoxFuture};
+use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
 
 use crate::emit_sender::EmitSenderArc;
 use crate::endpoint_server::EndpointServer;
-use lianyin_share::structs::emit::{EmitSenderTrait, RemoteCoversDownloadedMsg};
-use lianyin_share::structs::{invoke::RemoteSongCoverResult, music::MusicId};
+use lianyin_share::structs::emit::{CoverDemand, EmitSenderTrait, RemoteCoversDownloadedMsg};
+use lianyin_share::structs::{
+    invoke::{CoverTemporarilyUnavailable, RemoteSongCoverResult},
+    music::MusicId,
+};
 
 type SongCoverJob = tokio::sync::OnceCell<Result<RemoteSongCoverResult, String>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DownloadOutcome {
+    Published,
+    Unavailable,
+    Temporary,
+}
+
+// Direct browsing consumes an event. A retained reference needs the same
+// result before its owner can answer a local or joined queue reader.
+enum Batch {
+    Browse(Vec<String>),
+    Origin(String, oneshot::Sender<DownloadOutcome>),
+}
+
 struct CoverDownloadRequest {
     endpoint_server: Arc<EndpointServer>,
-    hashes: Vec<String>,
+    batch: Batch,
     auth_epoch: u64,
 }
 
@@ -56,6 +70,21 @@ impl CoverDownloadManager {
     }
 
     pub async fn enqueue(&self, endpoint_server: Arc<EndpointServer>, endpoint_id: &str, hashes: Vec<String>) {
+        self.submit(endpoint_server, endpoint_id, Batch::Browse(hashes)).await;
+    }
+
+    pub(super) async fn fetch_origin(
+        &self,
+        endpoint_server: Arc<EndpointServer>,
+        endpoint_id: &str,
+        hash: String,
+    ) -> DownloadOutcome {
+        let (tx, rx) = oneshot::channel();
+        self.submit(endpoint_server, endpoint_id, Batch::Origin(hash, tx)).await;
+        rx.await.unwrap_or(DownloadOutcome::Unavailable)
+    }
+
+    async fn submit(&self, endpoint_server: Arc<EndpointServer>, endpoint_id: &str, batch: Batch) {
         let auth_epoch = self.current_auth_epoch(endpoint_id).await;
         let tx = {
             let mut map = self.endpoints.lock().await;
@@ -73,19 +102,18 @@ impl CoverDownloadManager {
                 })
                 .clone()
         };
-        let settled = hashes.clone();
-        if tx
+        if let Err(error) = tx
             .send(CoverDownloadRequest {
                 endpoint_server,
-                hashes,
+                batch,
                 auth_epoch,
             })
             .await
-            .is_err()
+            && let Batch::Browse(settled_hashes) = error.0.batch
         {
             self.emit_sender
                 .remote_covers_downloaded(RemoteCoversDownloadedMsg {
-                    settled_hashes: settled,
+                    settled_hashes,
                     ..Default::default()
                 })
                 .await;
@@ -115,11 +143,72 @@ impl CoverDownloadManager {
     }
 }
 
-const MAX_CONCURRENT: usize = 4;
+pub(super) const MAX_CONCURRENT: usize = 4;
 const MAX_LOW: usize = 30;
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
-type DownloadFuture = Pin<Box<dyn Future<Output = (String, u64, Result<Vec<u8>, anyhow::Error>)> + Send>>;
+#[derive(Default)]
+struct Pending {
+    browse: bool,
+    origins: Vec<oneshot::Sender<DownloadOutcome>>,
+}
+
+#[derive(Default)]
+struct Downloads {
+    high: VecDeque<String>,
+    low: VecDeque<String>,
+    pending: HashMap<String, Pending>,
+}
+
+impl Downloads {
+    fn entry(&mut self, hash: String) -> &mut Pending {
+        self.pending.entry(hash.clone()).or_insert_with(|| {
+            self.high.push_back(hash);
+            Pending::default()
+        })
+    }
+
+    fn push(&mut self, batch: Batch) {
+        self.low.append(&mut self.high);
+        match batch {
+            Batch::Browse(hashes) => {
+                for hash in hashes {
+                    self.entry(hash).browse = true;
+                }
+            }
+            Batch::Origin(hash, reply) => self.entry(hash).origins.push(reply),
+        }
+    }
+
+    fn finish(
+        &mut self,
+        endpoint_id: &str,
+        hash: String,
+        outcome: DownloadOutcome,
+        receipt: &mut RemoteCoversDownloadedMsg,
+    ) {
+        let Some(pending) = self.pending.remove(&hash) else {
+            return;
+        };
+        for reply in pending.origins {
+            let _ = reply.send(outcome);
+        }
+        if pending.browse {
+            match outcome {
+                DownloadOutcome::Published => receipt.cover_hashes.push(hash.clone()),
+                DownloadOutcome::Temporary => receipt.retryable.push(CoverDemand::Hash {
+                    hash: hash.clone(),
+                    endpoint_id: Some(endpoint_id.to_owned()),
+                }),
+                DownloadOutcome::Unavailable => {}
+            }
+            receipt.settled_hashes.push(hash);
+        }
+    }
+
+    fn pop(&mut self) -> Option<String> {
+        self.high.pop_front().or_else(|| self.low.pop_front())
+    }
+}
 
 #[tracing::instrument(skip_all, fields(endpoint_id = %endpoint_id))]
 async fn endpoint_download_worker(
@@ -128,147 +217,126 @@ async fn endpoint_download_worker(
     emit_sender: EmitSenderArc,
     auth_epochs: Arc<tokio::sync::Mutex<HashMap<String, u64>>>,
 ) {
-    let mut high: VecDeque<String> = VecDeque::new();
-    let mut low: VecDeque<String> = VecDeque::new();
-    let mut in_flight: FuturesUnordered<DownloadFuture> = FuturesUnordered::new();
-    let mut endpoint_server: Option<Arc<EndpointServer>> = None;
-    let mut all_hashes: HashSet<String> = HashSet::new();
-    let mut queued_epoch = 0;
+    let mut downloads = Downloads::default();
+    let mut in_flight: FuturesUnordered<BoxFuture<'_, (String, DownloadOutcome)>> = FuturesUnordered::new();
+    let mut source = None;
+    let mut closing = false;
 
     loop {
+        let mut receipt = RemoteCoversDownloadedMsg::default();
         tokio::select! {
             biased;
-
-            msg = rx.recv() => {
-                match msg {
-                    Some(req) => {
-                        if req.auth_epoch != current_epoch(&auth_epochs, &endpoint_id).await {
-                            emit_sender.remote_covers_downloaded(RemoteCoversDownloadedMsg { settled_hashes: req.hashes, ..Default::default() }).await;
-                            continue;
+            msg = rx.recv(), if !closing => match msg {
+                Some(req) => {
+                    if req.auth_epoch == current_epoch(&auth_epochs, &endpoint_id).await {
+                        source = Some((req.endpoint_server, req.auth_epoch));
+                        downloads.push(req.batch);
+                        while downloads.low.len() > MAX_LOW {
+                            let hash = downloads.low.pop_front().unwrap();
+                            downloads.finish(&endpoint_id, hash, DownloadOutcome::Temporary, &mut receipt);
                         }
-                        queued_epoch = req.auth_epoch;
-                        low.extend(high.drain(..));
-                        for h in req.hashes {
-                            if all_hashes.insert(h.clone()) {
-                                high.push_back(h);
-                            }
-                        }
-                        while low.len() > MAX_LOW {
-                            if let Some(dropped) = low.pop_front() {
-                                all_hashes.remove(&dropped);
-                                emit_sender.remote_covers_downloaded(RemoteCoversDownloadedMsg { settled_hashes: vec![dropped], ..Default::default() }).await;
-                            }
-                        }
-                        endpoint_server = Some(req.endpoint_server);
-                        fill_slots(
-                            &mut high, &mut low, &mut in_flight,
-                            endpoint_server.as_ref().unwrap(),
-                            &endpoint_id,
-                            req.auth_epoch,
-                            DOWNLOAD_TIMEOUT,
-                        );
+                    } else if let Batch::Browse(hashes) = req.batch {
+                        receipt.settled_hashes = hashes;
                     }
-                    None => {
-                        emit_sender.remote_covers_downloaded(RemoteCoversDownloadedMsg { settled_hashes: high.drain(..).chain(low.drain(..)).collect(), ..Default::default() }).await;
-                        while let Some((hash, auth_epoch, result)) = in_flight.next().await {
-                            handle_download_result(&endpoint_id, &hash, auth_epoch, result, &emit_sender, &auth_epochs).await;
-                        }
-                        break;
-                    }
+                }
+                None => {
+                    source = None;
+                    closing = true;
+                }
+            },
+            Some((hash, outcome)) = in_flight.next(), if !in_flight.is_empty() => {
+                downloads.finish(&endpoint_id, hash, outcome, &mut receipt);
+                if let Some((_, epoch)) = source.as_ref()
+                    && *epoch != current_epoch(&auth_epochs, &endpoint_id).await
+                {
+                    source = None;
                 }
             }
-
-            Some((hash, auth_epoch, result)) = in_flight.next(), if !in_flight.is_empty() => {
-                all_hashes.remove(&hash);
-                handle_download_result(&endpoint_id, &hash, auth_epoch, result, &emit_sender, &auth_epochs).await;
-                if let Some(endpoint_server) = endpoint_server.as_ref() {
-                    if current_epoch(&auth_epochs, &endpoint_id).await != queued_epoch {
-                        let settled_hashes: Vec<_> = high.drain(..).chain(low.drain(..)).collect();
-                        for hash in &settled_hashes { all_hashes.remove(hash); }
-                        emit_sender.remote_covers_downloaded(RemoteCoversDownloadedMsg { settled_hashes, ..Default::default() }).await;
-                        continue;
-                    }
-                    fill_slots(
-                        &mut high,
-                        &mut low,
-                        &mut in_flight,
-                        endpoint_server,
-                        &endpoint_id,
-                        queued_epoch,
-                        DOWNLOAD_TIMEOUT,
-                    );
-                }
+            else => break,
+        }
+        if let Some((server, epoch)) = &source {
+            while in_flight.len() < MAX_CONCURRENT {
+                let Some(hash) = downloads.pop() else { break };
+                in_flight.push(Box::pin(download(
+                    server.clone(),
+                    &endpoint_id,
+                    hash,
+                    *epoch,
+                    &auth_epochs,
+                )));
+            }
+        } else {
+            while let Some(hash) = downloads.pop() {
+                downloads.finish(&endpoint_id, hash, DownloadOutcome::Unavailable, &mut receipt);
             }
         }
-    }
-
-    debug!("cover download worker exited");
-}
-
-fn fill_slots(
-    high: &mut VecDeque<String>,
-    low: &mut VecDeque<String>,
-    in_flight: &mut FuturesUnordered<DownloadFuture>,
-    endpoint_server: &Arc<EndpointServer>,
-    endpoint_id: &str,
-    auth_epoch: u64,
-    timeout: Duration,
-) {
-    while in_flight.len() < MAX_CONCURRENT {
-        let hash = high.pop_front().or_else(|| low.pop_front());
-        let Some(hash) = hash else { break };
-        let endpoint_server = endpoint_server.clone();
-        let endpoint_id = endpoint_id.to_string();
-        in_flight.push(Box::pin(async move {
-            let result = tokio::time::timeout(
-                timeout,
-                endpoint_server.request_api().get_cover(&endpoint_id, hash.clone()),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("cover download timeout after 10s"))
-            .and_then(|r| r);
-            (hash, auth_epoch, result)
-        }));
+        if in_flight.is_empty() {
+            source = None;
+        }
+        if !receipt.settled_hashes.is_empty() {
+            emit_sender.remote_covers_downloaded(receipt).await;
+        }
     }
 }
 
-async fn handle_download_result(
+async fn download(
+    server: Arc<EndpointServer>,
     endpoint_id: &str,
-    hash: &str,
+    hash: String,
     observed_epoch: u64,
-    result: Result<Vec<u8>, anyhow::Error>,
-    emit_sender: &EmitSenderArc,
-    auth_epochs: &Arc<tokio::sync::Mutex<HashMap<String, u64>>>,
-) {
-    let succeeded = {
-        let epochs = auth_epochs.lock().await;
-        if epochs.get(endpoint_id).copied().unwrap_or_default() != observed_epoch {
-            false
-        } else {
-            match result {
-                Ok(data) => match lianyin_share::save_cover_to_disk(hash, &data) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        debug!(%error, "cover publication failed");
-                        false
-                    }
-                },
+    auth_epochs: &tokio::sync::Mutex<HashMap<String, u64>>,
+) -> (String, DownloadOutcome) {
+    let result = server.request_api().get_cover(endpoint_id, hash.clone()).await;
+    let epochs = auth_epochs.lock().await;
+    let outcome = if epochs.get(endpoint_id).copied().unwrap_or_default() != observed_epoch {
+        DownloadOutcome::Unavailable
+    } else {
+        match result {
+            Ok(data) => match lianyin_share::save_cover_to_disk(&hash, &data) {
+                Ok(()) => DownloadOutcome::Published,
                 Err(error) => {
-                    debug!(%error, "cover download failed");
-                    false
+                    debug!(%error, "cover publication failed");
+                    DownloadOutcome::Unavailable
+                }
+            },
+            Err(error) => {
+                debug!(%error, "cover download failed");
+                if error.is::<CoverTemporarilyUnavailable>() {
+                    DownloadOutcome::Temporary
+                } else {
+                    DownloadOutcome::Unavailable
                 }
             }
         }
     };
-    emit_sender
-        .remote_covers_downloaded(RemoteCoversDownloadedMsg {
-            cover_hashes: if succeeded { vec![hash.to_owned()] } else { Vec::new() },
-            settled_hashes: vec![hash.to_owned()],
-            ..Default::default()
-        })
-        .await;
+    (hash, outcome)
 }
 
-async fn current_epoch(auth_epochs: &Arc<tokio::sync::Mutex<HashMap<String, u64>>>, endpoint_id: &str) -> u64 {
+async fn current_epoch(auth_epochs: &tokio::sync::Mutex<HashMap<String, u64>>, endpoint_id: &str) -> u64 {
     auth_epochs.lock().await.get(endpoint_id).copied().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_download_shares_inflight_result_without_losing_origin_reader() {
+        let mut downloads = Downloads::default();
+        downloads.push(Batch::Browse(vec!["album".into()]));
+        let hash = downloads.pop().unwrap();
+        let (tx, mut rx) = oneshot::channel();
+        downloads.push(Batch::Origin("album".into(), tx));
+        assert!(downloads.pop().is_none());
+        let mut receipt = RemoteCoversDownloadedMsg::default();
+        downloads.finish("peer", hash, DownloadOutcome::Temporary, &mut receipt);
+        assert_eq!(rx.try_recv().unwrap(), DownloadOutcome::Temporary);
+        assert_eq!(
+            receipt.retryable,
+            [CoverDemand::Hash {
+                hash: "album".into(),
+                endpoint_id: Some("peer".into())
+            }]
+        );
+    }
 }

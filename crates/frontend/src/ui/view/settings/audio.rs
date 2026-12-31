@@ -1,23 +1,14 @@
 pub(super) mod create_region;
 mod device_card;
-pub(super) mod file_behavior;
 mod hw_occupancy;
 pub(super) mod zone_actions;
 pub(super) mod zone_add_device;
 pub(super) mod zone_mixing;
 pub(super) mod zone_preferences;
 
-use crate::plugin::AsyncTask;
-use bevy::{
-    ecs::{relationship::RelatedSpawner, world::CommandQueue},
-    prelude::*,
-    ui::InteractionDisabled,
-};
+use bevy::{ecs::relationship::RelatedSpawner, prelude::*};
 use fluent_bundle::FluentArgs;
-use lianyin_share::structs::{
-    invoke::InvokeSenderTrait,
-    player_state::{AudioDeviceInfoSerializable, DeviceOccupancy, DeviceStatus, ZoneInfo},
-};
+use lianyin_share::structs::player_state::{AudioDeviceInfoSerializable, DeviceOccupancy, DeviceStatus, ZoneInfo};
 use ui_widget::{ThemeBackgroundColor, ThemeTextColor, tokens};
 
 use super::preference_section;
@@ -34,29 +25,7 @@ pub(super) use hw_occupancy::{
 };
 pub(crate) use zone_actions::{OpenZoneOutputPicker, on_open_zone_rename_dialog};
 pub(crate) use zone_mixing::panel as zone_mixing_panel;
-pub(crate) use zone_preferences::{PreferenceField, sync_preference_view, zone_preference_pane};
-
-pub(crate) fn remove_zone_output(button: Entity, zone_id: String, device_id: String, commands: &mut Commands) {
-    commands.entity(button).insert(InteractionDisabled);
-    commands.trigger(AsyncTask::spawn(async move |ivk| {
-        let result = ivk
-            .remove_device_from_zone(lianyin_share::structs::invoke::RemoveDeviceFromZoneInvoke { zone_id, device_id })
-            .await;
-        let mut queue = CommandQueue::default();
-        queue.push(move |world: &mut World| {
-            if let Ok(mut submit) = world.get_entity_mut(button) {
-                submit.remove::<InteractionDisabled>();
-                if result.is_err() {
-                    world.trigger(crate::ui::ui_event::WarningEvent {
-                        i18n_key: "settings-audio-zone-remove-failed".into(),
-                        args: Default::default(),
-                    });
-                }
-            }
-        });
-        Ok(queue)
-    }));
-}
+pub(crate) use zone_preferences::{PreferenceField, save_zone_preference, sync_preference_view, zone_preference_pane};
 
 fn card_parts(world: &World, root: Entity) -> Vec<Entity> {
     let mut result = Vec::new();
@@ -197,7 +166,27 @@ fn audio_device_label_with_name(device: &AudioDeviceInfoSerializable, name: &str
     name.to_string()
 }
 
-pub(super) fn audio_device_name(device: &AudioDeviceInfoSerializable) -> &str {
+pub(crate) fn matches_zone_output(
+    device: &AudioDeviceInfoSerializable,
+    viewer: lianyin_share::EndpointId,
+    requested: &str,
+) -> bool {
+    if device.id == requested {
+        return true;
+    }
+    if !device.is_default {
+        return false;
+    }
+    // Default Zones reference the provider's virtual default output, while
+    // the existing settings dialog operates on the current physical output.
+    let default_id = lianyin_share::structs::player_state::DEFAULT_DEVICE_ID;
+    match device.endpoint_id {
+        Some(provider) if provider != viewer => requested == format!("remote:{provider}:{default_id}"),
+        _ => requested == default_id,
+    }
+}
+
+pub(crate) fn audio_device_name(device: &AudioDeviceInfoSerializable) -> &str {
     device
         .nickname
         .as_deref()

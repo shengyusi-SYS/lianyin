@@ -141,7 +141,7 @@ pub(super) fn sync(world: &mut World, owner: Entity) {
         if visible { Display::Flex } else { Display::None },
         view.close,
     );
-    presentation::set_disabled(world, view.fetch, disabled);
+    ds::set_disabled(world, view.fetch, disabled);
 }
 
 fn settled(ev: On<SongCoverSettled>, mut actions: Query<&mut Fetch>, mut commands: Commands) {

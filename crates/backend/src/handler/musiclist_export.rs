@@ -463,7 +463,7 @@ mod tests {
 
     use super::*;
     use crate::db::MusiclistExportEntry;
-    use crate::playlist_import::{PlaylistImportCandidate, matcher::match_playlist, parser::parse_playlist_file};
+    use crate::playlist_file::{PlaylistImportCandidate, matcher::match_playlist, parser::parse_playlist_file};
 
     struct FailAt(CommitStage);
 

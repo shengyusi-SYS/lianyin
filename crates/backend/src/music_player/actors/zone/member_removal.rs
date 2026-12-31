@@ -9,6 +9,18 @@ pub(super) struct PreciseRemoveWaiter {
 }
 
 impl Zone {
+    /// Commit only the configuration change after the caller accepts removal.
+    /// Each path still owns its original actor, clock and cleanup proofs.
+    pub(super) fn remove_output_configuration(state: &mut ZoneState, device_id: &DeviceId) {
+        state.device_ids.retain(|id| id != device_id);
+        state.output_levels.remove(device_id);
+        state.output_channels.remove(device_id);
+        state.output_routes.headphones_disconnected.remove(device_id);
+        Self::cancel_pending_device_activation(state, device_id);
+        state.precise_cleanup_reassessment.remove(device_id);
+        state.ready_renderer_reassessment.remove(device_id);
+    }
+
     /// Commit local membership independently of remote cleanup. Real proxy tasks
     /// retain their handles through post_stop; Precise resources retire only on
     /// the original proxy's local-detachment fact, not on this reply.
@@ -27,13 +39,8 @@ impl Zone {
             return;
         }
         Self::cancel_source_preparation(state);
-        state.device_ids.retain(|id| id != &device_id);
-        state.output_levels.remove(&device_id);
-        Self::cancel_pending_device_activation(state, &device_id);
+        Self::remove_output_configuration(state, &device_id);
         state.participants.retain(|id| id != &device_id);
-        state.precise_cleanup_reassessment.remove(&device_id);
-        state.ready_renderer_reassessment.remove(&device_id);
-        state.device_recovery_state.remove(&device_id);
 
         Self::invalidate_preparing_output(state, &device_id);
         if was_member {
@@ -80,7 +87,12 @@ impl Zone {
         }
 
         if state.precise_playback_admission.is_none() {
-            Self::pause_due_to_missing_active_devices(state).await;
+            Self::pause_due_to_missing_active_devices(
+                state,
+                PauseReason::User,
+                Self::current_control_authority_revision(),
+            )
+            .await;
             Self::refresh_sync_snapshot_from_device_manager(state).await;
         }
         Self::emit_device_topology_snapshot(state).await;
@@ -212,11 +224,7 @@ impl Zone {
             return None;
         };
         if state.zone_audio_hub.unfenced_participant_count() == 0 {
-            if let Err((_, _)) = Self::begin_precise_teardown_with_successor(
-                state,
-                PreciseTeardownReason::MemberRemoval,
-                ZoneMessage::CompletePreciseMemberRemoval,
-            ) {
+            if Self::begin_precise_teardown(state, PreciseTeardownReason::MemberRemoval).is_err() {
                 Self::fail_precise_remove_waiter(state, device_id);
             }
         } else {
@@ -235,7 +243,7 @@ impl Zone {
         {
             return;
         }
-        if Self::replace_recovered_member_preparation(state, &device_id, actor_id) {
+        if Self::recover_member_preparation(state, &device_id, actor_id) {
             return;
         }
         if Self::remember_admission_cleanup_binding_recovery(state, &device_id, actor_id) {
@@ -277,16 +285,12 @@ impl Zone {
         if candidate {
             Self::handoff_precise_session_recovery(state, device_id, actor_id);
         } else if state.zone_audio_hub.can_reuse_remote_session(&device_id) {
-            Self::reassess_proven_remote_member(state, &device_id, actor_id);
+            Self::reassess_released_member(state, &device_id, actor_id);
             Self::wake_precise_cleanup_reassessment(state);
         }
     }
 
-    pub(super) fn reassess_proven_remote_member(
-        state: &mut ZoneState,
-        device_id: &DeviceId,
-        actor_id: ractor::ActorId,
-    ) {
+    pub(super) fn reassess_released_member(state: &mut ZoneState, device_id: &DeviceId, actor_id: ractor::ActorId) {
         if Self::member_recovery_is_current(state, device_id, actor_id) {
             state.precise_cleanup_reassessment.insert(device_id.clone());
         }
@@ -498,26 +502,13 @@ impl Zone {
             if waiter.reply.send(Ok(())).is_err() {
                 continue;
             }
-            state.device_ids.retain(|id| id != &device_id);
-            state.output_levels.remove(&device_id);
-            Self::cancel_pending_device_activation(state, &device_id);
-            state.precise_cleanup_reassessment.remove(&device_id);
-            state.ready_renderer_reassessment.remove(&device_id);
-            if let Some(registry) = &state.endpoint_clock_registry {
-                Self::remove_endpoint_clock_bindings_for_zone_device_ids(std::slice::from_ref(&device_id), registry);
-            }
+            Self::remove_output_configuration(state, &device_id);
             if state
                 .active_devices
                 .get(&device_id)
                 .is_some_and(|actor| actor.get_id() == waiter.binding.actor.get_id())
             {
-                state.active_devices.remove(&device_id);
-                if let Some(manager) = &state.device_manager {
-                    let _ = manager.cast(DeviceManagerMessage::UnregisterDeviceUsage {
-                        device_id: device_id.clone(),
-                        user: DeviceUser::Zone(state.zone_id.clone()),
-                    });
-                }
+                Self::release_active_device(state, &device_id);
             }
         }
     }

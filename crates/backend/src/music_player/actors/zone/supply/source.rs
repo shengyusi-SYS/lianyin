@@ -26,7 +26,7 @@ impl Drop for SourceWorkerAbort {
 }
 
 impl Zone {
-    fn supply_queue_music_id(state: &ZoneState) -> Option<MusicId> {
+    pub(super) fn supply_queue_music_id(state: &ZoneState) -> Option<MusicId> {
         (!state.audio_inputs.has_held_background())
             .then(|| Self::playing_queue_music_id(state))
             .flatten()
@@ -35,7 +35,7 @@ impl Zone {
     pub(super) async fn start_supply_source_preparation(
         state: &mut ZoneState,
         grant: Option<PreciseOperationGrant>,
-        reply: ractor::RpcReplyPort<Result<CommittedZoneTransportReplacement, PreciseCommitError>>,
+        reply: Option<ractor::RpcReplyPort<Result<CommittedZoneTransportReplacement, PreciseCommitError>>>,
         resume_position_ms: u64,
     ) {
         let music_id = Self::supply_queue_music_id(state);
@@ -47,7 +47,9 @@ impl Zone {
             state.playback_state = PlaybackState::Error;
             state.sync_state = ZoneSyncState::Frozen;
             let replacement = Self::publish_supply_replacement(state, Some(PreciseCommitError::MissingProducer)).await;
-            let _ = reply.send(Ok(replacement));
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(replacement));
+            }
             return;
         }
         let input_id = binding.as_ref().map(|binding| binding.id);
@@ -139,7 +141,7 @@ impl Zone {
         state.source_preparation.replacement = Some(SupplyReplacement {
             id,
             grant,
-            reply: Some(reply),
+            reply,
             previous_playback_state: PlaybackState::Playing,
             expired: false,
             deadline: None,

@@ -5,20 +5,22 @@
 pub(super) mod logs;
 mod update_policy;
 
+use crate::ui::widget::setting_row::{apply_select_snapshot, apply_switch_snapshot, save_switch_on_change};
 use crate::{
     plugin::{AsyncTask, svg_icon::SvgIconsArc},
-    ui::popup::PopupLayer,
+    ui::{popup::PopupLayer, widget::statistics::format_file_size},
 };
 use bevy::{
     ecs::{relationship::RelatedSpawner, world::CommandQueue},
     prelude::*,
-    ui::{Checked, InteractionDisabled},
-    ui_widgets::{ValueChange, observe},
+    ui_widgets::observe,
 };
 use fluent_bundle::FluentArgs;
 use lianyin_share::structs::invoke::{
     ClearDbTableInvoke, DbStats, DbTableKind, FactoryResetInvoke, FactoryResetMode, InvokeSenderTrait,
+    SetAuxiliaryPreferenceInvoke, SetSkipLossyUpscalesInvoke,
 };
+use lianyin_share::structs::library::LibraryRetention;
 use ui_widget::{ThemeTextColor, controls::toast::ShowToast, tokens};
 
 use super::{
@@ -39,7 +41,7 @@ struct CatalogCleanupScope(Option<String>);
 pub(super) struct CatalogCleanupLibraries(Vec<lianyin_share::structs::library::LibraryMeta>);
 
 /// 标记统计信息行中的计数文本
-#[derive(Component)]
+#[derive(Component, Clone, Copy)]
 struct DataCountText(DataItemKind);
 
 /// 数据项类型
@@ -69,6 +71,23 @@ impl DataItemKind {
             Self::AudioCache => "settings-data-audio-cache",
             Self::MainLibraryAudio => "settings-data-main-library-audio",
         }
+    }
+
+    fn quantity(self, stats: &DbStats, i18n: &crate::i18n::I18n) -> String {
+        let count = match self {
+            Self::Music => stats.music_count,
+            Self::Library => stats.library_count,
+            Self::MusicList => stats.music_list_count,
+            Self::DeviceConfig => stats.device_config_count,
+            Self::ZoneConfig => stats.zone_config_count,
+            Self::Loudness => stats.loudness_count,
+            Self::CoverCache => return format_file_size(stats.cover_cache_size_bytes),
+            Self::AudioCache => return format_file_size(stats.audio_cache.bytes),
+            Self::MainLibraryAudio => return format_file_size(stats.main_library_audio.bytes),
+        };
+        let mut args = FluentArgs::new();
+        args.set("count", count);
+        i18n.t_args("settings-data-count-items", &args)
     }
 
     fn db_table_kind(self) -> Option<DbTableKind> {
@@ -147,10 +166,12 @@ pub(super) struct ConfirmDataCleanup {
 // ─── 公开接口 ───────────────────────────────────────────────────────────────
 
 /// 构建数据标签页；保存、清理与结果安装仍由现有 observer 负责。
-pub(crate) fn data_tab_content(stats: DbStats, icons: SvgIconsArc, i18n: crate::i18n::I18n) -> impl Bundle {
+pub(crate) fn data_tab_content(mut stats: DbStats, icons: SvgIconsArc, i18n: crate::i18n::I18n) -> impl Bundle {
+    let libraries = std::mem::take(&mut stats.cleanup_libraries);
+    let row = |kind, last, action| data_row(&i18n, &stats, &icons, kind, last, action);
     (
         DataTabRoot(0),
-        CatalogCleanupLibraries(stats.cleanup_libraries.clone()),
+        CatalogCleanupLibraries(libraries),
         Name::new("settings_data"),
         bevy_flair::prelude::ClassList::new("ly-preferences-list"),
         super::settings_preferences_body(20.0),
@@ -159,70 +180,26 @@ pub(crate) fn data_tab_content(stats: DbStats, icons: SvgIconsArc, i18n: crate::
             preference_section(
                 i18n.t("settings-data-heading-audio"),
                 children![
-                    crate::ui::widget::audio_retention::row(
-                        &i18n,
-                        None,
-                        lianyin_share::structs::library::LibraryRetention {
-                            selected: Some(stats.audio_retention),
-                            main_shared: stats.main_shared,
-                            ..default()
-                        },
-                        Some(icons.chevron_down())
-                    ),
-                    retention_switch(&i18n, stats.skip_lossy_upscales),
-                    data_row(
-                        i18n.t("settings-data-main-library-audio"),
-                        i18n.t("settings-data-main-library-audio-desc"),
-                        format_size(stats.main_library_audio.bytes),
-                        DataItemKind::MainLibraryAudio,
-                        false,
-                        i18n.t("settings-data-clear"),
-                    ),
-                    data_row(
-                        i18n.t("settings-data-audio-cache"),
-                        i18n.t("settings-data-audio-cache-desc"),
-                        format_size(stats.audio_cache.bytes),
-                        DataItemKind::AudioCache,
-                        true,
-                        i18n.t("settings-data-clear"),
-                    ),
+                    crate::ui::widget::audio_retention::row(&i18n, None, retention(&stats), Some(icons.chevron_down())),
+                    DataSwitch::SkipLossyUpscales.row(&i18n, &stats),
+                    row(DataItemKind::MainLibraryAudio, false, "settings-data-clear"),
+                    row(DataItemKind::AudioCache, true, "settings-data-clear"),
                 ]
             ),
             preference_section(
                 i18n.t("settings-data-heading-covers"),
                 children![
-                    auxiliary_switch(i18n.clone(), true),
-                    auxiliary_switch(i18n.clone(), false),
-                    data_row(
-                        i18n.t("settings-data-cover-cache"),
-                        i18n.t("settings-data-cover-cache-desc"),
-                        format_size(stats.cover_cache_size_bytes),
-                        DataItemKind::CoverCache,
-                        true,
-                        i18n.t("settings-data-clear"),
-                    ),
+                    DataSwitch::AutomaticFetch.row(&i18n, &stats),
+                    DataSwitch::RetainReferencedCovers.row(&i18n, &stats),
+                    row(DataItemKind::CoverCache, true, "settings-data-clear"),
                 ]
             ),
             preference_section(
                 i18n.t("settings-data-heading-catalog"),
                 children![
-                    update_policy::row(&i18n, icons.chevron_down()),
-                    data_row(
-                        i18n.t("settings-data-metadata"),
-                        i18n.t("settings-data-metadata-desc"),
-                        format_item_count(&i18n, stats.music_count),
-                        DataItemKind::Music,
-                        false,
-                        i18n.t("settings-data-organize"),
-                    ),
-                    data_row(
-                        i18n.t("settings-data-loudness"),
-                        i18n.t("settings-data-loudness-desc"),
-                        format_item_count(&i18n, stats.loudness_count),
-                        DataItemKind::Loudness,
-                        true,
-                        i18n.t("settings-data-clear"),
-                    ),
+                    update_policy::row(&i18n, icons.chevron_down(), stats.catalog_update_policy),
+                    row(DataItemKind::Music, false, "settings-data-organize"),
+                    row(DataItemKind::Loudness, true, "settings-data-clear"),
                 ]
             ),
             preference_section(
@@ -286,38 +263,10 @@ pub(crate) fn data_tab_content(stats: DbStats, icons: SvgIconsArc, i18n: crate::
                         },
                         children![
                             preference_group(children![
-                                data_row(
-                                    i18n.t("settings-data-library"),
-                                    i18n.t("settings-data-library-desc"),
-                                    format_item_count(&i18n, stats.library_count),
-                                    DataItemKind::Library,
-                                    false,
-                                    i18n.t("settings-data-remove-all"),
-                                ),
-                                data_row(
-                                    i18n.t("settings-data-musiclists"),
-                                    i18n.t("settings-data-musiclists-desc"),
-                                    format_item_count(&i18n, stats.music_list_count),
-                                    DataItemKind::MusicList,
-                                    false,
-                                    i18n.t("settings-data-delete-all"),
-                                ),
-                                data_row(
-                                    i18n.t("settings-data-device-config"),
-                                    i18n.t("settings-data-device-config-desc"),
-                                    format_item_count(&i18n, stats.device_config_count),
-                                    DataItemKind::DeviceConfig,
-                                    false,
-                                    i18n.t("settings-data-reset"),
-                                ),
-                                data_row(
-                                    i18n.t("settings-data-zone-config"),
-                                    i18n.t("settings-data-zone-config-desc"),
-                                    format_item_count(&i18n, stats.zone_config_count),
-                                    DataItemKind::ZoneConfig,
-                                    true,
-                                    i18n.t("settings-data-reset"),
-                                ),
+                                row(DataItemKind::Library, false, "settings-data-remove-all"),
+                                row(DataItemKind::MusicList, false, "settings-data-delete-all"),
+                                row(DataItemKind::DeviceConfig, false, "settings-data-reset"),
+                                row(DataItemKind::ZoneConfig, true, "settings-data-reset"),
                             ]),
                             preference_group(children![
                                 reset_row(&i18n, FactoryResetMode::Basic),
@@ -332,13 +281,16 @@ pub(crate) fn data_tab_content(stats: DbStats, icons: SvgIconsArc, i18n: crate::
 }
 
 fn data_row(
-    label: String,
-    desc: String,
-    count_text: String,
+    i18n: &crate::i18n::I18n,
+    stats: &DbStats,
+    icons: &SvgIconsArc,
     kind: DataItemKind,
     is_last: bool,
-    action_label: String,
-) -> impl Bundle {
+    action: &str,
+) -> impl Bundle + use<> {
+    let action_label = i18n.t(action);
+    let count_text = kind.quantity(stats, i18n);
+    let cache_link = (kind == DataItemKind::AudioCache).then(|| icons.chevron_right());
     let button_kind = if matches!(
         kind,
         DataItemKind::Library | DataItemKind::MusicList | DataItemKind::DeviceConfig | DataItemKind::ZoneConfig
@@ -348,9 +300,10 @@ fn data_row(
         ButtonKind::Ghost
     };
     settings_row(
-        label,
-        desc,
+        i18n.t(kind.label_key()),
+        i18n.t(&format!("{}-desc", kind.label_key())),
         (
+            bevy_flair::prelude::ClassList::new("settings-data-actions"),
             Node {
                 column_gap: Val::Px(8.0),
                 align_items: AlignItems::Center,
@@ -358,26 +311,30 @@ fn data_row(
                 ..default()
             },
             Children::spawn(SpawnWith(move |parent: &mut RelatedSpawner<ChildOf>| {
-                if kind == DataItemKind::AudioCache {
+                if let Some(icon) = cache_link {
                     use crate::router_setup::{PageArgs, PageLink, R_SETTINGS_DATA, page_location};
+                    let (button, hovered, tab, mut classes) = ds::labelled_button_root(ButtonKind::Ghost);
+                    classes.add("settings-cache-entry");
                     parent.spawn((
                         Name::new("settings_audio_cache"),
-                        DataCountText(kind),
-                        ds::labelled_button(count_text, ButtonKind::Ghost, None),
+                        button,
+                        hovered,
+                        tab,
+                        classes,
+                        Node::default(),
+                        children![
+                            (DataCountText(kind), ds::button_label(count_text)),
+                            ds::button_icon(icon)
+                        ],
                         PageLink::push(page_location(R_SETTINGS_DATA, PageArgs::from([("view", "cache")]))),
                     ));
                 } else {
                     parent.spawn((
                         DataCountText(kind),
-                        Node {
-                            flex_shrink: 0.0,
-                            ..default()
-                        },
-                        children![(
-                            Text::new(count_text),
-                            ui_widget::ui_text_font(12.0),
-                            ThemeTextColor(tokens::TEXT_MUTED)
-                        )],
+                        Text::new(count_text),
+                        ui_widget::ui_text_font(12.0),
+                        ThemeTextColor(tokens::TEXT_MUTED),
+                        TextLayout::no_wrap(),
                     ));
                 }
                 parent.spawn((
@@ -498,7 +455,7 @@ pub(super) fn on_open_data_cleanup_dialog(
                         column_gap: px(12),
                         ..default()
                     },
-                    children![(Text::new(i18n.t("settings-data-cleanup-scope")), ui_widget::ThemedText)],
+                    children![Text::new(i18n.t("settings-data-cleanup-scope"))],
                 ))
                 .add_child(select);
             select
@@ -582,7 +539,7 @@ pub(super) fn on_confirm_data_cleanup(
                 let result = if kind == DataItemKind::MainLibraryAudio { ivk.clear_main_library_audio().await } else { ivk.clear_audio_cache().await };
                 result.map(|result| {
                 tracing::info!(?result, "音频缓存清理完成");
-                let mut args = FluentArgs::new(); args.set("files",result.deleted_files); args.set("bytes",format_size(result.deleted_bytes)); args.set("failed",result.failed);
+                let mut args = FluentArgs::new(); args.set("files",result.deleted_files); args.set("bytes",format_file_size(result.deleted_bytes)); args.set("failed",result.failed);
                 let key = if result.failed > 0 { "settings-data-audio-result-partial" } else if result.busy > 0 || result.changed > 0 { "settings-data-audio-result-busy" } else { "settings-data-audio-result" };
                 success_message = result_i18n.t_args(key, &args);
             })
@@ -662,66 +619,34 @@ pub(super) fn refresh_retained(world: &mut World, owner: Entity) {
     }));
 }
 
+fn retention(stats: &DbStats) -> LibraryRetention {
+    LibraryRetention {
+        selected: Some(stats.audio_retention),
+        main_shared: stats.main_shared,
+        ..default()
+    }
+}
+
 fn refresh_data_tab(world: &mut World, page: Entity, stats: DbStats) {
     let Some(mut root) = world.get_mut::<DataTabRoot>(page) else {
         return;
     };
     root.0 += 1;
-    let i18n = world.resource::<crate::i18n::I18n>().clone();
-    if let Some(mut libraries) = world.get_mut::<CatalogCleanupLibraries>(page) {
-        libraries.0 = stats.cleanup_libraries;
-    }
-    let updates: Vec<(Entity, String)> = crate::ui::catalog_refresh::descendants(world, page)
-        .into_iter()
-        .filter_map(|entity| {
-            let kind = world.get::<DataCountText>(entity)?;
-            let children = world.get::<Children>(entity)?;
-            let text = match kind.0 {
-                DataItemKind::Music => format_item_count(&i18n, stats.music_count),
-                DataItemKind::Library => format_item_count(&i18n, stats.library_count),
-                DataItemKind::MusicList => format_item_count(&i18n, stats.music_list_count),
-                DataItemKind::DeviceConfig => format_item_count(&i18n, stats.device_config_count),
-                DataItemKind::ZoneConfig => format_item_count(&i18n, stats.zone_config_count),
-                DataItemKind::Loudness => format_item_count(&i18n, stats.loudness_count),
-                DataItemKind::CoverCache => format_size(stats.cover_cache_size_bytes),
-                DataItemKind::AudioCache => format_size(stats.audio_cache.bytes),
-                DataItemKind::MainLibraryAudio => format_size(stats.main_library_audio.bytes),
-            };
-            children.iter().next().map(|e| (e, text))
-        })
-        .collect();
-
-    for (entity, new_text) in updates {
-        if let Ok(mut entity_mut) = world.get_entity_mut(entity) {
-            if let Some(mut text) = entity_mut.get_mut::<Text>() {
-                **text = new_text;
-            }
+    for (label, DataCountText(kind)) in super::settings_controls(world, page) {
+        let value = kind.quantity(&stats, world.resource::<crate::i18n::I18n>());
+        if let Some(mut text) = world.get_mut::<Text>(label) {
+            text.set_if_neq(Text::new(value));
         }
     }
-}
-
-fn format_item_count(i18n: &crate::i18n::I18n, count: u64) -> String {
-    let mut args = FluentArgs::new();
-    args.set("count", count);
-    i18n.t_args("settings-data-count-items", &args)
-}
-
-/// 格式化文件大小
-fn format_size(bytes: u64) -> String {
-    if bytes == 0 {
-        return "0 B".to_string();
+    for (entity, control) in super::settings_controls::<DataSwitch>(world, page) {
+        apply_switch_snapshot(world, entity, control.checked(&stats));
     }
-    let units = ["B", "KB", "MB", "GB"];
-    let mut size = bytes as f64;
-    let mut unit_idx = 0;
-    while size >= 1024.0 && unit_idx < units.len() - 1 {
-        size /= 1024.0;
-        unit_idx += 1;
+    for (entity, _) in super::settings_controls::<update_policy::UpdatePolicySelect>(world, page) {
+        apply_select_snapshot(world, entity, update_policy::value(stats.catalog_update_policy));
     }
-    if unit_idx == 0 {
-        format!("{} B", bytes)
-    } else {
-        format!("{:.1} {}", size, units[unit_idx])
+    crate::ui::widget::audio_retention::sync(world, None, retention(&stats));
+    if let Some(mut libraries) = world.get_mut::<CatalogCleanupLibraries>(page) {
+        libraries.0 = stats.cleanup_libraries;
     }
 }
 
@@ -792,76 +717,78 @@ mod tests {
     }
 }
 
-#[derive(Component)]
-struct RetentionSwitch {
-    committed: bool,
-    busy: bool,
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum DataSwitch {
+    SkipLossyUpscales,
+    AutomaticFetch,
+    RetainReferencedCovers,
 }
 
-fn retention_switch(i18n: &crate::i18n::I18n, enabled: bool) -> impl Bundle + use<> {
-    let (label, description) = ("settings-skip-upscales", "settings-skip-upscales-desc");
-    super::settings_row_with_initial_switch(
-        i18n.t(label),
-        i18n.t(description),
-        enabled,
-        (
-            RetentionSwitch {
-                committed: enabled,
-                busy: false,
-            },
-            observe(on_retention_change),
-        ),
-    )
-}
-
-fn on_retention_change(ev: On<ValueChange<bool>>, mut states: Query<&mut RetentionSwitch>, mut commands: Commands) {
-    use lianyin_share::structs::invoke::SetSkipLossyUpscalesInvoke;
-    let entity = ev.event_target();
-    let Ok(mut state) = states.get_mut(entity) else {
-        return;
-    };
-    if state.busy {
-        return;
+impl DataSwitch {
+    fn checked(self, stats: &DbStats) -> bool {
+        match self {
+            Self::SkipLossyUpscales => stats.skip_lossy_upscales,
+            Self::AutomaticFetch => stats.automatic_auxiliary_fetch,
+            Self::RetainReferencedCovers => stats.retain_referenced_covers,
+        }
     }
-    state.busy = true;
-    commands.entity(entity).insert(InteractionDisabled);
-    let enabled = ev.value;
-    commands.trigger(AsyncTask::spawn(async move |ivk| {
-        let result = ivk
-            .set_skip_lossy_upscales(SetSkipLossyUpscalesInvoke { enabled })
-            .await;
-        let mut cq = CommandQueue::default();
-        cq.push(move |world: &mut World| {
-            let Some(mut state) = world.get_mut::<RetentionSwitch>(entity) else {
-                return;
-            };
-            state.busy = false;
-            if let Ok(enabled) = result {
-                state.committed = enabled;
-            }
-            let committed = state.committed;
-            let mut control = world.entity_mut(entity);
-            if committed {
-                control.insert(Checked);
-            } else {
-                control.remove::<Checked>();
-            }
-            control.remove::<InteractionDisabled>();
-            if result.is_err() {
-                world.commands().trigger(crate::ui::ui_event::WarningEvent {
-                    i18n_key: "settings-audio-retention-save-failed".into(),
-                    args: Default::default(),
-                });
-            }
-        });
-        Ok(cq)
-    }));
+
+    fn row(self, i18n: &crate::i18n::I18n, stats: &DbStats) -> impl Bundle + use<> {
+        let (label, description, failure) = match self {
+            Self::SkipLossyUpscales => (
+                "settings-skip-upscales",
+                "settings-skip-upscales-desc",
+                "settings-audio-retention-save-failed",
+            ),
+            Self::AutomaticFetch => (
+                "settings-auxiliary-auto",
+                "settings-auxiliary-auto-desc",
+                "settings-general-display-save-failed",
+            ),
+            Self::RetainReferencedCovers => (
+                "settings-auxiliary-retain",
+                "settings-auxiliary-retain-desc",
+                "settings-general-display-save-failed",
+            ),
+        };
+        super::settings_row_with_initial_switch(
+            i18n.t(label),
+            i18n.t(description),
+            self.checked(stats),
+            (
+                self,
+                save_switch_on_change(failure, move |ivk, enabled| async move {
+                    if self == Self::SkipLossyUpscales {
+                        return ivk
+                            .set_skip_lossy_upscales(SetSkipLossyUpscalesInvoke { enabled })
+                            .await;
+                    }
+                    let automatic = self == Self::AutomaticFetch;
+                    let saved = ivk
+                        .set_auxiliary_preference(SetAuxiliaryPreferenceInvoke {
+                            automatic_fetch: automatic.then_some(enabled),
+                            retain_referenced_covers: (!automatic).then_some(enabled),
+                        })
+                        .await?;
+                    Ok(if automatic {
+                        saved.automatic_auxiliary_fetch
+                    } else {
+                        saved.retain_referenced_covers
+                    })
+                }),
+            ),
+        )
+    }
 }
 
 #[cfg(test)]
 mod resource_retention_ui_tests {
     use super::*;
     use crate::{invoke_sender::InvokeSender, plugin::svg_icon::Icons};
+    use bevy::{
+        ui::{Checked, InteractionDisabled},
+        ui_widgets::ValueChange,
+    };
     use lianyin_share::structs::invoke::{AudioCacheStats, CleanupCatalogReturn, Ivk};
     #[derive(Resource, Default)]
     struct Tasks(Vec<AsyncTask>);
@@ -881,13 +808,16 @@ mod resource_retention_ui_tests {
             main_shared: false,
             audio_retention: Default::default(),
             skip_lossy_upscales: true,
+            automatic_auxiliary_fetch: false,
+            retain_referenced_covers: true,
+            catalog_update_policy: Default::default(),
             cleanup_libraries: vec![],
         }
     }
-    async fn app() -> (App, Entity) {
-        app_with_policy(Default::default()).await
+    fn app() -> (App, Entity) {
+        app_with_policy(Default::default())
     }
-    async fn app_with_policy(policy: lianyin_share::structs::settings::CatalogUpdatePolicy) -> (App, Entity) {
+    fn app_with_policy(policy: lianyin_share::structs::settings::CatalogUpdatePolicy) -> (App, Entity) {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default(), bevy_resvg::prelude::SvgPlugin));
         app.init_resource::<Assets<Image>>()
@@ -906,28 +836,13 @@ mod resource_retention_ui_tests {
         let i18n = crate::i18n::build_i18n("en");
         app.insert_resource(i18n.clone());
         let icons = Icons::new(app.world().resource::<AssetServer>().clone());
-        let root = app.world_mut().spawn(data_tab_content(stats(9), icons, i18n)).id();
+        let initial = DbStats {
+            catalog_update_policy: policy,
+            ..stats(9)
+        };
+        let root = app.world_mut().spawn(data_tab_content(initial, icons, i18n)).id();
         app.world_mut().flush();
-        // Mounting the page initializes the auxiliary and update settings through the
-        // production hooks. Settle every request and apply its real CQ before
-        // dispatching the action this test is about.
-        let initial = std::mem::take(&mut app.world_mut().resource_mut::<Tasks>().0);
-        assert_eq!(initial.len(), 3);
-        for mut task in initial {
-            let (ivk_tx, mut rx) = tokio::sync::mpsc::channel(1);
-            let run = tokio::spawn(task.0.take().unwrap()(InvokeSender { ivk_tx }));
-            let Ivk::GetBackendSettings(reply) = rx.recv().await.unwrap() else {
-                panic!("expected mounted auxiliary settings initialization")
-            };
-            reply
-                .send(Ok(lianyin_share::structs::settings::BackendSettings {
-                    catalog_update_policy: policy,
-                    ..Default::default()
-                }))
-                .unwrap();
-            run.await.unwrap().unwrap().apply(app.world_mut());
-            app.world_mut().flush();
-        }
+        // All initial values are in the same snapshot; no per-control reads.
         assert!(app.world().resource::<Tasks>().0.is_empty());
         (app, root)
     }
@@ -937,7 +852,7 @@ mod resource_retention_ui_tests {
         // direct state test would miss loading the saved policy and event wiring.
         use lianyin_share::structs::settings::CatalogUpdatePolicy;
         use ui_widget::{Select, SelectChanged, SelectOptions};
-        let (mut app, root) = app_with_policy(CatalogUpdatePolicy::KeepLocal).await;
+        let (mut app, root) = app_with_policy(CatalogUpdatePolicy::KeepLocal);
         let select = app
             .world_mut()
             .query::<(Entity, &SelectOptions)>()
@@ -1008,14 +923,15 @@ mod resource_retention_ui_tests {
     async fn cache_management_data_page_opens_audio_storage_and_installs_committed_policy() {
         // T2: mounted row, actual ValueChange observer, generated InvokeSender,
         // and CQ installation. A direct finish() test would miss the wiring.
-        let (mut app, root) = app().await;
+        let (mut app, root) = app();
         let storage = app
             .world_mut()
-            .query::<(Entity, &DataCountText)>()
+            .query::<(&ChildOf, &DataCountText)>()
             .iter(app.world())
             .find(|(_, count)| count.0 == DataItemKind::AudioCache)
             .unwrap()
-            .0;
+            .0
+            .parent();
         use crate::router_setup::{PageArgs, PageLink, R_SETTINGS_DATA, page_location};
         assert_eq!(
             app.world().get::<PageLink>(storage).and_then(PageLink::location),
@@ -1032,8 +948,9 @@ mod resource_retention_ui_tests {
             .0;
         let filter = app
             .world_mut()
-            .query_filtered::<Entity, With<RetentionSwitch>>()
-            .single(app.world())
+            .query::<(Entity, &DataSwitch)>()
+            .iter(app.world())
+            .find_map(|(entity, setting)| (*setting == DataSwitch::SkipLossyUpscales).then_some(entity))
             .unwrap();
         assert!(app.world().get::<Checked>(filter).is_some());
         assert_eq!(
@@ -1089,7 +1006,18 @@ mod resource_retention_ui_tests {
     }
     #[tokio::test]
     async fn main_library_cleanup_dispatches_separately_and_refreshes_existing_page() {
-        let (mut app, root) = app().await;
+        let (mut app, root) = app();
+        let fetch = app
+            .world_mut()
+            .query::<(Entity, &DataSwitch)>()
+            .iter(app.world())
+            .find_map(|(id, setting)| (*setting == DataSwitch::AutomaticFetch).then_some(id))
+            .unwrap();
+        let policy = app
+            .world_mut()
+            .query_filtered::<Entity, With<update_policy::UpdatePolicySelect>>()
+            .single(app.world())
+            .unwrap();
         app.world_mut().trigger(ConfirmDataCleanup {
             action: DataCleanupAction::Item(DataItemKind::MainLibraryAudio),
             library_id: None,
@@ -1111,9 +1039,24 @@ mod resource_retention_ui_tests {
         let Ivk::GetDbStats(reply) = rx.recv().await.unwrap() else {
             panic!("expected stats refresh")
         };
-        reply.send(Ok(stats(9))).unwrap();
+        reply
+            .send(Ok(DbStats {
+                automatic_auxiliary_fetch: true,
+                catalog_update_policy: lianyin_share::structs::settings::CatalogUpdatePolicy::KeepLocal,
+                ..stats(9)
+            }))
+            .unwrap();
         run.await.unwrap().unwrap().apply(app.world_mut());
         app.world_mut().flush();
+        assert!(app.world().get::<Checked>(fetch).is_some());
+        assert_eq!(
+            app.world()
+                .get::<ui_widget::Select>(policy)
+                .unwrap()
+                .selected
+                .as_deref(),
+            Some("keep_local")
+        );
         assert!(app.world().get::<DataTabRoot>(root).is_some());
         assert!(
             app.world()
@@ -1127,7 +1070,7 @@ mod resource_retention_ui_tests {
     async fn catalog_cleanup_data_page_dispatches_bounded_request_and_displays_actual_result() {
         // T2: the mounted data action consumes the real cleanup DTO and then
         // installs authoritative statistics; the response seam is the Invoke channel.
-        let (mut app, _) = app().await;
+        let (mut app, _) = app();
         app.world_mut().trigger(ConfirmDataCleanup {
             action: DataCleanupAction::Item(DataItemKind::Music),
             library_id: Some("chosen-library".into()),
@@ -1161,100 +1104,12 @@ mod resource_retention_ui_tests {
                 .iter()
                 .any(|text| text.contains('3') && !text.contains("Repeat"))
         );
-        let (count, children) = app
+        let (_, count) = app
             .world_mut()
-            .query::<(&DataCountText, &Children)>()
+            .query::<(&DataCountText, &Text)>()
             .iter(app.world())
             .find(|(kind, _)| kind.0 == DataItemKind::Music)
             .unwrap();
-        let _ = count;
-        assert!(app.world().get::<Text>(children[0]).unwrap().0.contains('6'));
-    }
-}
-
-#[derive(Component)]
-#[component(on_add = initialize_auxiliary_switch)]
-struct AuxiliarySwitch {
-    automatic: bool,
-    committed: bool,
-}
-
-fn initialize_auxiliary_switch(mut world: bevy::ecs::world::DeferredWorld, context: bevy::ecs::lifecycle::HookContext) {
-    let entity = context.entity;
-    world.commands().trigger(AsyncTask::spawn(async move |ivk| {
-        let result = ivk.get_backend_settings().await;
-        let mut cq = CommandQueue::default();
-        cq.push(move |world: &mut World| finish_auxiliary_switch(world, entity, result));
-        Ok(cq)
-    }));
-}
-
-fn auxiliary_switch(i18n: crate::i18n::I18n, automatic: bool) -> impl Bundle {
-    super::settings_row_with_switch(
-        i18n.t(if automatic {
-            "settings-auxiliary-auto"
-        } else {
-            "settings-auxiliary-retain"
-        }),
-        i18n.t(if automatic {
-            "settings-auxiliary-auto-desc"
-        } else {
-            "settings-auxiliary-retain-desc"
-        }),
-        (
-            AuxiliarySwitch {
-                automatic,
-                committed: true,
-            },
-            InteractionDisabled,
-            observe(
-                |ev: On<ValueChange<bool>>, states: Query<&AuxiliarySwitch>, mut commands: Commands| {
-                    let entity = ev.event_target();
-                    let Ok(state) = states.get(entity) else {
-                        return;
-                    };
-                    let automatic = state.automatic;
-                    let enabled = ev.value;
-                    commands.entity(entity).insert(InteractionDisabled);
-                    commands.trigger(AsyncTask::spawn(async move |ivk| {
-                        let result = ivk
-                            .set_auxiliary_preference(lianyin_share::structs::invoke::SetAuxiliaryPreferenceInvoke {
-                                automatic_fetch: automatic.then_some(enabled),
-                                retain_referenced_covers: (!automatic).then_some(enabled),
-                            })
-                            .await;
-                        let mut cq = CommandQueue::default();
-                        cq.push(move |world: &mut World| finish_auxiliary_switch(world, entity, result));
-                        Ok(cq)
-                    }));
-                },
-            ),
-        ),
-        false,
-    )
-}
-
-fn finish_auxiliary_switch(
-    world: &mut World,
-    entity: Entity,
-    result: anyhow::Result<lianyin_share::structs::settings::BackendSettings>,
-) {
-    let Some(mut state) = world.get_mut::<AuxiliarySwitch>(entity) else {
-        return;
-    };
-    if let Ok(settings) = result {
-        state.committed = if state.automatic {
-            settings.automatic_auxiliary_fetch
-        } else {
-            settings.retain_referenced_covers
-        };
-    }
-    let checked = state.committed;
-    let mut entity = world.entity_mut(entity);
-    entity.remove::<InteractionDisabled>();
-    if checked {
-        entity.insert(Checked);
-    } else {
-        entity.remove::<Checked>();
+        assert!(count.0.contains('6'));
     }
 }

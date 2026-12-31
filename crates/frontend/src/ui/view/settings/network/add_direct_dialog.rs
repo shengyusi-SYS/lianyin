@@ -13,11 +13,11 @@ use crate::{
     ui::popup::PopupLayer,
 };
 
-use super::super::dialog_form::DialogForm;
 use super::{
     OpenAddDirectDialog,
     connection_feedback::{StatusKind, show_connecting_status, show_result_status},
 };
+use ui_widget::DialogForm;
 
 #[derive(Component)]
 struct StatusArea;
@@ -44,55 +44,24 @@ pub(crate) fn on_open_add_direct_dialog(
     let cancel_label = i18n.t("cancel");
     let connect_label = i18n.t("button-connect");
 
-    ui_widget::spawn_dialog_with_footer(
+    ui_widget::spawn_form_dialog(
         &mut commands,
         popup_layer,
         title.as_str(),
+        desc_text,
         420.0,
-        icons_arc.x(),
+        (i18n.t("close"), icons_arc.x()),
         // Body
         SpawnWith(move |body: &mut ChildSpawner| {
-            // 描述文本
-            body.spawn((
-                Text::new(desc_text),
-                (
-                    Node {
-                        margin: UiRect::bottom(Val::Px(12.0)),
-                        ..default()
-                    },
-                    TextFont {
-                        font_size: bevy::text::FontSize::Px(12.0),
-                        ..default()
-                    },
-                ),
-                ThemeTextColor(tokens::TEXT_SECONDARY),
-            ));
-
-            // 地址输入字段
-            body.spawn(ui_widget::dialog_field(
-                address_label.as_str(),
-                ui_widget::dialog_input(ui_widget::TextInputProps {
+            body.spawn(ui_widget::dialog_field_with_hint(
+                address_label,
+                hint_text,
+                ui_widget::TextInputProps {
                     placeholder: address_placeholder,
                     ..crate::ui::widget::user_text_input::direct_address()
-                }),
+                },
+                (),
             ));
-
-            // 格式提示
-            body.spawn((
-                Text::new(hint_text),
-                (
-                    Node {
-                        margin: UiRect::top(Val::Px(4.0)),
-                        ..default()
-                    },
-                    TextFont {
-                        font_size: bevy::text::FontSize::Px(10.0),
-                        ..default()
-                    },
-                ),
-                ThemeTextColor(tokens::TEXT_MUTED),
-            ));
-
             // 状态提示区域（初始为空）
             body.spawn((
                 StatusArea,
@@ -123,12 +92,12 @@ pub(crate) fn on_open_add_direct_dialog(
             ));
         }),
         // Footer
-        Some(SpawnWith(move |footer: &mut ChildSpawner| {
+        SpawnWith(move |footer: &mut ChildSpawner| {
             // 取消
             footer.spawn((
                 ui_widget::design_system::labelled_button(
                     (cancel_label).into(),
-                    ui_widget::design_system::ButtonKind::Secondary,
+                    ui_widget::design_system::ButtonKind::Ghost,
                     None,
                 ),
                 observe(|ev: On<Activate>, mut commands: Commands| {
@@ -149,15 +118,18 @@ pub(crate) fn on_open_add_direct_dialog(
                           statuses: Query<(), With<StatusArea>>,
                           i18n: Res<crate::i18n::I18n>| {
                         let button = ev.entity;
-                        let Some(address) = form.text(button) else { return };
+                        let Some((input, address)) = form.text_input(button) else {
+                            return;
+                        };
                         let Some(status) = form.field(button, |entity| statuses.contains(*entity)) else {
                             return;
                         };
                         let Ok(address) = lianyin_share::user_text::normalize_direct_address(address) else {
-                            let message = i18n.t("settings-network-invalid-direct-address");
-                            commands.queue(move |world: &mut World| {
-                                show_result_status(world, status, StatusKind::Error, &message, "", "");
-                            });
+                            commands.entity(status).despawn_children();
+                            commands.queue(ui_widget::reject_input(
+                                input,
+                                i18n.t("settings-network-invalid-direct-address"),
+                            ));
                             return;
                         };
 
@@ -170,7 +142,7 @@ pub(crate) fn on_open_add_direct_dialog(
                     },
                 ),
             ));
-        })),
+        }),
     );
 }
 

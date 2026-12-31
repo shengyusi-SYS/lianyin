@@ -129,7 +129,7 @@ impl Field {
     pub(super) fn format(self, preferences: &Preferences, i18n: &I18n) -> String {
         let value = self.value(preferences);
         match self {
-            Self::Fps if preferences.value.effects.adaptive => i18n.t("player-effects-adaptive"),
+            Self::Fps if preferences.value.effects.adaptive => i18n.t("settings-general-frame-rate-adaptive"),
             Self::Fps => format!("{value:.0} FPS"),
             Self::Scale | Self::PageScale(_) => format!("{value:.0}%"),
             _ => format!("{value:.precision$}", precision = self.spec().4 as usize),

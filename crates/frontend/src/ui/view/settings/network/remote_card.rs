@@ -201,7 +201,7 @@ fn load_client_dialog(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum RemoteClientCardIcon {
+enum RemoteDeviceIdentity {
     PeerDevice(DeviceType),
     CandidateDevice(DeviceType),
     GenericCandidate,
@@ -218,73 +218,35 @@ enum RemoteClientCardIconAsset {
     ShieldX,
 }
 
-fn remote_client_card_icon_asset(icon: &RemoteClientCardIcon) -> RemoteClientCardIconAsset {
+fn remote_client_card_icon_asset(icon: &RemoteDeviceIdentity) -> RemoteClientCardIconAsset {
     match icon {
-        RemoteClientCardIcon::PeerDevice(DeviceType::Desktop)
-        | RemoteClientCardIcon::CandidateDevice(DeviceType::Desktop) => RemoteClientCardIconAsset::Monitor,
-        RemoteClientCardIcon::PeerDevice(DeviceType::Mobile)
-        | RemoteClientCardIcon::CandidateDevice(DeviceType::Mobile) => RemoteClientCardIconAsset::Smartphone,
-        RemoteClientCardIcon::PeerDevice(DeviceType::HeadlessService) => RemoteClientCardIconAsset::HardDrive,
-        RemoteClientCardIcon::CandidateDevice(DeviceType::HeadlessService) => RemoteClientCardIconAsset::Settings,
-        RemoteClientCardIcon::GenericCandidate => RemoteClientCardIconAsset::Globe,
-        RemoteClientCardIcon::BlockedSuppression => RemoteClientCardIconAsset::ShieldX,
+        RemoteDeviceIdentity::PeerDevice(DeviceType::Desktop)
+        | RemoteDeviceIdentity::CandidateDevice(DeviceType::Desktop) => RemoteClientCardIconAsset::Monitor,
+        RemoteDeviceIdentity::PeerDevice(DeviceType::Mobile)
+        | RemoteDeviceIdentity::CandidateDevice(DeviceType::Mobile) => RemoteClientCardIconAsset::Smartphone,
+        RemoteDeviceIdentity::PeerDevice(DeviceType::HeadlessService) => RemoteClientCardIconAsset::HardDrive,
+        RemoteDeviceIdentity::CandidateDevice(DeviceType::HeadlessService) => RemoteClientCardIconAsset::Settings,
+        RemoteDeviceIdentity::GenericCandidate => RemoteClientCardIconAsset::Globe,
+        RemoteDeviceIdentity::BlockedSuppression => RemoteClientCardIconAsset::ShieldX,
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RemoteClientCardSecondary {
-    Device(DeviceType),
-    DeviceAndEndpoint {
-        device_type: DeviceType,
-        endpoint_short: String,
-    },
-    Endpoint(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RemoteClientCardPresentation {
-    primary_name: String,
-    original_name: Option<String>,
-    secondary: Option<RemoteClientCardSecondary>,
-    icon: RemoteClientCardIcon,
-    allow_rename: bool,
-    reachability: Option<bool>,
-    status: Option<bool>,
-    detail_device_type: Option<DeviceType>,
-    last_seen_ts: Option<u64>,
-    offering: Option<OfferingLevel>,
-    permission_facts: RemoteCardPermissionFacts,
-    granted_role: Option<DeviceRole>,
-    granted_relation: Option<UserRelation>,
-    can_retry_offline: bool,
-    blocked_suppression: bool,
-}
-
-pub(in crate::ui::view::settings) enum RemoteClientCardSource {
-    Candidate {
-        candidate: DiscoveryCandidateInfo,
-        commercial_access: CommercialAccessView,
-    },
-    Peer {
-        client: DiscoveredClientInfo,
-        relation_kind: PeerRelationViewKind,
-    },
-}
-
-/// All inputs captured by this card's visuals and actions. Kept on the actual
-/// card so unrelated discovery/authority revisions do not replace its buttons.
+/// The mounted row compares only its visible content and action inputs.
+/// Opening a details or permissions dialog still reads the current peer facts.
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
 pub(super) struct RemoteClientCardView {
-    presentation: RemoteClientCardPresentation,
+    primary_name: String,
+    identity: RemoteDeviceIdentity,
+    reachability: Option<bool>,
+    last_seen_label: Option<String>,
+    offering: Option<OfferingLevel>,
     endpoint_id: String,
     display_name_for_actions: String,
     relation_kind: Option<PeerRelationViewKind>,
-    action_mode: CardRelationActionMode,
     actions: Vec<RemoteClientCardActionKind>,
     activation_eligible: bool,
     activation_only: bool,
     zone_directory: Option<(EndpointId, bool, bool)>,
-    last_seen_label: Option<String>,
 }
 
 impl RemoteClientCardView {
@@ -292,75 +254,82 @@ impl RemoteClientCardView {
         (self.endpoint_id.clone(), self.relation_kind)
     }
 
-    pub(super) fn new(
-        source: RemoteClientCardSource,
-        request_actions_locked: bool,
+    pub(super) fn peer(
+        client: &DiscoveredClientInfo,
+        relation_kind: PeerRelationViewKind,
+        locked: bool,
         network_running: bool,
         i18n: &crate::i18n::I18n,
     ) -> Self {
-        let activation_eligible = match &source {
-            RemoteClientCardSource::Candidate { .. } => true,
-            RemoteClientCardSource::Peer { client, .. } => client.outbound_trust != OutboundTrust::Blocked,
-        };
-        let zone_directory = match &source {
-            RemoteClientCardSource::Peer { client, .. }
-                if crate::ui::widget::zone_members::can_choose_zone_peer(client) =>
-            {
-                client
-                    .endpoint_id
-                    .parse()
-                    .ok()
-                    .map(|endpoint| (endpoint, network_running, client.is_reachable))
-            }
-            _ => None,
-        };
-        let (presentation, endpoint_id, display_name_for_actions, relation_kind, action_mode, actions) = match source {
-            RemoteClientCardSource::Candidate {
-                candidate,
-                commercial_access,
-            } => (
-                candidate_card_presentation(&candidate),
-                candidate.endpoint_id,
-                candidate.display_name,
-                None,
-                CardRelationActionMode::Unknown,
-                candidate_card_action_kinds(commercial_access, request_actions_locked),
-            ),
-            RemoteClientCardSource::Peer { client, relation_kind } => {
-                let presentation = peer_card_presentation(&client, relation_kind, network_running);
-                let actions = remote_card_action_kinds_for_relation_kind(
-                    &presentation,
-                    relation_kind,
-                    request_actions_locked,
-                    &client.relationship_view.facts.kinds,
-                );
-                (
-                    presentation,
-                    client.endpoint_id,
-                    client.display_name,
-                    Some(relation_kind),
-                    card_relation_mode(relation_kind),
-                    actions,
-                )
-            }
-        };
-        let last_seen_label = presentation.last_seen_ts.map(|ts| {
+        let suppressed = is_blocked_suppression(client, relation_kind);
+        let trusted = matches!(
+            relation_kind,
+            PeerRelationViewKind::BoundDevice
+                | PeerRelationViewKind::OutboundAuthorized
+                | PeerRelationViewKind::InboundAccessible
+        );
+        let last_seen_label = (trusted && !client.is_reachable && client.last_seen_ts > 0).then(|| {
             let mut args = FluentArgs::new();
-            args.set("time", format_last_seen(i18n, ts));
+            args.set("time", format_last_seen(i18n, client.last_seen_ts));
             i18n.t_args("settings-network-last-seen", &args)
         });
+        let zone_directory = if crate::ui::widget::zone_members::can_choose_zone_peer(client) {
+            client
+                .endpoint_id
+                .parse()
+                .ok()
+                .map(|id| (id, network_running, client.is_reachable))
+        } else {
+            None
+        };
         Self {
-            presentation,
-            endpoint_id,
-            display_name_for_actions,
-            relation_kind,
-            action_mode,
-            actions,
-            activation_eligible,
+            primary_name: if suppressed {
+                short_endpoint_id(&client.endpoint_id)
+            } else {
+                peer_label(client).to_owned()
+            },
+            identity: if suppressed {
+                RemoteDeviceIdentity::BlockedSuppression
+            } else {
+                RemoteDeviceIdentity::PeerDevice(client.device_type.clone())
+            },
+            reachability: (!suppressed).then_some(client.is_reachable),
+            last_seen_label,
+            offering: (relation_kind == PeerRelationViewKind::Unknown)
+                .then_some(client.offering)
+                .flatten(),
+            endpoint_id: client.endpoint_id.clone(),
+            display_name_for_actions: client.display_name.clone(),
+            relation_kind: Some(relation_kind),
+            actions: remote_card_action_kinds_for_relation_kind(client, relation_kind, locked, network_running),
+            activation_eligible: client.outbound_trust != OutboundTrust::Blocked,
             activation_only: false,
             zone_directory,
-            last_seen_label,
         }
+    }
+
+    pub(super) fn candidate(candidate: &DiscoveryCandidateInfo, access: CommercialAccessView, locked: bool) -> Self {
+        Self {
+            primary_name: candidate.display_name.clone(),
+            identity: candidate.device_type.clone().map_or(
+                RemoteDeviceIdentity::GenericCandidate,
+                RemoteDeviceIdentity::CandidateDevice,
+            ),
+            reachability: None,
+            last_seen_label: None,
+            offering: None,
+            endpoint_id: candidate.endpoint_id.clone(),
+            display_name_for_actions: candidate.display_name.clone(),
+            relation_kind: None,
+            actions: candidate_card_action_kinds(access, locked),
+            activation_eligible: true,
+            activation_only: false,
+            zone_directory: None,
+        }
+    }
+
+    fn allow_rename(&self) -> bool {
+        matches!(self.identity, RemoteDeviceIdentity::PeerDevice(_))
     }
 
     pub(super) fn with_activation_only(mut self, activation_only: bool) -> Self {
@@ -387,15 +356,6 @@ impl RemoteClientCardView {
 struct RemoteCardPermissionFacts {
     outbound_permissions: Permissions,
     remote_permissions: Permissions,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CardRelationActionMode {
-    BoundDevice,
-    OutboundAuthorized,
-    InboundAccessible,
-    Unknown,
-    Blocked,
 }
 
 #[cfg(test)]
@@ -435,16 +395,6 @@ fn retry_offline_client_probe_clear_in_flight(button_entity: Entity) {
     in_flight.remove(&button_entity);
 }
 
-fn card_relation_mode(relation_kind: PeerRelationViewKind) -> CardRelationActionMode {
-    match relation_kind {
-        PeerRelationViewKind::BoundDevice => CardRelationActionMode::BoundDevice,
-        PeerRelationViewKind::OutboundAuthorized => CardRelationActionMode::OutboundAuthorized,
-        PeerRelationViewKind::InboundAccessible => CardRelationActionMode::InboundAccessible,
-        PeerRelationViewKind::Unknown => CardRelationActionMode::Unknown,
-        PeerRelationViewKind::Blocked => CardRelationActionMode::Blocked,
-    }
-}
-
 #[cfg(test)]
 fn primary_relation_view_kind(client: &DiscoveredClientInfo) -> PeerRelationViewKind {
     for kind in [
@@ -468,16 +418,6 @@ fn remove_action_invoke_kind_for_relation_view(kinds: &[PeerRelationViewKind]) -
     } else {
         RemoteCardInvokeKind::RevokeAccess
     }
-}
-
-fn remote_card_presentation(relation_kind: PeerRelationViewKind) -> (bool, bool) {
-    let show_trusted_details = matches!(
-        relation_kind,
-        PeerRelationViewKind::BoundDevice
-            | PeerRelationViewKind::OutboundAuthorized
-            | PeerRelationViewKind::InboundAccessible
-    );
-    (show_trusted_details, show_trusted_details)
 }
 
 pub(super) fn short_endpoint_id(endpoint_id: &str) -> String {
@@ -505,104 +445,11 @@ fn is_blocked_suppression(client: &DiscoveredClientInfo, relation_kind: PeerRela
             .is_none_or(|permissions| permissions.is_empty())
 }
 
-fn peer_card_presentation(
-    client: &DiscoveredClientInfo,
-    relation_kind: PeerRelationViewKind,
-    network_running: bool,
-) -> RemoteClientCardPresentation {
-    if is_blocked_suppression(client, relation_kind) {
-        return RemoteClientCardPresentation {
-            primary_name: short_endpoint_id(&client.endpoint_id),
-            original_name: None,
-            secondary: None,
-            icon: RemoteClientCardIcon::BlockedSuppression,
-            allow_rename: false,
-            reachability: None,
-            status: None,
-            detail_device_type: None,
-            last_seen_ts: None,
-            offering: None,
-            permission_facts: RemoteCardPermissionFacts {
-                outbound_permissions: Permissions::empty(),
-                remote_permissions: Permissions::empty(),
-            },
-            granted_role: None,
-            granted_relation: None,
-            can_retry_offline: false,
-            blocked_suppression: true,
-        };
-    }
-
-    let has_nickname = !client.nickname.is_empty();
-    let (show_endpoint_id, show_status_badge) = remote_card_presentation(relation_kind);
-    let permission_facts = remote_card_permission_facts(client);
-    RemoteClientCardPresentation {
-        primary_name: peer_label(client).to_owned(),
-        original_name: has_nickname.then(|| client.display_name.clone()),
-        secondary: Some(if show_endpoint_id {
-            RemoteClientCardSecondary::Endpoint(short_endpoint_id(&client.endpoint_id))
-        } else {
-            RemoteClientCardSecondary::Device(client.device_type.clone())
-        }),
-        icon: RemoteClientCardIcon::PeerDevice(client.device_type.clone()),
-        allow_rename: true,
-        reachability: Some(client.is_reachable),
-        status: show_status_badge.then_some(client.is_reachable),
-        detail_device_type: show_endpoint_id.then(|| client.device_type.clone()),
-        last_seen_ts: (show_endpoint_id && !client.is_reachable && client.last_seen_ts > 0)
-            .then_some(client.last_seen_ts),
-        offering: (relation_kind == PeerRelationViewKind::Unknown)
-            .then_some(client.offering)
-            .flatten(),
-        permission_facts,
-        granted_role: client.granted_role,
-        granted_relation: client.granted_relation,
-        can_retry_offline: can_retry_offline_client(client, network_running),
-        blocked_suppression: false,
-    }
-}
-
-fn peer_label(client: &DiscoveredClientInfo) -> &str {
+pub(super) fn peer_label(client: &DiscoveredClientInfo) -> &str {
     if client.nickname.is_empty() {
         &client.display_name
     } else {
         &client.nickname
-    }
-}
-
-fn candidate_card_presentation(candidate: &DiscoveryCandidateInfo) -> RemoteClientCardPresentation {
-    let (icon, secondary) =
-        candidate
-            .device_type
-            .clone()
-            .map_or((RemoteClientCardIcon::GenericCandidate, None), |device_type| {
-                (
-                    RemoteClientCardIcon::CandidateDevice(device_type.clone()),
-                    Some(RemoteClientCardSecondary::DeviceAndEndpoint {
-                        device_type,
-                        endpoint_short: short_endpoint_id(&candidate.endpoint_id),
-                    }),
-                )
-            });
-    RemoteClientCardPresentation {
-        primary_name: candidate.display_name.clone(),
-        original_name: None,
-        secondary,
-        icon,
-        allow_rename: false,
-        reachability: None,
-        status: None,
-        detail_device_type: None,
-        last_seen_ts: None,
-        offering: None,
-        permission_facts: RemoteCardPermissionFacts {
-            outbound_permissions: Permissions::empty(),
-            remote_permissions: Permissions::empty(),
-        },
-        granted_role: None,
-        granted_relation: None,
-        can_retry_offline: false,
-        blocked_suppression: false,
     }
 }
 
@@ -642,35 +489,28 @@ fn remote_card_action_kinds(
     network_running: bool,
 ) -> Vec<RemoteClientCardActionKind> {
     let relation_kind = primary_relation_view_kind(client);
-    let presentation = peer_card_presentation(client, relation_kind, network_running);
-    remote_card_action_kinds_for_relation_kind(
-        &presentation,
-        relation_kind,
-        request_actions_locked,
-        &client.relationship_view.facts.kinds,
-    )
+    remote_card_action_kinds_for_relation_kind(client, relation_kind, request_actions_locked, network_running)
 }
 
 fn remote_card_action_kinds_for_relation_kind(
-    presentation: &RemoteClientCardPresentation,
+    client: &DiscoveredClientInfo,
     relation_kind: PeerRelationViewKind,
     request_actions_locked: bool,
-    relationship_kinds: &[PeerRelationViewKind],
+    network_running: bool,
 ) -> Vec<RemoteClientCardActionKind> {
-    let action_mode = card_relation_mode(relation_kind);
-    let has_inbound_access = relationship_kinds.contains(&PeerRelationViewKind::InboundAccessible);
+    let has_inbound_access = client
+        .relationship_view
+        .facts
+        .kinds
+        .contains(&PeerRelationViewKind::InboundAccessible);
     let mut actions = Vec::new();
-    if presentation.can_retry_offline {
-        actions.push(RemoteClientCardActionKind::RetryOfflineConnect);
-    }
-
-    match action_mode {
-        CardRelationActionMode::BoundDevice => actions.extend([
+    match relation_kind {
+        PeerRelationViewKind::BoundDevice => actions.extend([
             RemoteClientCardActionKind::ViewReadonlyPermissions,
             RemoteClientCardActionKind::Unbind,
             RemoteClientCardActionKind::Block,
         ]),
-        CardRelationActionMode::OutboundAuthorized => {
+        PeerRelationViewKind::OutboundAuthorized => {
             if !has_inbound_access {
                 actions.push(if request_actions_locked {
                     RemoteClientCardActionKind::RequestAccessDisabled
@@ -684,13 +524,13 @@ fn remote_card_action_kinds_for_relation_kind(
                 RemoteClientCardActionKind::Block,
             ]);
         }
-        CardRelationActionMode::InboundAccessible => {
-            if !presentation.permission_facts.remote_permissions.is_empty() {
+        PeerRelationViewKind::InboundAccessible => {
+            if !remote_card_permission_facts(client).remote_permissions.is_empty() {
                 actions.push(RemoteClientCardActionKind::ViewReadonlyPermissions);
             }
             actions.extend([RemoteClientCardActionKind::Remove, RemoteClientCardActionKind::Block]);
         }
-        CardRelationActionMode::Unknown => actions.extend([
+        PeerRelationViewKind::Unknown => actions.extend([
             if request_actions_locked {
                 RemoteClientCardActionKind::RequestAccessDisabled
             } else {
@@ -703,7 +543,10 @@ fn remote_card_action_kinds_for_relation_kind(
             },
             RemoteClientCardActionKind::Block,
         ]),
-        CardRelationActionMode::Blocked => actions.push(RemoteClientCardActionKind::Unblock),
+        PeerRelationViewKind::Blocked => actions.push(RemoteClientCardActionKind::Unblock),
+    }
+    if can_retry_offline_client(client, network_running) {
+        actions.push(RemoteClientCardActionKind::RetryOfflineConnect);
     }
     actions
 }
@@ -750,7 +593,7 @@ enum RemoteCardText {
 #[derive(Component)]
 struct RemoteCardActions;
 
-fn card_icon(icon: &RemoteClientCardIcon, icons: &SvgIconsArc) -> bevy_resvg::prelude::UiSvg {
+fn card_icon(icon: &RemoteDeviceIdentity, icons: &SvgIconsArc) -> bevy_resvg::prelude::UiSvg {
     match remote_client_card_icon_asset(icon) {
         RemoteClientCardIconAsset::Monitor => icons.monitor(),
         RemoteClientCardIconAsset::Smartphone => icons.smartphone(),
@@ -763,21 +606,13 @@ fn card_icon(icon: &RemoteClientCardIcon, icons: &SvgIconsArc) -> bevy_resvg::pr
 
 fn card_caption(view: &RemoteClientCardView, i18n: &crate::i18n::I18n) -> String {
     // Detailed identity and grants remain in the existing device dialog.
-    let mut secondary = view
-        .presentation
-        .detail_device_type
-        .as_ref()
-        .map(|kind| network_device_type_label(i18n, kind.clone()))
-        .or_else(|| match &view.presentation.secondary {
-            Some(RemoteClientCardSecondary::Device(kind))
-            | Some(RemoteClientCardSecondary::DeviceAndEndpoint { device_type: kind, .. }) => {
-                Some(network_device_type_label(i18n, kind.clone()))
-            }
-            Some(RemoteClientCardSecondary::Endpoint(endpoint)) => Some(endpoint.clone()),
-            None => None,
-        })
-        .unwrap_or_default();
-    if let Some(reachable) = view.presentation.reachability {
+    let mut secondary = match &view.identity {
+        RemoteDeviceIdentity::PeerDevice(kind) | RemoteDeviceIdentity::CandidateDevice(kind) => {
+            network_device_type_label(i18n, kind.clone())
+        }
+        RemoteDeviceIdentity::GenericCandidate | RemoteDeviceIdentity::BlockedSuppression => String::new(),
+    };
+    if let Some(reachable) = view.reachability {
         if !secondary.is_empty() {
             secondary.push_str(" · ");
         }
@@ -795,8 +630,7 @@ fn card_caption(view: &RemoteClientCardView, i18n: &crate::i18n::I18n) -> String
 }
 
 fn card_offering(view: &RemoteClientCardView, i18n: &crate::i18n::I18n) -> String {
-    view.presentation
-        .offering
+    view.offering
         .map(|level| {
             i18n.t(match level {
                 OfferingLevel::Public => "settings-network-offering-public",
@@ -826,10 +660,10 @@ pub(super) fn remote_client_card_from_view(
     icons: SvgIconsArc,
     i18n: crate::i18n::I18n,
 ) -> impl Bundle {
-    let device_icon = card_icon(&view.presentation.icon, &icons);
+    let device_icon = card_icon(&view.identity, &icons);
     let caption = card_caption(&view, &i18n);
     let offering = card_offering(&view, &i18n);
-    let name = view.presentation.primary_name.clone();
+    let name = view.primary_name.clone();
     let endpoint = view.endpoint_id.clone();
     let actions = card_actions(&view, icons, i18n);
     (
@@ -870,24 +704,6 @@ pub(super) fn remote_client_card_from_view(
     )
 }
 
-fn card_actions(view: &RemoteClientCardView, icons: SvgIconsArc, i18n: crate::i18n::I18n) -> impl Bundle + use<> {
-    (
-        RemoteCardActions,
-        trust_action_buttons(
-            view.actions.clone(),
-            view.activation_eligible,
-            view.activation_only,
-            view.zone_directory,
-            view.presentation.allow_rename,
-            view.relation_kind,
-            view.endpoint_id.clone(),
-            view.display_name_for_actions.clone(),
-            icons,
-            i18n,
-        ),
-    )
-}
-
 pub(super) fn patch_remote_client_card(
     world: &mut World,
     card: Entity,
@@ -902,15 +718,14 @@ pub(super) fn patch_remote_client_card(
     if previous == &view {
         return false;
     }
-    let icon =
-        (previous.presentation.icon != view.presentation.icon).then(|| card_icon(&view.presentation.icon, icons));
+    let icon = (previous.identity != view.identity).then(|| card_icon(&view.identity, icons));
     let actions_changed = previous.activation_eligible != view.activation_eligible
         || previous.activation_only != view.activation_only
         || (!view.activation_only
             && (previous.actions != view.actions
                 || previous.relation_kind != view.relation_kind
                 || previous.zone_directory != view.zone_directory
-                || previous.presentation.allow_rename != view.presentation.allow_rename
+                || previous.allow_rename() != view.allow_rename()
                 || previous.display_name_for_actions != view.display_name_for_actions));
     let caption = card_caption(&view, i18n);
     let offering = card_offering(&view, i18n);
@@ -938,7 +753,7 @@ pub(super) fn patch_remote_client_card(
         .unwrap_or_default();
     for child in copy {
         let value: &str = match world.get::<RemoteCardText>(child) {
-            Some(RemoteCardText::Name) => &view.presentation.primary_name,
+            Some(RemoteCardText::Name) => &view.primary_name,
             Some(RemoteCardText::Caption) => &caption,
             Some(RemoteCardText::Offering) => &offering,
             None => continue,
@@ -1045,24 +860,21 @@ pub(super) fn device_row_icon(icon: bevy_resvg::prelude::UiSvg) -> impl Bundle {
 }
 
 /// 按信任级别生成不同的操作按钮（§18.2）
-fn trust_action_buttons(
-    actions: Vec<RemoteClientCardActionKind>,
-    activation_eligible: bool,
-    activation_only: bool,
-    zone_directory: Option<(EndpointId, bool, bool)>,
-    allow_rename: bool,
-    relation_kind: Option<PeerRelationViewKind>,
-    endpoint_id: String,
-    display_name: String,
-    icons: SvgIconsArc,
-    i18n: crate::i18n::I18n,
-) -> impl Bundle {
+fn card_actions(view: &RemoteClientCardView, icons: SvgIconsArc, i18n: crate::i18n::I18n) -> impl Bundle + use<> {
+    let actions = view.actions.clone();
+    let activation_eligible = view.activation_eligible;
+    let activation_only = view.activation_only;
+    let zone_directory = view.zone_directory;
+    let allow_rename = view.allow_rename();
+    let relation_kind = view.relation_kind;
+    let endpoint_id = view.endpoint_id.clone();
+    let display_name = view.display_name_for_actions.clone();
     let is_accessible = matches!(
         relation_kind,
         Some(PeerRelationViewKind::InboundAccessible | PeerRelationViewKind::BoundDevice)
     );
-    let eid = endpoint_id.clone();
     (
+        RemoteCardActions,
         ClassList::new("ly-remote-device-actions"),
         Node {
             flex_wrap: FlexWrap::Wrap,
@@ -1108,18 +920,21 @@ fn trust_action_buttons(
                         s.spawn((
                             labelled_button(i18n.t("button-view"), ButtonKind::Secondary, None),
                             action,
-                            client_dialog_action(eid.clone(), ClientDialog::Readonly { inbound: is_accessible }),
+                            client_dialog_action(
+                                endpoint_id.clone(),
+                                ClientDialog::Readonly { inbound: is_accessible },
+                            ),
                         ));
                     }
                     RemoteClientCardActionKind::ConfigurePermissions => {
                         s.spawn((
                             labelled_button(i18n.t("button-configure"), ButtonKind::Secondary, None),
                             action,
-                            client_dialog_action(eid.clone(), ClientDialog::Configure),
+                            client_dialog_action(endpoint_id.clone(), ClientDialog::Configure),
                         ));
                     }
                     RemoteClientCardActionKind::Bind => {
-                        s.spawn(bind_button(eid.clone(), &i18n, icons.link()));
+                        s.spawn(bind_button(endpoint_id.clone(), &i18n, icons.link()));
                     }
                     RemoteClientCardActionKind::BindDisabled | RemoteClientCardActionKind::Binding => {
                         s.spawn((
@@ -1136,7 +951,7 @@ fn trust_action_buttons(
                         ));
                     }
                     RemoteClientCardActionKind::Unblock => {
-                        let eid = eid.clone();
+                        let eid = endpoint_id.clone();
                         s.spawn((
                             labelled_button(i18n.t("button-unblock"), ButtonKind::Secondary, None),
                             observe(move |_: On<ui_widget::TapActivate>, mut commands: Commands| {
@@ -1664,46 +1479,17 @@ mod tests {
     }
 
     #[test]
-    fn remote_client_candidate_unknown_device_has_no_metadata_summary() {
-        let candidate = discovery_candidate("0123456789abcdef-more", None);
-        let presentation = candidate_card_presentation(&candidate);
-
-        assert_eq!(presentation.icon, RemoteClientCardIcon::GenericCandidate);
-        assert_eq!(presentation.secondary, None);
-        assert_eq!(presentation.reachability, None);
-        assert!(!presentation.allow_rename);
-        assert_eq!(presentation.status, None);
-        assert_eq!(presentation.detail_device_type, None);
-        assert_eq!(presentation.last_seen_ts, None);
-        assert_eq!(presentation.offering, None);
-        assert_eq!(
-            presentation.permission_facts,
-            RemoteCardPermissionFacts {
-                outbound_permissions: Permissions::empty(),
-                remote_permissions: Permissions::empty(),
-            }
-        );
-        assert_eq!(presentation.granted_role, None);
-        assert_eq!(presentation.granted_relation, None);
-        assert!(!presentation.can_retry_offline);
-    }
-
-    #[test]
-    fn remote_client_candidate_known_desktop_keeps_type_and_short_endpoint_summary() {
-        let candidate = discovery_candidate("0123456789abcdef-more", Some(DeviceType::Desktop));
-        let presentation = candidate_card_presentation(&candidate);
-
-        assert_eq!(
-            presentation.icon,
-            RemoteClientCardIcon::CandidateDevice(DeviceType::Desktop)
-        );
-        assert_eq!(
-            presentation.secondary,
-            Some(RemoteClientCardSecondary::DeviceAndEndpoint {
-                device_type: DeviceType::Desktop,
-                endpoint_short: "0123456789abcdef…".to_string(),
-            })
-        );
+    fn candidate_caption_shows_only_the_known_device_type() {
+        let i18n = crate::i18n::build_i18n("en");
+        for device in [None, Some(DeviceType::Desktop), Some(DeviceType::HeadlessService)] {
+            let candidate = discovery_candidate("0123456789abcdef-more", device.clone());
+            let view = RemoteClientCardView::candidate(&candidate, CommercialAccessView::Active, false);
+            let expected = device
+                .map(|kind| network_device_type_label(&i18n, kind))
+                .unwrap_or_default();
+            assert_eq!(card_caption(&view, &i18n), expected);
+            assert!(!view.allow_rename());
+        }
     }
 
     #[test]
@@ -1754,17 +1540,12 @@ mod tests {
         client.granted_role = None;
         client.granted_relation = None;
 
-        let presentation = peer_card_presentation(&client, PeerRelationViewKind::Blocked, false);
-
-        assert_eq!(presentation.primary_name, "0123456789abcdef…");
-        assert_eq!(presentation.icon, RemoteClientCardIcon::BlockedSuppression);
-        assert!(presentation.blocked_suppression);
-        assert!(!presentation.allow_rename);
-        assert_eq!(presentation.reachability, None);
-        assert_eq!(presentation.status, None);
-        assert_eq!(presentation.detail_device_type, None);
-        assert_eq!(presentation.last_seen_ts, None);
-        assert_eq!(presentation.offering, None);
+        let i18n = crate::i18n::build_i18n("en");
+        let view = RemoteClientCardView::peer(&client, PeerRelationViewKind::Blocked, false, false, &i18n);
+        assert_eq!(view.primary_name, "0123456789abcdef…");
+        assert_eq!(view.identity, RemoteDeviceIdentity::BlockedSuppression);
+        assert!(!view.allow_rename());
+        assert!(card_caption(&view, &i18n).is_empty());
     }
 
     #[test]
@@ -1780,7 +1561,7 @@ mod tests {
         client.granted_role = None;
         client.granted_relation = None;
 
-        assert!(!peer_card_presentation(&client, PeerRelationViewKind::Blocked, false).blocked_suppression);
+        assert!(!is_blocked_suppression(&client, PeerRelationViewKind::Blocked));
     }
 
     #[test]
@@ -1790,81 +1571,62 @@ mod tests {
             InboundTrust::Unknown,
             vec![PeerRelationViewKind::Blocked],
         );
-        let presentation = peer_card_presentation(&client, PeerRelationViewKind::Blocked, false);
-
-        assert!(!presentation.blocked_suppression);
-        assert_eq!(presentation.primary_name, "Peer A");
-        assert!(presentation.allow_rename);
-        assert_eq!(presentation.reachability, Some(true));
+        let view = RemoteClientCardView::peer(
+            &client,
+            PeerRelationViewKind::Blocked,
+            false,
+            false,
+            &crate::i18n::build_i18n("en"),
+        );
+        assert_eq!(view.primary_name, "Peer A");
+        assert!(view.allow_rename());
+        assert_eq!(view.reachability, Some(true));
     }
 
     #[test]
-    fn remote_card_peer_presentation_preserves_nickname_status_details_permissions_and_retry() {
-        let mut client = client_with_relation_views(
-            OutboundTrust::Bound,
-            InboundTrust::Bound,
-            vec![PeerRelationViewKind::BoundDevice],
-        );
-        client.nickname = "Living Room".to_string();
+    fn offline_peer_caption_and_actions_follow_the_selected_relation() {
+        let i18n = crate::i18n::build_i18n("en");
+        let mut client = client(OutboundTrust::Bound, InboundTrust::Bound);
+        client.nickname = "Living Room".into();
         client.is_reachable = false;
         client.last_seen_ts = 42;
-        client.direct_addresses = vec![valid_direct_address()];
-        client.relationship_view.facts.effective_outbound_permissions = Permissions::HW_ENUMERATE;
-        client.relationship_view.facts.effective_remote_permissions = Some(Permissions::ZONE_TRANSPORT);
+        client.offering = Some(OfferingLevel::AuthRequired);
+        let view = RemoteClientCardView::peer(&client, PeerRelationViewKind::BoundDevice, false, true, &i18n);
+        assert_eq!(view.primary_name, "Living Room");
+        assert!(view.last_seen_label.is_some());
+        assert!(view.actions.contains(&RemoteCardActionKind::RetryOfflineConnect));
+        assert!(card_offering(&view, &i18n).is_empty());
+        let caption = card_caption(&view, &i18n);
+        assert!(caption.contains(&i18n.t("settings-network-device-desktop")));
+        assert!(!caption.contains(&client.endpoint_id));
 
-        let presentation = peer_card_presentation(&client, PeerRelationViewKind::BoundDevice, true);
-
-        assert_eq!(presentation.primary_name, "Living Room");
-        assert_eq!(presentation.original_name.as_deref(), Some("Peer A"));
-        assert_eq!(
-            presentation.secondary,
-            Some(RemoteClientCardSecondary::Endpoint("peer-a".to_string()))
-        );
-        assert_eq!(presentation.reachability, Some(false));
-        assert_eq!(presentation.status, Some(false));
-        assert_eq!(presentation.detail_device_type, Some(DeviceType::Desktop));
-        assert_eq!(presentation.last_seen_ts, Some(42));
-        assert_eq!(
-            presentation.permission_facts,
-            RemoteCardPermissionFacts {
-                outbound_permissions: Permissions::HW_ENUMERATE,
-                remote_permissions: Permissions::ZONE_TRANSPORT,
-            }
-        );
-        assert_eq!(presentation.granted_role, Some(DeviceRole::Player));
-        assert_eq!(presentation.granted_relation, Some(UserRelation::Friend));
-        assert!(presentation.can_retry_offline);
-    }
-
-    #[test]
-    fn remote_card_unknown_peer_presentation_preserves_offering_without_trusted_details() {
-        let mut client = client_with_relation_views(
+        let mut stranger = client_with_relation_views(
             OutboundTrust::Unknown,
             InboundTrust::Unknown,
             vec![PeerRelationViewKind::Unknown],
         );
-        client.offering = Some(OfferingLevel::AuthRequired);
-
-        let presentation = peer_card_presentation(&client, PeerRelationViewKind::Unknown, true);
-
-        assert_eq!(presentation.offering, Some(OfferingLevel::AuthRequired));
-        assert_eq!(presentation.status, None);
-        assert_eq!(presentation.detail_device_type, None);
-        assert_eq!(presentation.last_seen_ts, None);
-        assert!(!presentation.can_retry_offline);
+        stranger.offering = Some(OfferingLevel::AuthRequired);
+        stranger.is_reachable = false;
+        stranger.last_seen_ts = 42;
+        let view = RemoteClientCardView::peer(&stranger, PeerRelationViewKind::Unknown, false, true, &i18n);
+        assert!(view.last_seen_label.is_none());
+        assert_eq!(
+            card_offering(&view, &i18n),
+            i18n.t("settings-network-offering-authorize")
+        );
     }
 
     #[test]
     fn remote_client_candidate_headless_keeps_settings_icon_semantics() {
         let candidate = discovery_candidate("candidate-headless", Some(DeviceType::HeadlessService));
-        let presentation = candidate_card_presentation(&candidate);
+        let presentation = RemoteClientCardView::candidate(&candidate, CommercialAccessView::Active, false);
 
         assert_eq!(
-            presentation.icon,
-            RemoteClientCardIcon::CandidateDevice(DeviceType::HeadlessService)
+            presentation.identity,
+            RemoteDeviceIdentity::CandidateDevice(DeviceType::HeadlessService)
         );
         assert_eq!(
-            remote_client_card_icon_asset(&presentation.icon),
+            remote_client_card_icon_asset(&presentation.identity),
             RemoteClientCardIconAsset::Settings
         );
     }
@@ -1960,24 +1722,6 @@ mod tests {
             remote_card_action_kinds(&client, false, false),
             vec![RemoteCardActionKind::Unblock]
         );
-    }
-
-    #[test]
-    fn remote_card_presentation_matches_trust_tabs() {
-        assert_eq!(
-            remote_card_presentation(PeerRelationViewKind::BoundDevice),
-            (true, true)
-        );
-        assert_eq!(
-            remote_card_presentation(PeerRelationViewKind::OutboundAuthorized),
-            (true, true)
-        );
-        assert_eq!(
-            remote_card_presentation(PeerRelationViewKind::InboundAccessible),
-            (true, true)
-        );
-        assert_eq!(remote_card_presentation(PeerRelationViewKind::Unknown), (false, false));
-        assert_eq!(remote_card_presentation(PeerRelationViewKind::Blocked), (false, false));
     }
 
     #[test]
@@ -2086,15 +1830,9 @@ mod tests {
         );
         client.relationship_view.facts.effective_remote_permissions = Some(Permissions::empty());
         client.remote_permissions = Permissions::empty();
-        let presentation = peer_card_presentation(&client, PeerRelationViewKind::OutboundAuthorized, false);
 
         assert_eq!(
-            remote_card_action_kinds_for_relation_kind(
-                &presentation,
-                PeerRelationViewKind::OutboundAuthorized,
-                true,
-                &client.relationship_view.facts.kinds,
-            ),
+            remote_card_action_kinds_for_relation_kind(&client, PeerRelationViewKind::OutboundAuthorized, true, false,),
             vec![
                 RemoteCardActionKind::ConfigurePermissions,
                 RemoteCardActionKind::Revoke,
@@ -2116,16 +1854,9 @@ mod tests {
         client.relationship_view.facts.effective_outbound_permissions = Permissions::HW_ENUMERATE;
         client.relationship_view.facts.effective_remote_permissions = Some(Permissions::LIB_READ_META);
         client.remote_permissions = Permissions::empty();
-        let authorized_presentation = peer_card_presentation(&client, PeerRelationViewKind::OutboundAuthorized, false);
-        let accessible_presentation = peer_card_presentation(&client, PeerRelationViewKind::InboundAccessible, false);
 
         assert_eq!(
-            remote_card_action_kinds_for_relation_kind(
-                &authorized_presentation,
-                PeerRelationViewKind::OutboundAuthorized,
-                false,
-                &client.relationship_view.facts.kinds,
-            ),
+            remote_card_action_kinds_for_relation_kind(&client, PeerRelationViewKind::OutboundAuthorized, false, false,),
             vec![
                 RemoteCardActionKind::ConfigurePermissions,
                 RemoteCardActionKind::Revoke,
@@ -2133,12 +1864,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            remote_card_action_kinds_for_relation_kind(
-                &accessible_presentation,
-                PeerRelationViewKind::InboundAccessible,
-                false,
-                &client.relationship_view.facts.kinds,
-            ),
+            remote_card_action_kinds_for_relation_kind(&client, PeerRelationViewKind::InboundAccessible, false, false,),
             vec![
                 RemoteCardActionKind::ViewReadonlyPermissions,
                 RemoteCardActionKind::Remove,

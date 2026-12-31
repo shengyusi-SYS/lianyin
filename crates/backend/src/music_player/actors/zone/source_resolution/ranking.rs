@@ -73,8 +73,10 @@ impl Quality {
 
     fn lossless(&self) -> bool {
         !self.upscaled
-            && (matches!(self.codec.as_str(), "flac" | "alac" | "ape" | "tta" | "pcm")
-                || self.codec.starts_with("pcm_"))
+            && (matches!(
+                self.codec.as_str(),
+                "flac" | "alac" | "ape" | "wavpack" | "dsd" | "tta" | "pcm"
+            ) || (self.codec.starts_with("pcm_") && !matches!(self.codec.as_str(), "pcm_alaw" | "pcm_mulaw")))
     }
     fn specs(&self) -> Option<(u32, u32)> {
         if self.lossless() {

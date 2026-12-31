@@ -110,6 +110,7 @@ mod desktop {
         player_preview: bool,
         lyrics_failure_once: bool,
         output_usage_failure_once: bool,
+        channel_save_failure_once: bool,
         pairing_send_failure_once: bool,
         source_interrupted: bool,
         radio_preview: bool,
@@ -127,6 +128,7 @@ mod desktop {
         member_capabilities: ZoneCapabilities,
         transport_preference: lianyin_share::structs::player_state::ZoneTransportPreference,
         source_preference: lianyin_share::structs::player_state::ZoneSourcePreference,
+        output_channels: lianyin_share::structs::player_state::ZoneOutputChannels,
         sync_version: u64,
         shared_revision: u64,
         observation_generation: u64,
@@ -146,7 +148,7 @@ mod desktop {
         albums: Vec<lianyin_share::structs::query::AlbumInfo>,
         artists: Vec<lianyin_share::structs::query::ArtistInfo>,
         libraries: Vec<OrdinaryLibrary>,
-        remote_library: Option<OrdinaryLibrary>,
+        remote_libraries: Vec<OrdinaryLibrary>,
         collections: Vec<(MusicList, Vec<PlaylistTrackEntry>)>,
         sort_keys: std::collections::BTreeMap<String, (String, u8, String)>,
     }
@@ -184,7 +186,7 @@ mod desktop {
         #[serde(default)]
         libraries: Vec<OrdinaryLibrary>,
         #[serde(default)]
-        remote_library: Option<OrdinaryLibrary>,
+        remote_libraries: Vec<OrdinaryLibrary>,
         #[serde(default)]
         collections: Vec<OrdinaryCollection>,
         #[serde(default)]
@@ -254,19 +256,27 @@ mod desktop {
         parent: Option<String>,
         tracks: Vec<usize>,
         direct_tracks: Vec<usize>,
+        cover_track: Option<usize>,
     }
 
     impl OrdinaryLibrary {
-        fn model(&self, children_count: u64) -> Library {
+        fn model(&self, tree: &[OrdinaryLibrary], tracks: &[MusicMeta]) -> Library {
             use lianyin_share::structs::{external_source::ExternalLibrarySummary, sharing::*};
             let mut library = fixture_library(&self.id, &self.name, self.parent.as_deref());
             library.meta.path = self.path.clone();
             library.stats.music_count = self.tracks.len() as u64;
-            library.stats.children_count = children_count;
+            library.stats.children_count = tree
+                .iter()
+                .filter(|child| child.parent.as_deref() == Some(&self.id))
+                .count() as u64;
+            if let Some(index) = self.cover_track {
+                library.meta.cover_hash = tracks[index].cover_hash.clone();
+            }
             library.private.is_default = self.main;
             library.private.scan_policy.auto_watch = self.auto_watch;
-            library.private.scan_policy.watch_supported = self.external.is_none();
-            if self.external.is_none() && !library.private.scan_policy.network_mount {
+            let local = self.external.is_none() && !self.subscribed;
+            library.private.scan_policy.watch_supported = local;
+            if local && !library.private.scan_policy.network_mount {
                 library.private.scan_policy.retention.inherited =
                     lianyin_share::structs::settings::AudioRetention::Direct;
             }
@@ -433,22 +443,20 @@ mod desktop {
                     })
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            for library in self.libraries.iter().chain(&self.remote_library) {
-                for &index in library.tracks.iter().chain(&library.direct_tracks) {
+            for library in self.libraries.iter().chain(&self.remote_libraries) {
+                for &index in library
+                    .tracks
+                    .iter()
+                    .chain(&library.direct_tracks)
+                    .chain(&library.cover_track)
+                {
                     track(index)?;
                 }
             }
             data.libraries = self
                 .libraries
                 .iter()
-                .map(|source| {
-                    let children_count = self
-                        .libraries
-                        .iter()
-                        .filter(|child| child.parent.as_deref() == Some(&source.id))
-                        .count() as u64;
-                    source.model(children_count)
-                })
+                .map(|source| source.model(&self.libraries, &music))
                 .collect();
             let collections = self
                 .collections
@@ -512,7 +520,7 @@ mod desktop {
                 albums,
                 artists,
                 libraries: self.libraries,
-                remote_library: self.remote_library,
+                remote_libraries: self.remote_libraries,
                 sort_keys: self.native_sort_keys,
                 collections,
                 initial_track: primary_track,
@@ -709,7 +717,8 @@ mod desktop {
         fn zone_id(&self) -> &'static str {
             if self.player_preview
                 && !self.preview_room_deleted
-                && (self.ordinary_reference.is_none() || fixture_profile().as_deref() == Some("path-pcm"))
+                && (self.ordinary_reference.is_none()
+                    || matches!(fixture_profile().as_deref(), Some("path-pcm" | "zone-channels")))
             {
                 PREVIEW_ZONE
             } else {
@@ -717,8 +726,10 @@ mod desktop {
             }
         }
 
-        fn reference_remote_library(&self) -> Option<&OrdinaryLibrary> {
-            self.ordinary_reference.as_ref()?.remote_library.as_ref()
+        fn reference_remote_libraries(&self) -> &[OrdinaryLibrary] {
+            self.ordinary_reference
+                .as_ref()
+                .map_or(&[], |sample| sample.remote_libraries.as_slice())
         }
 
         fn reference_cache(&self, page: GetAudioCachePageInvoke) -> anyhow::Result<GetAudioCachePageReturn> {
@@ -1027,7 +1038,9 @@ mod desktop {
             }
             ZoneInfo {
                 id: self.zone_id().into(),
-                name: if let Some(reference) = &self.ordinary_reference {
+                name: if fixture_profile().as_deref() == Some("zone-channels") {
+                    "书房".into()
+                } else if let Some(reference) = &self.ordinary_reference {
                     reference.local_region.clone()
                 } else if self.preview_room_deleted {
                     "Default".into()
@@ -1038,7 +1051,13 @@ mod desktop {
                 current_track: None,
                 volume: self.volume,
                 devices: self.attached_outputs.clone(),
-                output_device_names: if fixture_profile().as_deref() == Some("path-pcm") {
+                output_device_names: if fixture_profile().as_deref() == Some("zone-channels") {
+                    self.attached_outputs
+                        .iter()
+                        .cloned()
+                        .zip(["书架音箱".into(), "窗边音箱".into()])
+                        .collect()
+                } else if fixture_profile().as_deref() == Some("path-pcm") {
                     [
                         ("fixture-speaker".into(), "书架音箱".into()),
                         (format!("remote:{PREVIEW_PEER}:phone"), "手机扬声器".into()),
@@ -1097,7 +1116,14 @@ mod desktop {
             if let Some(reference) = &self.connection_reference {
                 return reference.outputs();
             }
-            let samples: &[(&str, &str)] = if self.ordinary_reference.is_some() {
+            let channels;
+            let phone;
+            let channel_preview = fixture_profile().as_deref() == Some("zone-channels");
+            let samples: &[(&str, &str)] = if channel_preview {
+                phone = format!("remote:{PREVIEW_PEER}:phone");
+                channels = [("fixture-speaker", "书架音箱"), (phone.as_str(), "窗边音箱")];
+                &channels
+            } else if self.ordinary_reference.is_some() {
                 &[(lianyin_share::structs::player_state::DEFAULT_DEVICE_ID, "系统默认输出")]
             } else {
                 &[
@@ -1115,8 +1141,10 @@ mod desktop {
                     };
                     serde_json::from_value(serde_json::json!({
                         "id":id, "name":name, "device_type":"speaker", "sample_rate":48000,
-                        "channels":2, "is_default":id == lianyin_share::structs::player_state::DEFAULT_DEVICE_ID,
-                        "enabled":true, "status":"Ready", "current_zone_id":zone
+                        "channels":2, "is_default": id == lianyin_share::structs::player_state::DEFAULT_DEVICE_ID
+                            || (channel_preview && id == "fixture-speaker"),
+                        "enabled":true, "status":"Ready", "current_zone_id":zone,
+                        "client_name": id.starts_with("remote:").then_some("客厅主机")
                     }))
                     .expect("the synthetic output DTO is valid")
                 })
@@ -1132,29 +1160,27 @@ mod desktop {
             }]
         }
 
-        // As in production, the live observation carries the path. The
-        // control-plane baseline and ordinary player updates do not.
-        fn audio_path(&self, progress: PrecisePlaybackProgress) -> Box<AudioPath> {
+        fn path_overlay(&self) -> bool {
+            self.ordinary_reference
+                .as_ref()
+                .is_some_and(|r| r.initial_track != self.current_track)
+        }
+
+        // Only a live observation carries the output path. The track retains
+        // its own source format when a local pause releases the execution.
+        fn audio_path(&self, progress: PrecisePlaybackProgress, source: AudioPathSource) -> Box<AudioPath> {
             use lianyin_share::structs::request::OutputDeviceFormat;
-            let local = matches!(fixture_profile().as_deref(), Some("path-local" | "path-paused"));
-            let overlay = local
-                && self
-                    .ordinary_reference
-                    .as_ref()
-                    .is_some_and(|r| r.initial_track != self.current_track);
-            let mp3 = !local || overlay;
-            let rate = if mp3 { 44_100 } else { 48_000 };
+            let local = fixture_profile().as_deref() != Some("path-pcm");
+            let rate = source.rate_hz;
             Box::new(AudioPath {
                 execution_id: progress.execution_id,
                 source_id: uuid::Uuid::from_u128(u128::from(self.input_id) + 100),
-                source: Some(AudioPathSource {
-                    codec: Some(if mp3 { "mp3" } else { "flac" }.into()),
-                    rate_hz: rate,
-                    channels: 2,
-                    bits_per_sample: None,
-                }),
+                source: Some(source),
+                // The two-output sample declares its local file source explicitly.
+                source_endpoint_id: (!local).then(|| self.target().host_endpoint_id),
+                decoded_rate_hz: Some(rate),
                 // The second local recording plays with an overlay.
-                mixing: overlay,
+                mixing: local && self.path_overlay(),
                 supply: if local {
                     ZoneTransportPreference::Raw
                 } else {
@@ -1185,7 +1211,10 @@ mod desktop {
         fn shared_snapshot(&self) -> ZoneSharedSnapshot {
             let player = self.player();
             let mut sync = self.sync();
-            sync.audio_path = player.precise_progress.map(|progress| self.audio_path(progress));
+            sync.audio_path = player
+                .precise_progress
+                .zip(player.source_format.clone())
+                .map(|(progress, source)| self.audio_path(progress, source));
             ZoneSharedSnapshot {
                 target: self.target(),
                 host_runtime_epoch: uuid::Uuid::from_u128(9),
@@ -1479,16 +1508,22 @@ mod desktop {
             if let Some(reference) = &self.connection_reference {
                 reference.project_input(&self.target(), &mut state);
             }
-            if !self.attached_outputs.is_empty()
-                && matches!(
-                    fixture_profile().as_deref(),
-                    Some("path-local" | "path-pcm" | "path-paused")
-                )
+            if let Some(profile @ ("path-local" | "path-pcm" | "path-paused")) = fixture_profile().as_deref()
+                && track.live_source.is_none()
             {
-                state.precise_progress = Some(PrecisePlaybackProgress {
-                    execution_id: uuid::Uuid::from_u128(self.input_id.into()),
-                    advancing: !self.paused,
+                let mp3 = profile == "path-pcm" || self.path_overlay();
+                state.source_format = Some(AudioPathSource {
+                    codec: Some(if mp3 { "mp3" } else { "flac" }.into()),
+                    rate_hz: if mp3 { 44_100 } else { 48_000 },
+                    channels: 2,
+                    bits_per_sample: None,
                 });
+                if !self.paused && !self.attached_outputs.is_empty() {
+                    state.precise_progress = Some(PrecisePlaybackProgress {
+                        execution_id: uuid::Uuid::from_u128(self.input_id.into()),
+                        advancing: true,
+                    });
+                }
             }
             if track.live_source.is_some() {
                 state.playback_source = Some(PlaybackSourceProjection {
@@ -1723,7 +1758,7 @@ mod desktop {
             }
         }
 
-        fn ordinary_albums(&self, args: GetAlbumsInvoke) -> GetAlbumsReturn {
+        fn ordinary_albums(&self, args: GetAlbumsInvoke, prefix: &str) -> GetAlbumsReturn {
             use lianyin_share::structs::{music_list::SortOrder, query::AlbumSortField};
             let reference = self
                 .ordinary_reference
@@ -1732,6 +1767,7 @@ mod desktop {
             let mut items: Vec<_> = reference
                 .albums
                 .iter()
+                .filter(|album| prefix.is_empty() || album.album.to_lowercase().starts_with(prefix))
                 .filter(|album| {
                     args.library_id.is_empty()
                         || reference.libraries.iter().any(|library| {
@@ -1956,6 +1992,7 @@ mod desktop {
                             revision: self.shared_revision,
                             info: self.zone(),
                             output_levels: Default::default(),
+                            output_channels: self.output_channels.clone(),
                             output_device_names: self.zone().output_device_names,
                             members: self.members(),
                             joins: vec![],
@@ -2106,6 +2143,19 @@ mod desktop {
                     match args.preference {
                         ZonePreference::Transport(value) => self.transport_preference = value,
                         ZonePreference::Source(value) => self.source_preference = value,
+                        ZonePreference::Channels(changes) => {
+                            if std::mem::take(&mut self.channel_save_failure_once) {
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                                    let _ = reply.send(Err(anyhow::anyhow!("fixture rejected channel save")));
+                                });
+                                return;
+                            }
+                            lianyin_share::structs::player_state::apply_channel_changes(
+                                &mut self.output_channels,
+                                &changes,
+                            );
+                        }
                     }
                     self.sync_version += 1;
                     let _ = emits.send(Emt::ControlAuthorityChanged(self.authority()));
@@ -2121,23 +2171,27 @@ mod desktop {
                 Ivk::GetZoneQueueWindow(reply, args) => {
                     let _ = reply.send(Ok(self.queue_window(args)));
                 }
-                Ivk::LocalAudioReceiver(reply, args) if let Some(connection) = &mut self.connection_reference => {
-                    let _ = reply.send(Ok(connection.receiver(args)));
+                Ivk::LocalAudioReceiver(reply, args) => {
+                    let receiver = self
+                        .connection_reference
+                        .as_mut()
+                        .and_then(|connection| connection.receiver(args));
+                    let _ = reply.send(Ok(receiver));
                 }
-                Ivk::GetZoneAudioInputs(reply, args) if let Some(connection) = &self.connection_reference => {
+                Ivk::GetZoneAudioInputs(reply, args) => {
                     let target = ZoneTarget {
                         host_endpoint_id: self.target().host_endpoint_id,
                         zone_id: args.zone_id,
                     };
-                    let _ = reply.send(Ok(if connection.input_target() == Some(&target) {
-                        connection.inputs.clone()
-                    } else {
-                        lianyin_share::structs::audio_input::ZoneAudioInputs {
+                    let inputs = match &self.connection_reference {
+                        Some(connection) if connection.input_target() == Some(&target) => connection.inputs.clone(),
+                        _ => lianyin_share::structs::audio_input::ZoneAudioInputs {
                             zone_id: target.zone_id,
                             revision: 1,
                             ..Default::default()
-                        }
-                    }));
+                        },
+                    };
+                    let _ = reply.send(Ok(inputs));
                 }
                 Ivk::EnsureInputCover(reply, _) if self.connection_reference.is_some() => {
                     let _ = reply.send(Ok(()));
@@ -2732,6 +2786,19 @@ mod desktop {
                         )));
                     }
                 }
+                Ivk::SetSkipLossyUpscales(reply, args) => {
+                    self.backend_settings.skip_lossy_upscales = args.enabled;
+                    let _ = reply.send(Ok(args.enabled));
+                }
+                Ivk::SetAuxiliaryPreference(reply, args) => {
+                    if let Some(value) = args.automatic_fetch {
+                        self.backend_settings.automatic_auxiliary_fetch = value;
+                    }
+                    if let Some(value) = args.retain_referenced_covers {
+                        self.backend_settings.retain_referenced_covers = value;
+                    }
+                    let _ = reply.send(Ok(self.backend_settings.clone()));
+                }
                 Ivk::SetCatalogUpdatePolicy(reply, args) => {
                     if std::env::var("LIANYIN_UI_FIXTURE_FAIL_CATALOG_POLICY_SAVE").as_deref() == Ok("1") {
                         let _ = reply.send(Err(anyhow::anyhow!("fixture rejected catalog policy save")));
@@ -2980,11 +3047,6 @@ mod desktop {
                 Ivk::GetIrohRelayStatus(reply) if self.connection_reference.is_some() => {
                     let _ = reply.send(Ok(lianyin_share::structs::invoke::IrohRelayStatus::Connected));
                 }
-                Ivk::GetNetworkPolicy(reply) => {
-                    let _ = reply.send(Ok(GetNetworkPolicyReturn {
-                        policy: Default::default(),
-                    }));
-                }
                 Ivk::GetLocalRootLibraryScanSnapshots(reply) => {
                     let snapshots = self
                         .libraries
@@ -3116,7 +3178,7 @@ mod desktop {
                     let _ = reply.send(Ok(groups.into_iter().collect()));
                 }
                 Ivk::GetDiscoveredClients(reply) => {
-                    let _ = reply.send(Ok(if let Some(library) = self.reference_remote_library() {
+                    let _ = reply.send(Ok(if let Some(library) = self.reference_remote_libraries().first() {
                         use lianyin_share::structs::permission::Permissions;
                         let mut client: DiscoveredClientInfo = serde_json::from_value(serde_json::json!({
                             "endpoint_id": PREVIEW_PEER, "display_name": library.path,
@@ -3352,11 +3414,13 @@ mod desktop {
                 }
                 Ivk::GetRemoteSharedLibraries(reply, _) => {
                     // Synthetic IO completes later; normal fixture startup keeps no remotes.
-                    let content = if let Some(library) = self.reference_remote_library() {
+                    let content = if let Some(library) = self.reference_remote_libraries().first() {
                         vec![lianyin_share::structs::emit::RemoteEndpointContent {
                             endpoint_id: PREVIEW_PEER.into(),
                             display_name: library.path.clone(),
-                            items: Ok(vec![library.model(0)]),
+                            items: Ok(vec![
+                                library.model(self.reference_remote_libraries(), &self.catalog_tracks),
+                            ]),
                         }]
                     } else if self.catalog_tracks.is_empty() {
                         Vec::new()
@@ -3529,7 +3593,8 @@ mod desktop {
                     let _ = reply.send(Ok(libraries));
                 }
                 Ivk::GetRemoteLibrary(reply, args) => {
-                    let (endpoint, libraries) = self.reference_remote_library().map_or_else(
+                    let tree = self.reference_remote_libraries();
+                    let (endpoint, libraries) = tree.first().map_or_else(
                         || {
                             (
                                 if self.radio_preview {
@@ -3551,7 +3616,14 @@ mod desktop {
                                 ],
                             )
                         },
-                        |library| (PREVIEW_PEER, vec![library.model(0)]),
+                        |_| {
+                            (
+                                PREVIEW_PEER,
+                                tree.iter()
+                                    .map(|library| library.model(tree, &self.catalog_tracks))
+                                    .collect(),
+                            )
+                        },
                     );
                     let libraries = libraries
                         .into_iter()
@@ -3566,17 +3638,21 @@ mod desktop {
                         .collect();
                     let _ = reply.send(Ok(vec![(endpoint.into(), libraries)]));
                 }
-                Ivk::GetRemoteLibraryMusics(reply, _) => {
-                    let items = self.reference_remote_library().map_or_else(
-                        || self.catalog_tracks.clone(),
-                        |library| {
-                            library
-                                .tracks
-                                .iter()
-                                .map(|&index| self.catalog_tracks[index].clone())
-                                .collect()
-                        },
-                    );
+                Ivk::GetRemoteLibraryMusics(reply, args) => {
+                    let items = self
+                        .reference_remote_libraries()
+                        .iter()
+                        .find(|library| library.id == args.scope.library_id)
+                        .map_or_else(
+                            || self.catalog_tracks.clone(),
+                            |library| {
+                                library
+                                    .direct_tracks
+                                    .iter()
+                                    .map(|&index| self.catalog_tracks[index].clone())
+                                    .collect()
+                            },
+                        );
                     let _ = reply.send(Ok(GetRemoteLibraryMusicsReturn {
                         raw_total_count: items.len() as u64,
                         display_total_count: items.len() as u64,
@@ -3596,7 +3672,7 @@ mod desktop {
                             initial_update: CatalogInitialUpdate::Existing,
                         }));
                     } else {
-                        let matched_sample = self.reference_remote_library().filter(|library| {
+                        let matched_sample = self.reference_remote_libraries().iter().find(|library| {
                             library.id == args.library_id && fixture_profile().as_deref() == Some("subscription-review")
                         });
                         let name = matched_sample.map(|library| library.name.clone()).unwrap_or_else(|| {
@@ -3627,7 +3703,7 @@ mod desktop {
                                         current.detail.comment = "手动备注".into();
                                     }
                                     let mut incoming = current.clone();
-                                    incoming.detail.comment = "来自 客厅主机".into();
+                                    incoming.detail.comment = format!("来自 {}", library.path);
                                     CatalogMetadataDifference {
                                         music_id: current.meta.id.clone(),
                                         remote_music_id: incoming.meta.id.clone(),
@@ -3887,6 +3963,20 @@ mod desktop {
                         ..Default::default()
                     }));
                 }
+                Ivk::SearchAlbums(reply, args) if self.ordinary_reference.is_some() => {
+                    let _ = reply.send(Ok(self.ordinary_albums(
+                        GetAlbumsInvoke {
+                            personal: false,
+                            library_id: String::new(),
+                            has_file: false,
+                            offset: args.offset,
+                            limit: args.limit,
+                            sort_by: args.sort_by,
+                            sort_order: args.sort_order,
+                        },
+                        &args.keyword.trim().to_lowercase(),
+                    )));
+                }
                 Ivk::GetAlbums(reply, args) if self.ordinary_reference.is_some() => {
                     let albums = if std::env::var_os("LIANYIN_UI_FIXTURE_EMPTY_ALBUMS").is_some() {
                         GetAlbumsReturn {
@@ -3895,7 +3985,7 @@ mod desktop {
                             has_more: false,
                         }
                     } else {
-                        self.ordinary_albums(args)
+                        self.ordinary_albums(args, "")
                     };
                     let _ = reply.send(Ok(albums));
                 }
@@ -4311,7 +4401,12 @@ mod desktop {
                     }));
                 }
                 Ivk::GetDbStats(reply) => {
-                    let _ = reply.send(Ok(DbStats {
+                    let cache = if self.ordinary_reference.is_some() {
+                        self.reference_cache(GetAudioCachePageInvoke { offset: 0, limit: 0 })
+                    } else {
+                        Ok(GetAudioCachePageReturn::default())
+                    };
+                    let _ = reply.send(cache.map(|cache| DbStats {
                         music_count: self.tracks.len() as u64,
                         library_count: self.libraries.len() as u64,
                         music_list_count: self.queues.len() as u64,
@@ -4319,11 +4414,17 @@ mod desktop {
                         zone_config_count: 1,
                         loudness_count: 0,
                         cover_cache_size_bytes: 0,
-                        audio_cache: Default::default(),
+                        audio_cache: AudioCacheStats {
+                            files: u64::from(cache.total),
+                            bytes: cache.total_bytes,
+                        },
                         main_library_audio: Default::default(),
                         main_shared: false,
-                        audio_retention: BackendSettings::default().audio_retention,
-                        skip_lossy_upscales: BackendSettings::default().skip_lossy_upscales,
+                        audio_retention: self.backend_settings.audio_retention,
+                        skip_lossy_upscales: self.backend_settings.skip_lossy_upscales,
+                        automatic_auxiliary_fetch: self.backend_settings.automatic_auxiliary_fetch,
+                        retain_referenced_covers: self.backend_settings.retain_referenced_covers,
+                        catalog_update_policy: self.backend_settings.catalog_update_policy,
                         cleanup_libraries: self.libraries.iter().map(|library| library.meta.clone()).collect(),
                     }));
                 }
@@ -4521,6 +4622,7 @@ mod desktop {
             player_preview,
             lyrics_failure_once: fixture_profile().as_deref() == Some("lyrics-retry"),
             output_usage_failure_once: fixture_profile().as_deref() == Some("output-retry"),
+            channel_save_failure_once: fixture_profile().as_deref() == Some("zone-channels"),
             pairing_send_failure_once: fixture_profile().as_deref() == Some("pairing-retry"),
             source_interrupted: fixture_profile().as_deref() == Some("source-interrupted"),
             radio_preview,
@@ -4538,6 +4640,7 @@ mod desktop {
             member_capabilities: ZoneCapabilities::ALL,
             transport_preference: Default::default(),
             source_preference: Default::default(),
+            output_channels: Default::default(),
             sync_version: 1,
             shared_revision: 1,
             observation_generation: 0,
@@ -4563,9 +4666,17 @@ mod desktop {
                 data.paused = profile == "path-paused";
                 data.attached_outputs = vec![lianyin_share::structs::player_state::DEFAULT_DEVICE_ID.into()]
             }
-            Some("path-pcm") => {
+            Some(profile @ ("path-pcm" | "zone-channels")) => {
                 data.paused = false;
-                data.attached_outputs = vec!["fixture-speaker".into(), format!("remote:{PREVIEW_PEER}:phone")]
+                data.attached_outputs = vec!["fixture-speaker".into(), format!("remote:{PREVIEW_PEER}:phone")];
+                if profile == "zone-channels" {
+                    // Desktop reports the system route under its physical ID while the Zone follows the default.
+                    data.attached_outputs[0] = lianyin_share::structs::player_state::DEFAULT_DEVICE_ID.into();
+                    for (id, source) in data.attached_outputs.iter().zip(["L", "R"]) {
+                        let map = serde_json::from_value(serde_json::json!({"1": [source], "2": [source]}))?;
+                        data.output_channels.insert(id.clone(), map);
+                    }
+                }
             }
             _ => {}
         }
@@ -4595,6 +4706,7 @@ mod desktop {
                 font_paths,
                 touch: std::env::var("LIANYIN_UI_FIXTURE_TOUCH").as_deref() == Ok("1"),
                 offscreen: std::env::var_os("LIANYIN_UI_FIXTURE_OFFSCREEN").is_some(),
+                watch_assets: std::env::var("LIANYIN_UI_FIXTURE_WATCH").as_deref() != Ok("0"),
                 setup_locale: std::env::var("LIANYIN_UI_FIXTURE_SETUP").ok(),
                 blocked_network_permission: fixture_profile().as_deref() == Some("startup-permission"),
                 exit_waiting: fixture_profile().as_deref() == Some("exit-progress"),

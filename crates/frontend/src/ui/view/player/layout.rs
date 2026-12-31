@@ -5,7 +5,6 @@ use bevy::{
     ecs::system::{SystemParam, SystemState},
     window::PrimaryWindow,
 };
-use bevy_flair::prelude::*;
 use lianyin_share::structs::settings::PlayerPreferences;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,16 +77,24 @@ pub(super) struct PlayerLayoutQueries<'w, 's> {
     insets: Option<Res<'w, SafeAreaInsets>>,
     body: Query<'w, 's, &'static ComputedNode, With<PlayerPageBody>>,
     layers: Query<'w, 's, &'static mut Visibility, With<sections::CoverLayer>>,
-    lyrics: Query<'w, 's, &'static mut ClassList, With<chrome::LyricsView>>,
     center_content: Query<
         'w,
         's,
-        (&'static mut Node, Has<sections::EmptyState>),
         (
-            Or<(With<sections::CoverLayer>, With<sections::EmptyState>)>,
+            Entity,
+            &'static Node,
+            Option<&'static ChildOf>,
+            Has<sections::EmptyState>,
+            Has<chrome::LyricsView>,
+        ),
+        (
+            Or<(
+                With<sections::CoverLayer>,
+                With<sections::EmptyState>,
+                With<chrome::LyricsView>,
+            )>,
             Without<chrome::AuxiliaryRow>,
             Without<panels::AppearanceAnchor>,
-            Without<chrome::Action>,
         ),
     >,
     actions: Query<
@@ -96,15 +103,13 @@ pub(super) struct PlayerLayoutQueries<'w, 's> {
         (
             Entity,
             &'static chrome::Action,
-            Option<&'static Node>,
+            &'static Node,
+            &'static ChildOf,
             Has<bevy::ui::InteractionDisabled>,
         ),
         (Without<chrome::AuxiliaryRow>, Without<panels::AppearanceAnchor>),
     >,
-    console: Query<'w, 's, Entity, With<chrome::ConsoleRow>>,
-    auxiliary: Query<'w, 's, (Entity, &'static mut Node), With<chrome::AuxiliaryRow>>,
-    left: Query<'w, 's, (Entity, Option<&'static ChildOf>), With<chrome::AuxiliaryLeft>>,
-    right: Query<'w, 's, (Entity, Option<&'static ChildOf>), With<chrome::AuxiliaryRight>>,
+    dock: DockLayout<'w, 's>,
     roots: Query<'w, 's, (Entity, Option<&'static PlayerAppearance>), With<PlayerPageRoot>>,
     appearance_anchors:
         Query<'w, 's, &'static mut Node, (With<panels::AppearanceAnchor>, Without<chrome::AuxiliaryRow>)>,
@@ -119,6 +124,48 @@ pub(super) struct PlayerLayoutQueries<'w, 's> {
             Without<sections::CoverLayer>,
         ),
     >,
+}
+
+#[derive(SystemParam)]
+struct DockLayout<'w, 's> {
+    auxiliary: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static mut chrome::AuxiliaryRow,
+            &'static mut Node,
+            Option<&'static Children>,
+        ),
+    >,
+    track: Query<'w, 's, (Entity, Option<&'static Children>), With<chrome::AuxiliaryLeft>>,
+    output: Query<'w, 's, (Entity, Option<&'static Children>), With<chrome::AuxiliaryRight>>,
+}
+
+impl DockLayout<'_, '_> {
+    fn arrange(&mut self, portrait: bool, commands: &mut Commands) {
+        let Ok((row, mut group, mut node, actions)) = self.auxiliary.single_mut() else {
+            return;
+        };
+        if portrait == actions.is_some() {
+            return;
+        }
+        let (Ok((left, track)), Ok((right, output))) = (self.track.single(), self.output.single()) else {
+            return;
+        };
+        // Move the existing anchors and switch the row in the same update.
+        // A frame under a hidden parent would close an open popover on rotation.
+        if let Some(actions) = actions {
+            let (track, output) = actions.split_at(group.track_count);
+            commands.entity(left).add_children(track);
+            commands.entity(right).add_children(output);
+            node.display = Display::None;
+        } else if let (Some(track), Some(output)) = (track, output) {
+            group.track_count = track.len();
+            commands.entity(row).add_children(track).add_children(output);
+            node.display = Display::Flex;
+        }
+    }
 }
 
 pub(super) fn sync_player_page_pane_visibility(
@@ -151,11 +198,11 @@ fn apply(active: PlayerPagePane, queries: &mut PlayerLayoutQueries, commands: &m
     let song_source = preparing || snapshot.is_none_or(crate::playback_display::uses_song_metadata);
     let idle = presentation.idle;
     let lyrics = !idle && song_source && active == PlayerPagePane::Lyrics;
-    for (mut node, empty) in &mut queries.center_content {
-        let display = if empty == idle { Display::Flex } else { Display::None };
-        if node.display != display {
-            node.display = display;
-        }
+    // Keep the cover geometry for the scene while reading lyrics. Removed
+    // panes must also leave Tab order, including all retained lyric rows.
+    for (entity, node, parent, empty, lyric_pane) in &queries.center_content {
+        let shown = if lyric_pane { lyrics } else { empty == idle };
+        ui_widget::focus::sync_flex(commands, entity, node, shown, parent.map_or(entity, ChildOf::parent));
     }
     for mut visibility in &mut queries.progress {
         visibility.set_if_neq(if !presentation.live {
@@ -178,17 +225,8 @@ fn apply(active: PlayerPagePane, queries: &mut PlayerLayoutQueries, commands: &m
             Visibility::Inherited
         });
     }
-    for mut classes in &mut queries.lyrics {
-        if classes.contains("is-active") != lyrics {
-            if lyrics {
-                classes.add("is-active");
-            } else {
-                classes.remove("is-active");
-            }
-        }
-    }
     // The cover layer retains layout, but its lyric shortcut must leave keyboard navigation.
-    for (entity, action, node, disabled) in &queries.actions {
+    for (entity, action, node, parent, disabled) in &queries.actions {
         if !matches!(action, chrome::Action::Lyrics) {
             continue;
         }
@@ -200,80 +238,23 @@ fn apply(active: PlayerPagePane, queries: &mut PlayerLayoutQueries, commands: &m
                 commands.entity(entity).remove::<bevy::ui::InteractionDisabled>();
             }
         }
-        let display = if song_source && !idle {
-            Display::Flex
-        } else {
-            Display::None
-        };
-        if let Some(node) = node
-            && node.display != display
-        {
-            let mut node = node.clone();
-            node.display = display;
-            commands.entity(entity).insert(node);
-        }
+        ui_widget::focus::sync_flex(commands, entity, node, song_source && !idle, parent.parent());
     }
     let Some(viewport) = queries.viewport.size() else {
         return;
     };
-    // Keep chrome ownership and its destination's display state atomic. CSS
-    // runs later than this system; letting it hide the old parent can clear
-    // an anchored panel's focus during a breakpoint transition.
     let settings = queries.settings.as_ref().map(|p| p.value).unwrap_or_default();
     let scale_percent = ViewportMetrics::scale_percent(viewport, settings);
     let metrics = ViewportMetrics::new(viewport, scale_percent);
     let narrow = metrics.narrow;
-    let auxiliary = queries.auxiliary.iter_mut().next().map(|(entity, mut node)| {
-        let display = if narrow { Display::Flex } else { Display::None };
-        if node.display != display {
-            node.display = display;
-        }
-        entity
-    });
-    let parent = if narrow {
-        auxiliary
-    } else {
-        queries.console.iter().next()
-    };
-    if let Some(parent) = parent {
-        if let Some((left, previous)) = queries.left.iter().next()
-            && previous.map(ChildOf::parent) != Some(parent)
-        {
-            commands.entity(parent).insert_children(0, &[left]);
-        }
-        if let Some((right, previous)) = queries.right.iter().next()
-            && previous.map(ChildOf::parent) != Some(parent)
-        {
-            commands.entity(parent).add_child(right);
-        }
-    }
+    queries.dock.arrange(narrow, commands);
     let palette = queries.cover.as_ref().map(|c| c.palette).unwrap_or_default();
     let theme = theme::Theme::for_player(palette, settings.light_mode, queries.ordinary_theme.as_deref());
-    let insets = queries.insets.as_deref().copied().unwrap_or_default();
-    // Keep the control panel under a stable pointer while its slider changes
-    // page geometry. The shared anchor handles placement and edge avoidance.
-    let anchor_unit = ViewportMetrics::new(viewport, 100).unit;
-    let anchor = Node {
-        position_type: PositionType::Absolute,
-        top: px(if insets.initialized {
-            insets.navigation_top.max(insets.structural_top)
-        } else {
-            0.0
-        }
-        .max(if narrow { 12.0 } else { 20.0 } * anchor_unit)),
-        right: px(if insets.initialized {
-            insets.navigation_right.max(insets.structural_right)
-        } else {
-            0.0
-        }
-        .max(if narrow { 17.0 } else { 40.0 } * anchor_unit)),
-        width: px(44.0 * anchor_unit),
-        height: px(44.0 * anchor_unit),
-        ..default()
-    };
-    for mut node in &mut queries.appearance_anchors {
-        node.set_if_neq(anchor.clone());
-    }
+    let insets = queries
+        .insets
+        .as_deref()
+        .map(SafeAreaInsets::system_edges)
+        .unwrap_or_default();
     // Measure the space left by the actual header, dock and safe area.
     let body_height = queries
         .body
@@ -293,67 +274,75 @@ fn apply(active: PlayerPagePane, queries: &mut PlayerLayoutQueries, commands: &m
         touch: queries.touch.is_some(),
     };
     for (root, previous) in &queries.roots {
-        if previous != Some(&key) {
-            let (mut inline, colors) = theme.inline(viewport, scale_percent, body_height, ui_scale, key.touch);
-            let bottom = if insets.initialized {
-                insets.navigation_bottom.max(insets.structural_bottom)
-            } else {
-                0.0
-            };
-            inline.set(
-                "--player-bottom-inset",
-                format!("{:.2}px", bottom.max(if narrow { 8.0 } else { 12.0 } * metrics.unit)),
-            );
-            let (top, left, right) = if insets.initialized {
-                (
-                    insets.navigation_top.max(insets.structural_top),
-                    insets.navigation_left.max(insets.structural_left),
-                    insets.navigation_right.max(insets.structural_right),
-                )
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            for (key, value) in [
-                ("--player-safe-area-top", top),
-                ("--player-safe-area-right", right),
-                ("--player-safe-area-bottom", bottom),
-                ("--player-safe-area-left", left),
-                (
-                    "--player-top-inset",
-                    top.max(if narrow { 12.0 } else { 20.0 } * metrics.unit),
-                ),
-                (
-                    "--player-left-inset",
-                    left.max(if narrow { 17.0 } else { 40.0 } * metrics.unit),
-                ),
-                (
-                    "--player-right-inset",
-                    right.max(if narrow { 17.0 } else { 40.0 } * metrics.unit),
-                ),
-            ] {
-                inline.set(key, format!("{value:.2}px"));
-            }
-            commands
-                .entity(root)
-                .insert((inline, colors, key, BackgroundColor(theme.paper())));
+        if previous == Some(&key) {
+            continue;
         }
+        if let Ok(mut anchor) = queries.appearance_anchors.single_mut() {
+            anchor.set_if_neq(key.panel_anchor());
+        }
+        let (mut inline, colors) = theme.inline(viewport, scale_percent, body_height, ui_scale, key.touch);
+        let (top, side) = key.margins(metrics.unit);
+        for (name, value) in [
+            ("--player-safe-area-top", insets.top),
+            ("--player-safe-area-right", insets.right),
+            ("--player-safe-area-bottom", insets.bottom),
+            ("--player-safe-area-left", insets.left),
+            ("--player-top-inset", insets.top.max(top)),
+            ("--player-left-inset", insets.left.max(side)),
+            ("--player-right-inset", insets.right.max(side)),
+            (
+                "--player-bottom-inset",
+                insets.bottom.max(if narrow { 8.0 } else { 12.0 } * metrics.unit),
+            ),
+        ] {
+            inline.set(name, format!("{value:.2}px"));
+        }
+        commands
+            .entity(root)
+            .insert((inline, colors, key, BackgroundColor(theme.paper())));
     }
 }
+
 #[derive(Component, Clone, Copy, PartialEq)]
 pub(crate) struct PlayerAppearance {
     ui_scale: f32,
     body_height: Option<f32>,
     theme: theme::Theme,
     viewport: Vec2,
-    insets: SafeAreaInsets,
+    insets: ui_widget::design_system::OverlayViewportInsets,
     narrow: bool,
     scale_percent: u8,
     touch: bool,
 }
 
 impl PlayerAppearance {
+    fn margins(&self, unit: f32) -> (f32, f32) {
+        if self.narrow {
+            (12. * unit, 17. * unit)
+        } else {
+            (20. * unit, 40. * unit)
+        }
+    }
+
+    // The panel stays under a stable pointer while previewing page zoom.
+    fn panel_anchor(&self) -> Node {
+        let unit = ViewportMetrics::new(self.viewport, 100).unit;
+        let (top, side) = self.margins(unit);
+        Node {
+            position_type: PositionType::Absolute,
+            top: px(self.insets.top.max(top)),
+            right: px(self.insets.right.max(side)),
+            width: px(44. * unit),
+            height: px(44. * unit),
+            ..default()
+        }
+    }
+
     pub(super) fn unit(&self) -> f32 {
         ViewportMetrics::new(self.viewport, self.scale_percent).unit
+    }
+    pub(super) fn surface(&self) -> Color {
+        self.theme.surface()
     }
     pub(super) fn is_narrow(&self) -> bool {
         self.narrow

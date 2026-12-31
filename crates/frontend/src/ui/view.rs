@@ -6,6 +6,9 @@ pub mod blocking_error;
 pub(crate) mod browse_refresh;
 pub(crate) mod card_directory;
 pub(crate) mod catalog_detail;
+mod catalog_header;
+mod catalog_sort;
+mod catalog_tracks;
 pub(crate) mod connection;
 pub(crate) mod content_actions;
 #[cfg(test)]

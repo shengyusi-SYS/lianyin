@@ -206,31 +206,27 @@ impl Handler {
                 })
                 .await;
         }
-        self.prepare_zone_queue_submission_with_summaries(entries, &content.submission.summaries)
+        self.prepare_zone_queue_submission_with_summaries(entries, content.submission.summaries)
     }
 
     pub(crate) fn prepare_zone_queue_submission(
         &self,
         entries: Vec<ZoneQueueSubmissionEntry>,
     ) -> Result<ZoneQueueSubmission> {
-        self.prepare_zone_queue_submission_with_summaries(entries, &[])
+        self.prepare_zone_queue_submission_with_summaries(entries, Vec::new())
     }
 
-    fn prepare_zone_queue_submission_with_summaries(
+    pub(in crate::handler) fn prepare_zone_queue_submission_with_summaries(
         &self,
         mut entries: Vec<ZoneQueueSubmissionEntry>,
-        supplied: &[SharedMusicSummary],
+        mut summaries: Vec<SharedMusicSummary>,
     ) -> Result<ZoneQueueSubmission> {
         let supplied_audio_ids = entries
             .iter()
             .filter(|entry| entry.audio_source.is_some())
             .map(|entry| &entry.music_id)
             .collect::<HashSet<_>>();
-        let mut summaries = supplied
-            .iter()
-            .filter(|s| supplied_audio_ids.contains(&s.requested_music_id))
-            .cloned()
-            .collect::<Vec<_>>();
+        summaries.retain(|s| supplied_audio_ids.contains(&s.requested_music_id));
         // Direct addresses may carry an upstream description. Submitting the
         // address doesn't publish the upstream's directory or its decisions.
         for summary in &mut summaries {

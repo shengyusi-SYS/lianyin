@@ -46,11 +46,7 @@ pub(super) fn setup_entry(icons: &SvgIconsArc, i18n: &I18n) -> impl Bundle + use
         Setup,
         CollapsiblePanel { expanded: false },
         ClassList::new("connection-setup-entry"),
-        Node {
-            grid_column: GridPlacement::start(1),
-            grid_row: GridPlacement::start(2),
-            ..super::column()
-        },
+        super::column(),
         children![super::action_row_with_indicator(
             i18n.t("connection-sync-setup"),
             None,
@@ -460,8 +456,7 @@ pub(super) fn open_region_selector(world: &mut World, owner: Entity, opener: Ent
         .zones
         .iter()
         .map(|zone| {
-            let status = (zone.id != lianyin_share::structs::player_state::DEFAULT_ZONE_ID && zone.devices.is_empty())
-                .then_some("connection-no-output");
+            let status = overview.local_outputs(cache, zone).status_key();
             (
                 ZoneTarget {
                     zone_id: zone.id.clone(),
@@ -474,13 +469,14 @@ pub(super) fn open_region_selector(world: &mut World, owner: Entity, opener: Ent
         .chain(zone_members::joined_targets(world).iter().map(|zone| {
             let status = if cache.shared_observation_stopped(&zone.target) {
                 Some("connection-zone-unavailable")
-            } else if cache
-                .observed_snapshot(&zone.target)
-                .is_some_and(|s| s.caller_capabilities.permissions().is_empty())
-            {
-                Some("connection-view-only")
             } else {
-                None
+                cache.observed_snapshot(&zone.target).and_then(|snapshot| {
+                    if snapshot.caller_capabilities.permissions().is_empty() {
+                        Some("connection-view-only")
+                    } else {
+                        super::OutputSummary::from_shared(snapshot).status_key()
+                    }
+                })
             };
             (zone.target.clone(), zone.name.clone(), status)
         }))

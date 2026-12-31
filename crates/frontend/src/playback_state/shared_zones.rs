@@ -122,8 +122,9 @@ impl PlaybackFacts {
         &self,
         target: &ZoneTarget,
         applied: Option<SharedViewPublication>,
-    ) -> Option<&ZoneSharedSnapshot> {
-        let snapshot = self.current_observed_snapshot(target)?;
+    ) -> Option<&Arc<ZoneSharedSnapshot>> {
+        self.current_shared_observation_generation(target)?;
+        let snapshot = self.observed_snapshot_handle(target)?;
         applied
             .is_none_or(|previous| previous.accepts_observation(self.view_publication(snapshot)))
             .then_some(snapshot)
@@ -183,19 +184,25 @@ impl PlaybackFacts {
         })
     }
 
-    /// Names must use the complete target. A remote default Zone often has
-    /// the same ID as this device's default.
-    pub(crate) fn zone_display_name(&self, target: &ZoneTarget) -> Option<&str> {
-        if self
-            .control_authority_snapshot
-            .as_ref()
-            .and_then(|authority| authority.local_endpoint_id)
-            == Some(target.host_endpoint_id)
-            && let Some(name) = self.zone_roster.get(&target.zone_id)
-        {
-            return Some(name);
+    /// Remote and local default Zones often use the same ID.
+    fn local_labels(&self, target: &ZoneTarget) -> Option<&super::LocalZoneLabels> {
+        let local = self.control_authority_snapshot.as_ref()?.local_endpoint_id?;
+        if local != target.host_endpoint_id {
+            return None;
         }
-        self.observed_snapshot(target).map(|snapshot| snapshot.name.as_str())
+        self.zone_roster.get(&target.zone_id)
+    }
+
+    pub(crate) fn zone_display_name(&self, target: &ZoneTarget) -> Option<&str> {
+        self.local_labels(target)
+            .map(|labels| labels.name.as_str())
+            .or_else(|| self.observed_snapshot(target).map(|snapshot| snapshot.name.as_str()))
+    }
+
+    pub(crate) fn saved_output_name(&self, target: &ZoneTarget, device: &str) -> Option<&String> {
+        self.local_labels(target)
+            .and_then(|labels| labels.outputs.get(device))
+            .or_else(|| self.observed_snapshot(target)?.output_device_names.get(device))
     }
 
     pub(crate) fn current_entry_intent(&self) -> Option<lianyin_share::structs::zone_control::ZoneEntryIntent> {
@@ -311,15 +318,20 @@ impl PlaybackFacts {
     /// View-only facts for either a local or remote Zone. Local playback still
     /// consumes its existing PlayerState stream, not this details projection.
     pub(crate) fn observed_snapshot(&self, target: &ZoneTarget) -> Option<&ZoneSharedSnapshot> {
-        self.shared_zones.get(target)?.snapshot.as_deref()
+        self.observed_snapshot_handle(target).map(Arc::as_ref)
+    }
+
+    /// Share the retained publication with a view, including its last known
+    /// content while stopped. Use observed_snapshot_after for active data.
+    pub(crate) fn observed_snapshot_handle(&self, target: &ZoneTarget) -> Option<&Arc<ZoneSharedSnapshot>> {
+        self.shared_zones.get(target)?.snapshot.as_ref()
     }
 
     /// A baseline for the current observation generation, suitable for merging
     /// with a newly read details response. Retained content remains available
     /// through `observed_snapshot` while a replacement baseline is pending.
     pub(crate) fn current_observed_snapshot(&self, target: &ZoneTarget) -> Option<&ZoneSharedSnapshot> {
-        self.current_shared_observation_generation(target)?;
-        self.observed_snapshot(target)
+        self.observed_snapshot_after(target, None).map(Arc::as_ref)
     }
 
     pub(crate) fn shared_target_available(&self, target: &ZoneTarget) -> bool {

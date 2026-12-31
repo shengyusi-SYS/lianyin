@@ -1201,6 +1201,16 @@ mod tests {
     }
 }
 
+/// Normalize an authenticated peer's name before publishing it to other consumers.
+pub fn remote_identity_display_name(raw: &str, peer: Option<PublicKey>) -> String {
+    let name = crate::user_text::sanitize_remote_identity_display_name(raw);
+    if name.is_empty() {
+        peer.map(|id| id.fmt_short().to_string()).unwrap_or_default()
+    } else {
+        name
+    }
+}
+
 /// Local presentation only; IDs remain the authority for operations.
 pub fn peer_display_name(peer: Option<&PeerProfile>, id: &str) -> String {
     peer.and_then(|peer| {
@@ -1222,6 +1232,11 @@ mod display_name_tests {
 
     #[test]
     fn peer_display_name_falls_back_to_short_id() {
+        let peer = SecretKey::generate().public();
+        assert_eq!(
+            remote_identity_display_name(" \u{202e}\n", Some(peer)),
+            peer.fmt_short().to_string()
+        );
         assert_eq!(peer_display_name(None, "0123456789abcdef"), "01234567");
         assert_eq!(peer_display_name(None, "peer"), "peer");
     }

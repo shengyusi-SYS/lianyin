@@ -58,7 +58,7 @@ struct BrowserPanel;
 struct PathText;
 
 #[derive(Component)]
-struct ParentDirectoryButton;
+struct ParentDirectoryButton(Entity);
 
 #[derive(Component, Clone, Copy)]
 struct FolderSource(crate::ui::view::content_actions::RequestAddLibrary);
@@ -119,7 +119,6 @@ struct FolderEntryParts {
 struct EntryRow {
     path: String,
     is_dir: bool,
-    selectable: bool,
 }
 
 /// 当前浏览状态
@@ -184,13 +183,16 @@ pub enum PathBrowserPurpose {
         source_name: String,
         opener: Entity,
     },
+    ImportCue {
+        opener: Entity,
+    },
     ImportMusiclist,
     ExportMusiclist {
         musiclist_id: String,
     },
     ExportLogs,
     MusiclistCover {
-        musiclist_id: String,
+        preview: Entity,
     },
 }
 
@@ -254,7 +256,18 @@ fn storage_roots_task(token: BrowserRequestToken) -> AsyncTask {
     })
 }
 
-fn directory_task(path: String, token: BrowserRequestToken, purpose: PathBrowserPurpose) -> AsyncTask {
+fn entry_selectable(mode: &BrowserSelectionMode, filter: Option<&BrowserFilter>, entry: &FsEntry) -> bool {
+    if entry.is_dir {
+        return true;
+    }
+
+    matches!(mode, BrowserSelectionMode::File) && filter.is_none_or(|filter| filter.allows_path(&entry.path))
+}
+
+fn directory_task(path: String, token: BrowserRequestToken, state: &BrowserState) -> AsyncTask {
+    let purpose = state.purpose.clone();
+    let mode = state.mode.clone();
+    let filter = state.filter.clone();
     AsyncTask::spawn(async move |ivk| {
         let failed_path = path.clone();
         let result = if let PathBrowserPurpose::ExternalLibrary { source_id, .. } = purpose {
@@ -287,7 +300,14 @@ fn directory_task(path: String, token: BrowserRequestToken, purpose: PathBrowser
             .await
         };
         Ok(match result {
-            Ok(result) => build_entries_command(CommandQueue::default(), result, token),
+            Ok(mut result) => {
+                // Keep navigation and selection in the same order as the virtual list.
+                // Filter once off the UI thread, before computing the scroll extent.
+                result
+                    .entries
+                    .retain(|entry| entry_selectable(&mode, filter.as_ref(), entry));
+                build_entries_command(CommandQueue::default(), result, token)
+            }
             Err(error) => browser_read_failure_for_path(token, error, Some(failed_path)),
         })
     })
@@ -438,9 +458,9 @@ fn mount_browser_content(world: &mut World, root: Entity, request: OpenPathBrows
         world.trigger(CloseFolderBrowser);
         return;
     }
-    world.entity_mut(root).insert(BrowserState {
+    let state = BrowserState {
         finished: false,
-        purpose: request.purpose.clone(),
+        purpose: request.purpose,
         mode: request.mode,
         filter: request.filter,
         session_id: token.session_id,
@@ -450,20 +470,20 @@ fn mount_browser_content(world: &mut World, root: Entity, request: OpenPathBrows
         current_path_is_library: false,
         parent_path: None,
         selected_path: None,
-    });
-    if request.purpose == PathBrowserPurpose::AddLibrary
+    };
+    if state.purpose == PathBrowserPurpose::AddLibrary
         && let Some(origin) = crate::ui::view::content_actions::selecting_library_folder(world)
         && world.get::<SourceChooserOpener>(origin.owner).is_some()
     {
         world.entity_mut(root).insert(FolderSource(origin));
     }
-    if matches!(request.purpose, PathBrowserPurpose::ExternalLibrary { .. }) {
-        world
-            .commands()
-            .trigger(directory_task(String::new(), token, request.purpose));
+    let read = if matches!(state.purpose, PathBrowserPurpose::ExternalLibrary { .. }) {
+        directory_task(String::new(), token, &state)
     } else {
-        world.commands().trigger(storage_roots_task(token));
-    }
+        storage_roots_task(token)
+    };
+    world.entity_mut(root).insert(state);
+    world.commands().trigger(read);
 }
 
 #[derive(Component)]
@@ -495,17 +515,21 @@ fn on_close_folder_browser(_: On<CloseFolderBrowser>, mut commands: Commands) {
         let mut states = world.query::<&mut BrowserState>();
         let mut resume = None;
         for mut state in states.iter_mut(world) {
-            if !state.finished
-                && let PathBrowserPurpose::ExternalLibrary { opener, source_id, .. } = &state.purpose
-            {
-                resume = Some((*opener, source_id.clone()));
+            if !state.finished {
+                resume = match &state.purpose {
+                    PathBrowserPurpose::ExternalLibrary { opener, source_id, .. } => {
+                        Some((*opener, SourceFocus::Saved(source_id.clone())))
+                    }
+                    PathBrowserPurpose::ImportCue { opener } => Some((*opener, SourceFocus::Cue)),
+                    _ => None,
+                };
             }
             state.finished = true;
         }
-        if let Some((opener, source_id)) = resume {
-            world.commands().queue(move |world: &mut World| {
-                super::external_library_dialog::resume(world, opener, SourceFocus::Saved(source_id))
-            });
+        if let Some((opener, focus)) = resume {
+            world
+                .commands()
+                .queue(move |world: &mut World| super::external_library_dialog::resume(world, opener, focus));
         }
         let overlays: Vec<_> = world
             .query_filtered::<Entity, With<FolderBrowserOverlay>>()
@@ -561,7 +585,7 @@ fn on_navigate_to(
     focus_browser_panel(&panels, focus.as_deref_mut());
     let request_token = begin_browser_request(&mut state);
     state.pending_navigation = true;
-    commands.trigger(directory_task(_ev.0.clone(), request_token, state.purpose.clone()));
+    commands.trigger(directory_task(_ev.0.clone(), request_token, &state));
 }
 
 /// 返回上级目录
@@ -606,7 +630,7 @@ fn on_navigate_up(
     if roots {
         commands.trigger(storage_roots_task(request_token));
     } else if let Some(parent) = path {
-        commands.trigger(directory_task(parent, request_token, state.purpose.clone()));
+        commands.trigger(directory_task(parent, request_token, &state));
     }
 }
 
@@ -680,9 +704,7 @@ fn on_entry_click(
         return;
     }
 
-    if entry.selectable
-        && let Ok(mut state) = browser_states.single_mut()
-    {
+    if let Ok(mut state) = browser_states.single_mut() {
         state.selected_path = Some(entry.path.clone());
 
         for (entity, item) in &folder_items {
@@ -698,7 +720,7 @@ fn sync_browser_controls(
     browser_states: Query<(&BrowserState, Has<FolderSource>), Changed<BrowserState>>,
     confirm_buttons: Query<Entity, With<ConfirmSelectionButton>>,
     directory_buttons: Query<Entity, With<ImportDirectoryButton>>,
-    mut parent_buttons: Query<&mut Node, With<ParentDirectoryButton>>,
+    parent_buttons: Query<(Entity, &Node, &ParentDirectoryButton)>,
     mut selected_file_texts: Query<(&mut Text, &mut Visibility), With<SelectedFileSummaryText>>,
     i18n: Res<crate::i18n::I18n>,
     mut commands: Commands,
@@ -707,15 +729,8 @@ fn sync_browser_controls(
         return;
     };
 
-    let display = if state.can_go_up() || from_chooser {
-        Display::Flex
-    } else {
-        Display::None
-    };
-    for mut node in &mut parent_buttons {
-        if node.display != display {
-            node.display = display;
-        }
+    for (button, node, parent) in &parent_buttons {
+        ui_widget::focus::sync_flex(&mut commands, button, node, state.can_go_up() || from_chooser, parent.0);
     }
 
     let enabled = state.selection_path(&state.mode).is_some();
@@ -761,14 +776,6 @@ fn path_leaf_name(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-fn entry_selectable(mode: &BrowserSelectionMode, filter: Option<&BrowserFilter>, entry: &FsEntry) -> bool {
-    if entry.is_dir {
-        return true;
-    }
-
-    matches!(mode, BrowserSelectionMode::File) && filter.is_none_or(|filter| filter.allows_path(&entry.path))
-}
-
 // ── Rebind System ───────────────────────────────────────────────────────────
 
 fn build_folder_browser_slots(
@@ -796,16 +803,7 @@ fn build_folder_browser_slots(
 /// 处理虚拟列表项 rebind：滚动复用时更新条目内容
 fn rebind_folder_browser_items(
     mut commands: Commands,
-    rows: Query<
-        (
-            Entity,
-            &NeedRebind,
-            Option<&FolderEntryParts>,
-            Has<InteractionDisabled>,
-            Has<Checked>,
-        ),
-        With<FolderBrowserItem>,
-    >,
+    rows: Query<(Entity, &NeedRebind, Option<&FolderEntryParts>, Has<Checked>), With<FolderBrowserItem>>,
     entries: Res<FolderBrowserEntries>,
     icons: Res<ResSvgIcons>,
     browser_states: Query<&BrowserState, With<BrowserState>>,
@@ -819,13 +817,12 @@ fn rebind_folder_browser_items(
         return;
     }
 
-    let (mode, filter, selected_path) = browser_states
+    let selected_path = browser_states
         .single()
-        .map(|state| (&state.mode, state.filter.as_ref(), state.selected_path.as_deref()))
-        .unwrap_or((&BrowserSelectionMode::Directory, None, None));
-
+        .ok()
+        .and_then(|state| state.selected_path.as_deref());
     let mut needs_redraw = false;
-    for (entity, rebind, parts, disabled, checked) in &rows {
+    for (entity, rebind, parts, checked) in &rows {
         let Some(entry) = entries.entries.get(rebind.target_index) else {
             needs_redraw = true;
             commands
@@ -842,7 +839,6 @@ fn rebind_folder_browser_items(
         } else {
             icons.icons.list_music()
         };
-        let selectable = entry_selectable(mode, filter, entry);
         let selected = !entry.is_dir && selected_path == Some(entry.path.as_str());
         let tail = if entry.is_dir {
             Some(icons.icons.chevron_right())
@@ -876,15 +872,7 @@ fn rebind_folder_browser_items(
         row.remove::<NeedRebind>().insert(EntryRow {
             path: entry.path.clone(),
             is_dir: entry.is_dir,
-            selectable,
         });
-        if selectable == disabled {
-            if selectable {
-                row.remove::<InteractionDisabled>();
-            } else {
-                row.insert(InteractionDisabled);
-            }
-        }
         if selected != checked {
             if selected {
                 row.insert(Checked);
@@ -961,7 +949,6 @@ fn build_roots_command(
                     EntryRow {
                         path: root.path.clone(),
                         is_dir: true,
-                        selectable: true,
                     },
                     observe(on_entry_click),
                     Children::spawn(presentation::row_content(
@@ -1028,7 +1015,13 @@ fn build_entries_command(
         state.current_path_is_library = is_library;
         state.parent_path = parent_path;
         state.selected_path = None;
-        let state_mode = state.mode.clone();
+        let note_key = match (is_library, count, &state.mode, &state.purpose) {
+            (true, ..) => Some("folder-browser-already-added"),
+            (_, 0, BrowserSelectionMode::Directory, _) => Some("folder-browser-no-subdirectories"),
+            (_, 0, _, PathBrowserPurpose::ImportCue { .. }) => Some("folder-browser-no-cue"),
+            (_, 0, ..) => Some("folder-browser-empty"),
+            _ => None,
+        };
 
         let mut path_text_query = world.query_filtered::<&mut Text, With<PathText>>();
         if let Ok(mut text) = path_text_query.single_mut(world) {
@@ -1041,12 +1034,6 @@ fn build_entries_command(
             return;
         };
 
-        let note_key = match (is_library, count, state_mode) {
-            (true, _, _) => Some("folder-browser-already-added"),
-            (false, 0, BrowserSelectionMode::Directory) => Some("folder-browser-no-subdirectories"),
-            (false, 0, BrowserSelectionMode::File) => Some("folder-browser-empty"),
-            _ => None,
-        };
         let note = note_key.map(|key| world.resource::<crate::i18n::I18n>().t(key));
 
         let Some(list) = presentation::replace_list(world, list_entity, count, note) else {
@@ -1209,7 +1196,10 @@ mod tests {
                                 Err(anyhow::anyhow!("synthetic directory read failure"))
                             } else {
                                 Ok(ListDirectoryReturn {
-                                    entries: vec![file_entry("demo.m3u", &format!("{directory}/demo.m3u"))],
+                                    entries: vec![
+                                        file_entry("album.flac", &format!("{directory}/album.flac")),
+                                        file_entry("demo.m3u", &format!("{directory}/demo.m3u")),
+                                    ],
                                     current_path: directory,
                                     parent_path,
                                     library_membership: params.check_library_membership.then_some(false),
@@ -1539,7 +1529,7 @@ mod tests {
         settle_navigation(&mut app);
         app.world_mut().trigger(OpenPathBrowser {
             purpose: PathBrowserPurpose::MusiclistCover {
-                musiclist_id: "fixture".into(),
+                preview: Entity::PLACEHOLDER,
             },
             mode: BrowserSelectionMode::File,
             filter: None,
@@ -1635,7 +1625,6 @@ mod tests {
         let rows: Vec<_> = query.iter(app.world()).collect();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0.path, "/fixture/demo.m3u");
-        assert!(rows[0].0.selectable);
         assert_eq!(rows[0].1.parent(), list);
         assert!(app.world().get::<ui_widget::NeedBuild>(row).is_none());
         assert!(
@@ -1660,7 +1649,7 @@ mod tests {
         assert_eq!(app.world().get::<Children>(row).unwrap().to_vec(), children);
         assert_eq!(app.world().get::<Text>(label).unwrap().0, "Other folder");
         let entry = app.world().get::<super::EntryRow>(row).unwrap();
-        assert!(entry.is_dir && entry.selectable);
+        assert!(entry.is_dir);
         assert_eq!(entry.path, "/fixture/other");
         assert!(app.world().get::<bevy::ui::Checked>(row).is_none());
     }

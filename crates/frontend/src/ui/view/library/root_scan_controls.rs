@@ -36,6 +36,9 @@ pub(crate) fn button(library_id: String, i18n: &I18n) -> impl Bundle {
             ui_widget::design_system::ButtonKind::Secondary,
             None,
         ),
+        // Reserve the row without briefly offering a scan that may already be running.
+        Visibility::Hidden,
+        InteractionDisabled,
         (
             RootScanButton {
                 library_id,
@@ -158,12 +161,15 @@ pub(super) fn read_status(mut buttons: Query<(Entity, &mut RootScanButton)>, mut
 }
 
 pub(super) fn sync(
-    buttons: Query<(Entity, &RootScanButton, Has<InteractionDisabled>, &Children)>,
-    mut labels: Query<&mut Text>,
+    mut buttons: Query<(Entity, &RootScanButton, Has<InteractionDisabled>, &mut Visibility), Changed<RootScanButton>>,
     i18n: Res<I18n>,
     mut commands: Commands,
 ) {
-    for (entity, button, disabled, children) in &buttons {
+    for (entity, button, disabled, mut visibility) in &mut buttons {
+        if button.status.is_none() && button.accepted_activity.is_none() && !button.read_error {
+            continue;
+        }
+        visibility.set_if_neq(Visibility::Inherited);
         let activity = button.status.as_ref().and_then(|status| status.activity.as_ref());
         let stopping = button.stopping || activity.is_some_and(|activity| activity.phase == RootScanPhase::Stopping);
         let label = if button.read_error && !button.submitting {
@@ -183,27 +189,18 @@ pub(super) fn sync(
             || button.submitting
         {
             "catalog-update-scan-active"
-        } else if button.status.is_none() {
-            "library-scan-status-retry"
         } else if activity.is_some_and(|activity| activity.scan_stopped) {
             "library-scan-stopped-rescan"
         } else {
             "library-dialog-rescan"
         };
         let label = i18n.t(label);
-        for child in children.iter() {
-            if let Ok(mut text) = labels.get_mut(child)
-                && text.0 != label
-            {
-                text.0 = label.clone();
-            }
-        }
+        commands.queue(move |world: &mut World| ui_widget::design_system::set_button_caption(world, entity, label));
         let busy = button.submitting
             || if button.read_error {
-                button.reading
+                button.dirty || button.reading
             } else {
                 stopping
-                    || button.status.is_none() && button.accepted_activity.is_none() && button.reading
                     || button.stoppable_activity().is_none()
                         && button
                             .status
@@ -232,15 +229,11 @@ fn on_update(event: On<ui_widget::TapActivate>, mut buttons: Query<&mut RootScan
         return;
     }
     let activity_id = button.stoppable_activity().map(str::to_owned);
-    if activity_id.is_none() && button.status.is_none() {
-        button.invalidate();
-        return;
-    }
     if activity_id.is_none()
-        && button
+        && !button
             .status
             .as_ref()
-            .is_some_and(|status| !status.snapshot.can_manual_scan)
+            .is_some_and(|status| status.snapshot.can_manual_scan)
     {
         return;
     }
@@ -428,14 +421,14 @@ mod tests {
         }
     }
 
-    async fn apply_status(app: &mut App, mut task: AsyncTask, status: RootScanStatus) {
+    async fn apply_status(app: &mut App, mut task: AsyncTask, result: anyhow::Result<RootScanStatus>) {
         let (ivk_tx, mut rx) = tokio::sync::mpsc::channel(1);
         let responder = tokio::spawn(async move {
             let Some(Ivk::GetRootScanStatus(reply, request)) = rx.recv().await else {
                 panic!("read only selected root status")
             };
             assert_eq!(request.library_id, "selected-root");
-            reply.send(Ok(status)).unwrap();
+            reply.send(result).unwrap();
         });
         let mut queue = task.0.take().unwrap()(InvokeSender { ivk_tx }).await.unwrap();
         responder.await.unwrap();
@@ -472,11 +465,25 @@ mod tests {
         open(&mut app);
         let task = take_task(&mut app);
         apply_library_read(&mut app, task, vec![Library::empty("selected-root".into())]).await;
+        let entity = button_entity(&mut app);
+        assert_eq!(
+            app.world().get::<Visibility>(entity),
+            Some(&Visibility::Hidden),
+            "the dialog cannot yet know whether this root can start or stop a scan"
+        );
         app.update();
         let task = take_task(&mut app);
-        apply_status(&mut app, task, status(None, false, 0)).await;
+        assert_eq!(app.world().get::<Visibility>(entity), Some(&Visibility::Hidden));
+        assert_eq!(
+            button_text(&app, entity),
+            "Scan again",
+            "a pending read is not an error"
+        );
+        apply_status(&mut app, task, Ok(status(None, false, 0))).await;
         app.update();
-        let entity = button_entity(&mut app);
+        assert_eq!(app.world().get::<Visibility>(entity), Some(&Visibility::Inherited));
+        assert_eq!(button_text(&app, entity), "Scan again");
+        assert!(app.world().get::<InteractionDisabled>(entity).is_none());
         for accepted in [false, true] {
             app.world_mut().trigger(ui_widget::TapActivate { entity });
             app.world_mut().trigger(ui_widget::TapActivate { entity });
@@ -504,7 +511,7 @@ mod tests {
             if !accepted {
                 app.update();
                 let task = take_task(&mut app);
-                apply_status(&mut app, task, status(None, false, 0)).await;
+                apply_status(&mut app, task, Ok(status(None, false, 0))).await;
                 app.update();
                 assert!(app.world().get::<InteractionDisabled>(entity).is_none());
             }
@@ -534,7 +541,7 @@ mod tests {
         assert_eq!(button_text(&app, entity), "Stopping…");
         assert!(app.world().get::<InteractionDisabled>(entity).is_some());
         let task = take_task(&mut app);
-        apply_status(&mut app, task, status(Some(RootScanPhase::Scraping), true, 42)).await;
+        apply_status(&mut app, task, Ok(status(Some(RootScanPhase::Scraping), true, 42))).await;
         app.update();
         assert_eq!(button_text(&app, entity), "Scan stopped · Processing metadata");
         app.world_mut().trigger(RootScanActivityChanged("other-root".into()));
@@ -547,7 +554,7 @@ mod tests {
             }));
         app.update();
         let task = take_task(&mut app);
-        apply_status(&mut app, task, status(Some(RootScanPhase::Finished), true, 42)).await;
+        apply_status(&mut app, task, Ok(status(Some(RootScanPhase::Finished), true, 42))).await;
         app.update();
         assert!(app.world().get::<InteractionDisabled>(entity).is_none());
         assert_eq!(button_text(&app, entity), "Scan stopped · Scan again");
@@ -560,6 +567,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn root_dialog_failed_initial_read_offers_retry_without_starting_a_scan() {
+        let mut app = app();
+        open(&mut app);
+        let task = take_task(&mut app);
+        apply_library_read(&mut app, task, vec![Library::empty("selected-root".into())]).await;
+        app.update();
+        let entity = button_entity(&mut app);
+        let task = take_task(&mut app);
+        apply_status(&mut app, task, Err(anyhow::anyhow!("status unavailable"))).await;
+        app.update();
+        assert_eq!(app.world().get::<Visibility>(entity), Some(&Visibility::Inherited));
+        assert_eq!(button_text(&app, entity), "Reload scan status");
+        assert!(app.world().get::<InteractionDisabled>(entity).is_none());
+        app.world_mut().trigger(ui_widget::TapActivate { entity });
+        app.update();
+        let task = take_task(&mut app);
+        apply_status(&mut app, task, Ok(status(None, false, 0))).await;
+        app.update();
+        assert_eq!(button_text(&app, entity), "Scan again");
+        assert!(app.world().get::<InteractionDisabled>(entity).is_none());
+    }
+
+    #[tokio::test]
     async fn root_dialog_new_activity_notification_fences_an_older_status_reply() {
         let mut app = app();
         open(&mut app);
@@ -568,14 +598,16 @@ mod tests {
         app.update();
         let task = take_task(&mut app);
         app.world_mut().trigger(RootScanActivityChanged("selected-root".into()));
-        apply_status(&mut app, task, status(Some(RootScanPhase::Enumerating), false, 1)).await;
+        apply_status(&mut app, task, Ok(status(Some(RootScanPhase::Enumerating), false, 1))).await;
         app.update();
         let task = take_task(&mut app);
         let mut current = status(Some(RootScanPhase::Enumerating), false, 2);
         current.activity.as_mut().unwrap().activity_id = "scan-b".into();
-        apply_status(&mut app, task, current).await;
+        apply_status(&mut app, task, Ok(current)).await;
         app.update();
         let entity = button_entity(&mut app);
+        assert_eq!(app.world().get::<Visibility>(entity), Some(&Visibility::Inherited));
+        assert_eq!(button_text(&app, entity), "Stop scan");
         assert_eq!(
             app.world().get::<RootScanButton>(entity).unwrap().stoppable_activity(),
             Some("scan-b")
@@ -610,7 +642,7 @@ mod tests {
         let refresh = take_task(&mut app);
         let mut current = status(Some(RootScanPhase::Enumerating), false, 3);
         current.activity.as_mut().unwrap().activity_id = "scan-c".into();
-        apply_status(&mut app, refresh, current).await;
+        apply_status(&mut app, refresh, Ok(current)).await;
         assert_eq!(
             app.world().get::<RootScanButton>(entity).unwrap().stoppable_activity(),
             Some("scan-c")

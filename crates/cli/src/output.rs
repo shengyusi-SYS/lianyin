@@ -3,8 +3,8 @@ use std::io::Write;
 use super::locale::message;
 use anyhow::{Result, anyhow};
 use lianyin_local_ipc::contract::{
-    CliCommand, CliError, CliErrorCode, CliResponse, CommercialCommand, LibraryCommand, PlaybackCommand, QueueCommand,
-    ServiceCommand, SetupCommand, SourceCommand, SubscriptionCommand, UpdateCommand, ZoneCommand,
+    CliCommand, CliError, CliErrorCode, CliResponse, LibraryCommand, PlaybackCommand, QueueCommand, ServiceCommand,
+    SetupCommand, SourceCommand, SubscriptionCommand, UpdateCommand, ZoneCommand,
 };
 use lianyin_share::structs::{library::LibraryRetention, settings::AudioRetention};
 use serde::de::DeserializeOwned;
@@ -149,14 +149,6 @@ pub(super) fn write_response(
             }
         } else if ctx.locale == super::preferences::Locale::Chinese {
             let explanation = match error.code {
-                CliErrorCode::Cancelled
-                    if matches!(
-                        command,
-                        Some(CliCommand::Commercial(CommercialCommand::LoginPoll { .. }))
-                    ) =>
-                {
-                    "已结束等待，登录请求仍在进行。"
-                }
                 CliErrorCode::Cancelled if matches!(command, Some(CliCommand::Queue(_))) => "队列操作已取消。",
                 CliErrorCode::Cancelled if matches!(command, Some(CliCommand::Playback(_))) => {
                     "播放请求已被后续操作取代。"
@@ -386,7 +378,7 @@ fn source_sharing_hint(
 }
 
 fn decode<T: DeserializeOwned>(data: &Value) -> Result<T> {
-    Ok(serde_json::from_value(data.clone())?)
+    Ok(T::deserialize(data)?)
 }
 
 fn required<'a>(data: &'a Value, pointer: &str) -> Result<&'a Value> {

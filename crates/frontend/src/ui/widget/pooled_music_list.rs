@@ -18,9 +18,10 @@
 //!
 //! - 异步实时加载：封面在后台线程解码，通过 channel 返回结果
 //! - 封面按 hash 更新：文字重绑定复用当前图片，不重复解码相同封面
-//! - 每帧限制：每帧最多启动 5 个加载任务，处理 10 个结果
+//! - 每帧最多处理 5 个加载目标、交付 10 个结果。同批本机缺图合并请求。
 //! - 首次加载：封面槽独立占位，加载器直接查询实际 Entity，不等待行重绑
 
+use super::missing_covers::{CoverRetry, CoverWindow, MissingCovers, retry_hash};
 #[cfg(test)]
 use crate::router_setup::R_HOME;
 use bevy::{
@@ -34,11 +35,11 @@ use bevy_flair::prelude::*;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use lianyin_share::structs::{
     invoke::{
-        CompleteSourceDescriptor, EnsureCoversInvoke, FetchRemoteCoversInvoke, InvokeSenderTrait, LianYinInvoke,
-        LibraryPlayScope, PlaySourceContext, PlaylistTrackEntry, QueueSourceDescriptor, RemotePlayContext,
-        RemovePlaylistTrackInvoke, RequestScrapeInvoke, SourceSortDescriptor,
+        CompleteSourceDescriptor, InvokeSenderTrait, LianYinInvoke, LibraryPlayScope, PlaySourceContext,
+        PlaylistTrackEntry, QueueSourceDescriptor, RemotePlayContext, RemovePlaylistTrackInvoke, RequestScrapeInvoke,
+        SourceSortDescriptor,
     },
-    music::{Music, MusicId, MusicListEntryId, MusicMeta},
+    music::{MusicId, MusicListEntryId, MusicMeta},
     music_list::{MusicListId, SortField, SortOrder},
 };
 use std::collections::{HashMap, HashSet};
@@ -49,11 +50,7 @@ use crate::router_setup::*;
 use crate::ui::widget::music_item_menu::MusicItemMenuTarget;
 use crate::{
     ResourceClientCtx,
-    plugin::{
-        AsyncTask,
-        svg_icon::SvgIconsArc,
-        ui_redraw_burst::{UiRedrawBurst, request_ui_redraw_burst_now},
-    },
+    plugin::{AsyncTask, svg_icon::SvgIconsArc},
 };
 use crate::{
     router_setup::{
@@ -77,7 +74,7 @@ use crate::{
 };
 use ui_widget::{
     NeedRebind, PooledListItem, TapActivate, ThemeBackgroundColor, ThemeBorderColor, ThemeTextColor, UiUpdateDemand,
-    tokens,
+    design_system::set_class, tokens,
 };
 
 #[cfg(test)]
@@ -214,6 +211,18 @@ pub struct MusicListItem {
     pub musiclist_track: Option<MusiclistTrackBinding>,
     pub(crate) unmaterialized_remote: bool,
     pub(crate) remote_music_endpoint: Option<String>,
+}
+
+impl From<MusicMeta> for MusicListItem {
+    fn from(music: MusicMeta) -> Self {
+        Self {
+            music,
+            playlist_track: None,
+            musiclist_track: None,
+            unmaterialized_remote: false,
+            remote_music_endpoint: None,
+        }
+    }
 }
 
 impl MusicListItem {
@@ -421,6 +430,7 @@ struct PooledMusicActionsBar;
 /// 槽位尺寸独立于图片资产；加载器直接查询实际 Entity，首次加载不等待行重绑。
 /// `handle_cover_load_results` 按 Entity/hash 核验结果，再更新 `ImageNode`。
 #[derive(Component)]
+#[require(CoverRetry)]
 struct PooledMusicCover {
     music_id: MusicId,
     /// 封面 hash（空字符串表示无封面）
@@ -750,11 +760,12 @@ impl MusicListSources<'_, '_> {
     pub(crate) fn remote_cover_request(
         &self,
         scope: Entity,
-        music: &MusicMeta,
+        id: &MusicId,
+        expected_hash: &str,
         manual: bool,
     ) -> Option<RequestRemoteSongCover> {
         let owner = self.owner(scope)?;
-        let mut request = RequestRemoteSongCover::new(owner, self.sources.get(owner).ok()?, music, manual)?;
+        let mut request = RequestRemoteSongCover::new(owner, self.sources.get(owner).ok()?, id, expected_hash, manual)?;
         request.source_index = self
             .rows
             .slot(scope)
@@ -785,52 +796,27 @@ impl MusicListSources<'_, '_> {
 }
 
 impl MusicListDataSource {
-    /// 从音乐列表创建数据源
-    pub fn new(musics: Vec<Music>) -> Self {
-        let items = musics
-            .into_iter()
-            .map(|music| MusicListItem {
-                music: music.meta,
-                playlist_track: None,
-                musiclist_track: None,
-                unmaterialized_remote: false,
-                remote_music_endpoint: None,
-            })
-            .collect();
+    pub fn from_metas(items: Vec<MusicMeta>) -> Self {
         Self {
-            zone_queue: None,
-            remembered_entry: None,
-            items,
-            total_count: 0,
-            layout_loaded_only: false,
+            items: items.into_iter().map(MusicListItem::from).collect(),
             fully_loaded: true,
-            cover_endpoint_id: None,
-            remote_context: None,
+            ..default()
         }
     }
 
-    /// 从已有的 MusicMeta 列表创建数据源
-    pub fn from_metas(items: Vec<MusicMeta>) -> Self {
-        let items = items
-            .into_iter()
-            .map(|music| MusicListItem {
-                music,
-                playlist_track: None,
-                musiclist_track: None,
-                unmaterialized_remote: false,
-                remote_music_endpoint: None,
-            })
-            .collect();
-        Self {
-            zone_queue: None,
-            remembered_entry: None,
-            items,
-            total_count: 0,
-            layout_loaded_only: false,
-            fully_loaded: true,
-            cover_endpoint_id: None,
-            remote_context: None,
-        }
+    pub(crate) fn from_catalog(items: Vec<MusicMeta>, total_count: usize, has_more: bool) -> Self {
+        let mut source = Self {
+            layout_loaded_only: true,
+            ..default()
+        };
+        source.append_metas(items, total_count, has_more);
+        source
+    }
+
+    pub(crate) fn append_metas(&mut self, items: Vec<MusicMeta>, total_count: usize, has_more: bool) {
+        self.items.extend(items.into_iter().map(MusicListItem::from));
+        self.total_count = total_count;
+        self.fully_loaded = !has_more;
     }
 
     pub(crate) fn from_search_metas(items: Vec<MusicMeta>, remote_endpoint_id: Option<String>) -> Self {
@@ -974,8 +960,6 @@ pub struct CoverLoadChannel {
     sender: Sender<CoverLoadResult>,
     receiver: Receiver<CoverLoadResult>,
     loading: HashSet<Entity>,
-    /// 已发起远端下载请求的 cover hash → 首次请求时间（用于超时重试）
-    remote_pending: HashMap<String, Instant>,
     queue_requests: queue_cover::Requests,
 }
 
@@ -986,7 +970,6 @@ impl Default for CoverLoadChannel {
             sender,
             receiver,
             loading: HashSet::new(),
-            remote_pending: HashMap::new(),
             queue_requests: default(),
         }
     }
@@ -1072,12 +1055,6 @@ fn music_source(
     }
 }
 
-fn set_row_class(classes: &mut Mut<ClassList>, name: &'static str, active: bool) {
-    if classes.contains(name) != active {
-        classes.toggle(name);
-    }
-}
-
 #[derive(Clone)]
 struct LiveQueueLabel {
     provider: String,
@@ -1159,7 +1136,7 @@ fn sync_queue_caption_layout(
         };
         let title_only = caption.as_str().trim().is_empty();
         if let Ok(mut classes) = columns.get_mut(info.parent()) {
-            set_row_class(&mut classes, "track-title-only", title_only);
+            set_class(&mut classes, "track-title-only", title_only);
         }
         for child in children.iter() {
             if let Ok(mut layout) = titles.get_mut(child) {
@@ -1217,7 +1194,7 @@ fn pooled_music_rebind_system(
             With<Credit>,
         )>,
     >,
-    mut cover_query: Query<(&mut ImageNode, &mut PooledMusicCover)>,
+    mut cover_query: Query<(&mut ImageNode, &mut PooledMusicCover, &mut CoverRetry)>,
     mut drag_handle_slot_query: Query<
         &mut Node,
         (With<PooledPlaylistDragHandleSlot>, Without<PooledMusicMenuActionSlot>),
@@ -1240,7 +1217,6 @@ fn pooled_music_rebind_system(
         Option<Res<crate::ui::playback_projection::current_zone::CurrentZonePlaybackProjection>>,
     ),
     mut pending_scrape: ResMut<PendingScrapeRequest>,
-    mut burst: ResMut<UiRedrawBurst>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let (i18n, discovery, mut live_glyphs) = labels;
@@ -1316,9 +1292,9 @@ fn pooled_music_rebind_system(
                     Some(data_source),
                     playing_queue,
                 );
-                set_row_class(classes, "is-remote", music.origin_type == "Remote");
-                set_row_class(classes, "is-placeholder", false);
-                set_row_class(classes, "has-feedback", feedback.is_some());
+                set_class(classes, "is-remote", music.origin_type == "Remote");
+                set_class(classes, "is-placeholder", false);
+                set_class(classes, "has-feedback", feedback.is_some());
             }
 
             for descendant in children_query.iter_descendants(entity) {
@@ -1351,7 +1327,7 @@ fn pooled_music_rebind_system(
                 }
 
                 // 更新封面
-                if let Ok((mut image_node, mut cover)) = cover_query.get_mut(descendant) {
+                if let Ok((mut image_node, mut cover, mut retry)) = cover_query.get_mut(descendant) {
                     if live.is_some() {
                         if image_node.image != Handle::default() {
                             cover.retire_image(&mut image_node);
@@ -1361,7 +1337,12 @@ fn pooled_music_rebind_system(
                     } else if previous.0.live_source().is_some() {
                         image_node.color = Color::WHITE;
                     }
-                    if cover.music_id != music.id || cover.cover_hash != cover_hash {
+                    if cover.music_id != music.id
+                        || cover.cover_hash != cover_hash
+                        || previous.0.playlist_track != item.playlist_track
+                        || previous.0.remote_music_endpoint != item.remote_music_endpoint
+                    {
+                        *retry = default();
                         // Shared cover loads install strong handles. Settled can
                         // also mean a settled failure with a built-in placeholder.
                         let keep_loaded_image = cover.load == CoverLoad::Settled
@@ -1380,6 +1361,7 @@ fn pooled_music_rebind_system(
                             cover.load = CoverLoad::Local;
                         }
                     } else if retry_unknown_cover {
+                        *retry = default();
                         cover.load = CoverLoad::Local;
                     }
                     if live.is_some() {
@@ -1409,13 +1391,14 @@ fn pooled_music_rebind_system(
                 }
             }
 
-            if !previous.is_added() || previous.0 != *item {
+            let changed = previous.0 != *item;
+            if changed {
                 commands.entity(entity).try_insert(PooledMusicData(item.clone()));
             }
             // Zero means unknown, including completed basic extraction. The
             // backend only promotes pending work; it never retries completed
             // rows solely because this optional value remains unknown.
-            if music.duration_ms == 0 {
+            if music.duration_ms == 0 && (changed || previous.is_added()) {
                 pending_scrape
                     .by_endpoint
                     .entry(
@@ -1431,12 +1414,12 @@ fn pooled_music_rebind_system(
         } else if index < data_source.effective_count() {
             needs_redraw = true;
             if let Some(classes) = classes.as_mut() {
-                set_row_class(classes, "is-playing", false);
-                set_row_class(classes, "is-remembered", false);
-                set_row_class(classes, "has-feedback", false);
-                set_row_class(classes, "is-remote", false);
-                set_row_class(classes, "is-accented", false);
-                set_row_class(classes, "is-placeholder", true);
+                set_class(classes, "is-playing", false);
+                set_class(classes, "is-remembered", false);
+                set_class(classes, "has-feedback", false);
+                set_class(classes, "is-remote", false);
+                set_class(classes, "is-accented", false);
+                set_class(classes, "is-placeholder", true);
             }
             // 占位符：数据尚未到达（后续分页正在拉取中）
             for descendant in children_query.iter_descendants(entity) {
@@ -1455,7 +1438,8 @@ fn pooled_music_rebind_system(
                     }
                 }
 
-                if let Ok((mut image_node, mut cover)) = cover_query.get_mut(descendant) {
+                if let Ok((mut image_node, mut cover, mut retry)) = cover_query.get_mut(descendant) {
+                    *retry = default();
                     cover.retire_image(&mut image_node);
                     if !cover.cover_hash.is_empty() {
                         cover.cover_hash.clear();
@@ -1496,36 +1480,41 @@ fn pooled_music_rebind_system(
     }
 
     if needs_redraw {
-        request_ui_redraw_burst_now(&mut burst, &mut redraw, "pooled-music-rebind");
+        // 绑定后直接重绘。滚动、样式和异步封面按各自的实际工作继续唤醒。
+        redraw.write(RequestRedraw);
     }
 }
 
 /// 在后台线程启动封面加载任务
 fn spawn_cover_load_tasks(
     mut commands: Commands,
-    mut cover_query: Query<(Entity, &mut PooledMusicCover, &InheritedVisibility)>,
-    clips: Query<(&bevy::ui::CalculatedClip, &UiGlobalTransform)>,
+    mut cover_query: Query<(Entity, &mut PooledMusicCover, &InheritedVisibility, &mut CoverRetry)>,
+    mut window: CoverWindow,
     mut channel: ResMut<CoverLoadChannel>,
     mut covers: ResMut<super::cover_images::CoverImages>,
     ctx: Res<ResourceClientCtx>,
     sources: MusicListSources,
-    mut demand: Option<ResMut<ui_widget::UiUpdateDemand>>,
+    mut redraw: MessageWriter<RequestRedraw>,
 ) {
     const MAX_SPAWNS_PER_FRAME: usize = 5;
-    const REMOTE_RETRY_SECS: u64 = 3;
     let mut spawns_this_frame = 0;
-
-    // 清理超时的 remote_pending 条目，允许重试
+    let mut missing = MissingCovers::default();
     let now = Instant::now();
-    channel
-        .remote_pending
-        .retain(|_, requested_at| now.duration_since(*requested_at).as_secs() < REMOTE_RETRY_SECS);
 
-    for (entity, mut cover, visibility) in &mut cover_query {
-        if cover.load == CoverLoad::Settled || channel.loading.contains(&entity) {
+    for (entity, mut cover, visibility, mut retry) in &mut cover_query {
+        if cover.load == CoverLoad::Settled {
+            if !window.due(&retry, entity, visibility) {
+                continue;
+            }
+            retry.resume();
+            cover.load = CoverLoad::Local;
+        }
+        if channel.loading.contains(&entity) {
             continue;
         }
         if spawns_this_frame >= MAX_SPAWNS_PER_FRAME {
+            // 无封面条目可能没有异步结果回传。只为本帧未处理完的批次续帧。
+            redraw.write(RequestRedraw);
             break;
         }
         if cover.load == CoverLoad::Local
@@ -1535,12 +1524,8 @@ fn spawn_cover_load_tasks(
             cover.load = CoverLoad::ZoneMiss(None);
         }
         if matches!(cover.load, CoverLoad::ZoneMiss(_)) {
-            let visible = visibility.get()
-                && clips
-                    .get(entity)
-                    .ok()
-                    .is_none_or(|(clip, transform)| clip.contains_point(transform.translation));
-            if queue_cover::ready(&mut cover, visible, now, demand.as_deref_mut()) && !channel.queue_requests.full() {
+            let visible = window.visible(entity, visibility);
+            if queue_cover::ready(&mut cover, visible, now, window.demand()) && !channel.queue_requests.full() {
                 if channel
                     .queue_requests
                     .start(&mut commands, &sources, entity, &cover.cover_hash)
@@ -1554,36 +1539,13 @@ fn spawn_cover_load_tasks(
         if !visibility.get() {
             continue;
         }
-        if let Some(requested_at) = channel.remote_pending.get(&cover.cover_hash) {
-            if let Some(demand) = demand.as_deref_mut() {
-                demand.wake_at(*requested_at + Duration::from_secs(REMOTE_RETRY_SECS));
-            }
-            continue;
-        }
         if cover.cover_hash.is_empty() {
             cover.load = CoverLoad::Settled;
-            let music_id = cover.music_id.clone();
-            if let Some(request) = sources.remote_cover_request(
-                entity,
-                &MusicMeta {
-                    id: music_id.clone(),
-                    ..default()
-                },
-                false,
-            ) {
+            if let Some(request) = sources.remote_cover_request(entity, &cover.music_id, &cover.cover_hash, false) {
                 commands.trigger(request);
-                spawns_this_frame += 1;
-                continue;
+            } else {
+                missing.track(&cover.music_id);
             }
-            let sender = ctx.invoke_sender.clone();
-            ctx.rt.spawn(async move {
-                let _ = sender
-                    .ensure_covers(EnsureCoversInvoke {
-                        music_ids: vec![music_id],
-                        ..Default::default()
-                    })
-                    .await;
-            });
             spawns_this_frame += 1;
             continue;
         }
@@ -1594,19 +1556,19 @@ fn spawn_cover_load_tasks(
 
         spawns_this_frame += 1;
     }
+    missing.dispatch(&ctx);
 }
 
 /// 处理后台线程返回的封面加载结果
 fn handle_cover_load_results(
-    mut cover_query: Query<(&mut ImageNode, &mut PooledMusicCover)>,
+    mut cover_query: Query<(&mut ImageNode, &mut PooledMusicCover, &mut CoverRetry)>,
     mut channel: ResMut<CoverLoadChannel>,
     ctx: Res<ResourceClientCtx>,
     sources: MusicListSources,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     const MAX_RESULTS_PER_FRAME: usize = 10;
-    let mut remote_fetch_hashes: HashMap<String, Vec<String>> = HashMap::new();
-    let mut ensure_hashes = Vec::new();
+    let mut missing = MissingCovers::default();
 
     for _ in 0..MAX_RESULTS_PER_FRAME {
         let Ok(result) = channel.receiver.try_recv() else {
@@ -1615,7 +1577,7 @@ fn handle_cover_load_results(
 
         channel.loading.remove(&result.entity);
 
-        let Ok((mut image_node, mut cover)) = cover_query.get_mut(result.entity) else {
+        let Ok((mut image_node, mut cover, mut retry)) = cover_query.get_mut(result.entity) else {
             continue;
         };
         if cover.cover_hash != result.cover_hash || cover.load != CoverLoad::Local {
@@ -1625,54 +1587,26 @@ fn handle_cover_load_results(
             image_node.image = img.image;
             image_node.rect = img.rect;
             cover.load = CoverLoad::Settled;
-            channel.remote_pending.remove(&result.cover_hash);
+            *retry = default();
             continue;
         }
 
         let source = sources.get(result.entity);
         if source.is_some_and(|source| source.zone_queue.is_some()) {
             cover.load = CoverLoad::ZoneMiss(None);
-        } else if !channel.remote_pending.contains_key(&result.cover_hash) {
-            channel.remote_pending.insert(result.cover_hash.clone(), Instant::now());
-            if let Some(endpoint) = source.and_then(MusicListDataSource::song_cover_endpoint) {
-                remote_fetch_hashes
-                    .entry(endpoint.to_owned())
-                    .or_default()
-                    .push(result.cover_hash);
-            } else {
-                ensure_hashes.push(result.cover_hash);
-            }
+        } else {
+            cover.load = CoverLoad::Settled;
+            missing.hash(
+                result.cover_hash,
+                source.and_then(MusicListDataSource::song_cover_endpoint),
+            );
         }
     }
 
     if !channel.receiver.is_empty() {
         redraw.write(RequestRedraw);
     }
-    // 批量发起远端封面下载
-    for (endpoint_id, cover_hashes) in remote_fetch_hashes {
-        let invoke_sender = ctx.invoke_sender.clone();
-        ctx.rt.spawn(async move {
-            let _ = invoke_sender
-                .fetch_remote_covers(FetchRemoteCoversInvoke {
-                    endpoint_id,
-                    cover_hashes,
-                })
-                .await;
-        });
-    }
-
-    // 无 remote_context 时通过 ensure_covers 补全
-    if !ensure_hashes.is_empty() {
-        let invoke_sender = ctx.invoke_sender.clone();
-        ctx.rt.spawn(async move {
-            let _ = invoke_sender
-                .ensure_covers(EnsureCoversInvoke {
-                    cover_hashes: ensure_hashes,
-                    ..Default::default()
-                })
-                .await;
-        });
-    }
+    missing.dispatch(&ctx);
 }
 
 // ============================================================================
@@ -1733,13 +1667,13 @@ fn set_playback_classes(
 ) {
     // Row reuse only changes roles. The containing surface supplies their
     // colors, including after a palette switch or a remote/local rebind.
-    set_row_class(classes, "is-playing", playing);
-    set_row_class(
+    set_class(classes, "is-playing", playing);
+    set_class(
         classes,
         "is-accented",
         playing && !catalog && item.playlist_track.is_none(),
     );
-    set_row_class(
+    set_class(
         classes,
         "is-remembered",
         !playing && is_remembered_item(item, source, playing_queue),
@@ -2021,31 +1955,38 @@ fn on_music_metadata_updated(
     }
 }
 
-/// 远端封面下载完成：从 remote_pending 移除已下载的 hash，使下帧重新尝试加载
+/// Published hashes are shared. Only the original request route can ask for a
+/// retry; queue and exact-peer discovery have their own scoped completions.
 fn on_remote_covers_downloaded(
     ev: On<RemoteCoversDownloaded>,
-    mut channel: ResMut<CoverLoadChannel>,
-    mut covers: Query<(Entity, &mut PooledMusicCover)>,
+    sources: MusicListSources,
+    mut covers: Query<(Entity, &mut PooledMusicCover, &ImageNode, &mut CoverRetry)>,
 ) {
-    for (entity, mut cover) in &mut covers {
+    use lianyin_share::structs::emit::CoverDemand;
+
+    for (entity, mut cover, image, mut retry) in &mut covers {
         if ev.0.cover_hashes.contains(&cover.cover_hash) {
+            *retry = default();
             cover.load = CoverLoad::Local;
-        } else if ev.0.settled_hashes.contains(&cover.cover_hash)
-            && channel.remote_pending.contains_key(&cover.cover_hash)
-            && !channel.loading.contains(&entity)
-        {
-            cover.load = CoverLoad::Settled;
+        } else if !ev.0.retryable.is_empty() && cover.load == CoverLoad::Settled && !image.image.is_strong() {
+            let source = sources.get(entity);
+            if source.is_some_and(|source| source.zone_queue.is_some()) {
+                continue;
+            }
+            let endpoint = source.and_then(MusicListDataSource::song_cover_endpoint);
+            if retry_hash(&ev.0.retryable, &cover.cover_hash, endpoint)
+                || (cover.cover_hash.is_empty()
+                    && endpoint.is_none()
+                    && ev
+                        .0
+                        .retryable
+                        .iter()
+                        .any(|key| matches!(key, CoverDemand::Track(id) if id == &cover.music_id)))
+            {
+                retry.schedule();
+            }
         }
     }
-    let downloaded: HashSet<&str> =
-        ev.0.cover_hashes
-            .iter()
-            .chain(&ev.0.settled_hashes)
-            .map(|s| s.as_str())
-            .collect();
-    channel
-        .remote_pending
-        .retain(|hash, _| !downloaded.contains(hash.as_str()));
 }
 
 // ============================================================================
@@ -2842,7 +2783,6 @@ pub(crate) mod tests {
     pub(crate) fn install_catalog_pool(app: &mut App) {
         app.add_plugins(ui_widget::PooledListPlugin)
             .init_resource::<PendingScrapeRequest>()
-            .init_resource::<UiRedrawBurst>()
             .add_message::<RequestRedraw>()
             .add_systems(
                 Update,
@@ -2855,12 +2795,15 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn e10_auxiliary_row_success_survives_late_failure_until_install() {
+    async fn remote_cover_retry_is_bounded_and_success_survives_a_late_failure() {
+        use lianyin_share::structs::{emit::CoverDemand, invoke::Ivk};
         let mut app = App::new();
         app.init_resource::<Assets<Image>>()
             .init_resource::<CoverLoadChannel>()
+            .init_resource::<crate::ui::widget::cover_images::CoverImages>()
+            .init_resource::<UiUpdateDemand>()
             .add_message::<bevy::window::RequestRedraw>();
-        let (ivk_tx, _ivk_rx) = tokio::sync::mpsc::channel(4);
+        let (ivk_tx, mut ivk_rx) = tokio::sync::mpsc::channel(4);
         let (_emt_tx, emt_rx) = tokio::sync::mpsc::unbounded_channel();
         app.insert_resource(crate::ResourceClientCtx {
             invoke_sender: crate::invoke_sender::InvokeSender { ivk_tx },
@@ -2869,11 +2812,13 @@ pub(crate) mod tests {
         });
         app.add_systems(Update, handle_cover_load_results)
             .add_observer(on_remote_covers_downloaded);
-        let hash = "successful-other-source".to_owned();
+        let hash = "test missing cover".to_owned();
         let entity = app
             .world_mut()
             .spawn((
                 ImageNode::default(),
+                InheritedVisibility::VISIBLE,
+                MusicListDataSource::from_search_metas(vec![], Some("peer".into())),
                 PooledMusicCover {
                     music_id: MusicId::new(),
                     cover_hash: hash.clone(),
@@ -2883,22 +2828,61 @@ pub(crate) mod tests {
             ))
             .id();
         let initial = app.world().get::<ImageNode>(entity).unwrap().image.clone();
-        app.world_mut()
-            .resource_mut::<CoverLoadChannel>()
-            .remote_pending
-            .insert(hash.clone(), Instant::now());
+        // Deliver only the result of the disk read. Exercise real batching,
+        // per-source receipts and the same visible slot across both retries.
+        let temporary_failure = || {
+            RemoteCoversDownloaded(lianyin_share::structs::emit::RemoteCoversDownloadedMsg {
+                settled_hashes: vec![hash.clone()],
+                retryable: vec![CoverDemand::Hash {
+                    hash: hash.clone(),
+                    endpoint_id: Some("peer".into()),
+                }],
+                ..default()
+            })
+        };
+        for attempt in 0..=2 {
+            app.world()
+                .resource::<CoverLoadChannel>()
+                .sender
+                .send(CoverLoadResult {
+                    entity,
+                    request_id: attempt,
+                    cover_hash: hash.clone(),
+                    image: None,
+                })
+                .unwrap();
+            app.update();
+            let Ivk::FetchRemoteCovers(reply, request) = tokio::time::timeout(Duration::from_secs(1), ivk_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("the original endpoint should receive the request");
+            };
+            assert_eq!(request.endpoint_id, "peer");
+            assert_eq!(request.cover_hashes, [hash.clone()]);
+            reply.send(Ok(())).unwrap();
+            app.world_mut().insert_resource(UiUpdateDemand::default());
+            app.world_mut().run_system_cached(spawn_cover_load_tasks).unwrap();
+            assert!(app.world().resource::<UiUpdateDemand>().deadline().is_none());
+            app.world_mut().trigger(temporary_failure());
+            app.world_mut().run_system_cached(spawn_cover_load_tasks).unwrap();
+            assert_eq!(
+                app.world().resource::<UiUpdateDemand>().deadline().is_some(),
+                attempt < 2
+            );
+            if attempt < 2 {
+                app.world_mut().get_mut::<CoverRetry>(entity).unwrap().elapse();
+                app.world_mut().run_system_cached(spawn_cover_load_tasks).unwrap();
+            }
+        }
         app.world_mut().trigger(RemoteCoversDownloaded(
             lianyin_share::structs::emit::RemoteCoversDownloadedMsg {
                 cover_hashes: vec![hash.clone()],
                 ..Default::default()
             },
         ));
-        app.world_mut().trigger(RemoteCoversDownloaded(
-            lianyin_share::structs::emit::RemoteCoversDownloadedMsg {
-                settled_hashes: vec![hash.clone()],
-                ..Default::default()
-            },
-        ));
+        app.world_mut().trigger(temporary_failure());
         assert_eq!(
             app.world().get::<PooledMusicCover>(entity).unwrap().load,
             CoverLoad::Local
@@ -3004,7 +2988,6 @@ pub(crate) mod tests {
         use bevy::ecs::system::RunSystemOnce;
         let mut world = World::new();
         world.init_resource::<PendingScrapeRequest>();
-        world.init_resource::<UiRedrawBurst>();
         world.init_resource::<Messages<RequestRedraw>>();
         let first = MusicMeta {
             id: MusicId::new(),
@@ -3061,6 +3044,7 @@ pub(crate) mod tests {
                 !world.entity(row).get_ref::<ClassList>().unwrap().is_changed(),
                 "an equivalent rebind must not dirty glyph state"
             );
+            assert!(!world.entity(row).get_ref::<PooledMusicData>().unwrap().is_changed());
             world
                 .entity_mut(row)
                 .insert((PooledListItem { data_index: Some(1) }, NeedRebind { target_index: 1 }));
@@ -3082,7 +3066,6 @@ pub(crate) mod tests {
         use bevy::ecs::system::RunSystemOnce;
         let mut world = World::new();
         world.init_resource::<PendingScrapeRequest>();
-        world.init_resource::<UiRedrawBurst>();
         world.init_resource::<Messages<RequestRedraw>>();
         world.add_observer(on_music_metadata_updated);
         let mut first = MusicMeta {
@@ -3174,7 +3157,6 @@ pub(crate) mod tests {
         let mut app = App::new();
         app.init_resource::<PendingScrapeRequest>()
             .init_resource::<UiUpdateDemand>()
-            .init_resource::<UiRedrawBurst>()
             .init_resource::<ScrapeTasks>()
             .add_message::<RequestRedraw>()
             .add_observer(|mut event: On<AsyncTask>, mut tasks: ResMut<ScrapeTasks>| {
@@ -3311,7 +3293,6 @@ pub(crate) mod tests {
         app.add_plugins((MinimalPlugins, AssetPlugin::default(), ui_widget::PooledListPlugin))
             .init_asset::<bevy_resvg::prelude::SvgAsset>()
             .init_resource::<PendingScrapeRequest>()
-            .init_resource::<UiRedrawBurst>()
             .add_message::<RequestRedraw>();
         let icons = crate::plugin::svg_icon::Icons::new(app.world().resource::<AssetServer>().clone());
         app.insert_resource(crate::plugin::svg_icon::ResSvgIcons { icons: icons.clone() });
@@ -3500,7 +3481,6 @@ pub(crate) mod tests {
         use bevy::ecs::system::RunSystemOnce;
         let mut world = World::new();
         world.init_resource::<PendingScrapeRequest>();
-        world.init_resource::<UiRedrawBurst>();
         world.init_resource::<Messages<RequestRedraw>>();
         world.add_observer(on_music_metadata_updated);
         let mut meta = MusicMeta {
@@ -3621,7 +3601,6 @@ pub(crate) mod tests {
         for source_kind in ["collection", "readonly-snapshot", "queue"] {
             let mut world = World::new();
             world.init_resource::<PendingScrapeRequest>();
-            world.init_resource::<UiRedrawBurst>();
             world.init_resource::<Messages<RequestRedraw>>();
             world.add_observer(on_music_metadata_updated);
             let old = MusicMeta {
@@ -3789,7 +3768,6 @@ pub(crate) mod tests {
         use bevy::ecs::system::RunSystemOnce;
         let mut app = home_search_play_app();
         app.init_resource::<PendingScrapeRequest>()
-            .init_resource::<UiRedrawBurst>()
             .add_message::<RequestRedraw>();
         let target = crate::zone_test_support::target("zone");
         let mut cache = PlayerStateCache::default();
@@ -4494,7 +4472,6 @@ pub(crate) mod tests {
         };
         let mut app = App::new();
         app.add_message::<RequestRedraw>()
-            .init_resource::<UiRedrawBurst>()
             .init_resource::<PendingScrapeRequest>()
             .insert_resource(CurrentPlayingTrack(Some(next.id.clone())))
             // T2: force the legal ordering that used to enqueue stale row colors last.
@@ -4543,7 +4520,6 @@ pub(crate) mod tests {
         use bevy::ecs::system::RunSystemOnce;
         let mut world = World::new();
         world.init_resource::<Messages<RequestRedraw>>();
-        world.init_resource::<UiRedrawBurst>();
         world.init_resource::<PendingScrapeRequest>();
         let mut images = Assets::<Image>::default();
         let image = images.add(Image::default());
@@ -4615,7 +4591,6 @@ pub(crate) mod tests {
 
         let mut world = World::new();
         world.init_resource::<Messages<RequestRedraw>>();
-        world.init_resource::<UiRedrawBurst>();
         world.init_resource::<PendingScrapeRequest>();
         world.init_resource::<Assets<Image>>();
         world.init_resource::<CoverLoadChannel>();
@@ -4628,7 +4603,6 @@ pub(crate) mod tests {
             emt_rx,
             rt: runtime.clone(),
         });
-        world.add_observer(on_remote_covers_downloaded);
         let hash = "recovered-cover";
         let row = world
             .spawn((
@@ -4647,23 +4621,13 @@ pub(crate) mod tests {
                 PooledMusicCover {
                     music_id: MusicId::new(),
                     cover_hash: hash.into(),
-                    load: CoverLoad::Local,
+                    load: CoverLoad::Settled,
                     retired: None,
                 },
                 InheritedVisibility::VISIBLE,
                 ChildOf(row),
             ))
             .id();
-        world
-            .resource_mut::<CoverLoadChannel>()
-            .remote_pending
-            .insert(hash.into(), Instant::now());
-        world.trigger(RemoteCoversDownloaded(
-            lianyin_share::structs::emit::RemoteCoversDownloadedMsg {
-                settled_hashes: vec![hash.into()],
-                ..default()
-            },
-        ));
         world.run_system_once(pooled_music_rebind_system).unwrap();
 
         // A different visible consumer has since acquired this same cover.
@@ -4690,7 +4654,6 @@ pub(crate) mod tests {
     fn pooled_music_rebind_requests_redraw_after_binding() {
         let mut app = App::new();
         app.add_message::<RequestRedraw>()
-            .init_resource::<UiRedrawBurst>()
             .init_resource::<PendingScrapeRequest>()
             .add_systems(Update, pooled_music_rebind_system);
 

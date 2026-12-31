@@ -977,14 +977,8 @@ fn sync_lyrics_seek_context(world: &mut World, source: &LyricsSourceScope) {
         })
     })();
     let seekable = next.is_some();
-    if let Some(mut classes) = world.get_mut::<ClassList>(content)
-        && classes.contains("is-seekable") != seekable
-    {
-        if seekable {
-            classes.add("is-seekable");
-        } else {
-            classes.remove("is-seekable");
-        }
+    if let Some(mut classes) = world.get_mut::<ClassList>(content) {
+        ui_widget::design_system::set_class(&mut classes, "is-seekable", seekable);
     }
     let previous = world.get::<PlayerLyricsSeekContext>(content);
     match next {
@@ -1347,14 +1341,8 @@ fn render_lyrics_with_queries(
     let translation_changed = translation::apply(world, queries, should_rebuild);
     let follow_resumed = update_follow(world, now_seconds);
     let browsing = !world.resource::<PlayerLyricsState>().interaction.follow_enabled;
-    if let Some(mut classes) = world.get_mut::<ClassList>(content_entity)
-        && classes.contains("is-browsing") != browsing
-    {
-        if browsing {
-            classes.add("is-browsing");
-        } else {
-            classes.remove("is-browsing");
-        }
+    if let Some(mut classes) = world.get_mut::<ClassList>(content_entity) {
+        ui_widget::design_system::set_class(&mut classes, "is-browsing", browsing);
     }
     if let Some(until) = world
         .resource::<PlayerLyricsState>()

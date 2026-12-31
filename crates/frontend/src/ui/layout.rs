@@ -6,22 +6,17 @@ use crate::router_setup::*;
 use crate::ui::viewport::ViewportSize;
 use bevy::{input_focus::tab_navigation::TabGroup, prelude::*, scene::Scene, window::RequestRedraw};
 use bevy_flair::prelude::{ClassList, InlineStyle, Styled};
-use ui_widget::{
-    StopScroll, ThemeBackgroundColor,
-    design_system::{ButtonKind, button_icon, button_label, button_root},
-    tokens,
-};
+use ui_widget::{StopScroll, ThemeBackgroundColor, design_system::ButtonKind, tokens};
 
 mod chrome;
+pub(crate) mod glass;
+pub(crate) use glass::ShellGlassPane;
 mod toolbar;
 use chrome::ShellControls;
 pub(crate) use chrome::{ShellToolbarMetrics, update_bottom_bar_visibility};
 pub(crate) use toolbar::{QueueToolbar, ShellScrollStart, floating_toolbar};
-mod navigation_motion;
-mod navigation_scrub;
-use navigation_motion::NavCapsulePose;
-pub(crate) use navigation_motion::{ShellMotion, ShellTransitionDriver};
-pub(crate) use navigation_scrub::cancel_navigation_preview;
+mod navigation;
+pub(crate) use navigation::{ShellMotion, ShellTransitionDriver, cancel_navigation_preview};
 
 use crate::{
     lifecycle::GuiLifecycleState,
@@ -50,15 +45,24 @@ pub(crate) fn ordinary_page_inset(width: f32, viewport: ViewportSize) -> f32 {
     (width - ORDINARY_CONTENT_WIDTH).max(0.0) / 2.0 + ordinary_page_gutter(viewport)
 }
 
+/// Overlay scrollbars sit inside the gutter, so headers and results share both edges.
+pub(crate) fn ordinary_page_padding() -> crate::ui::viewport::ViewportWidthLayout {
+    crate::ui::viewport::ViewportWidthLayout(|node, width, viewport| {
+        let inset = Val::Px(ordinary_page_inset(width, viewport));
+        node.padding.left = inset;
+        node.padding.right = inset;
+    })
+}
+
 pub struct UiLayoutPlugin;
 impl Plugin for UiLayoutPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ChromeScrollInset>()
+        navigation::install(app);
+        app.register_required_components::<ui_widget::ToastContainer, OrdinarySkinScope>()
+            .add_observer(install_toast_close)
+            .init_resource::<ChromeScrollInset>()
             .init_resource::<ShellToolbarMetrics>()
-            .init_resource::<ShellMotion>()
-            .init_resource::<navigation_scrub::ShellScrub>()
             .add_message::<RequestRedraw>()
-            .add_message::<bevy::picking::pointer::PointerInput>()
             .add_observer(apply_scroll_inset_on_mount)
             .add_systems(OnEnter(GuiLifecycleState::Activated), spawn_router_host)
             .add_systems(
@@ -66,12 +70,6 @@ impl Plugin for UiLayoutPlugin {
                 (
                     layout.run_if(|roots: Query<(), With<ShellNeedsWidgets>>| !roots.is_empty()),
                     sync_ordinary_skin.after(layout),
-                    update_shell_navigation_visuals.after(layout),
-                    navigation_scrub::cancel_unhovered_pointer.before(navigation_scrub::apply),
-                    navigation_scrub::apply
-                        .after(update_shell_navigation_visuals)
-                        .run_if(|scrub: Res<navigation_scrub::ShellScrub>| scrub.is_tracking()),
-                    navigation_motion::animate_shell_transition.after(update_shell_navigation_visuals),
                     stop_hidden_shell_scrolling,
                     chrome::measure.before(update_bottom_bar_visibility),
                     update_bottom_bar_visibility.after(layout),
@@ -89,7 +87,6 @@ impl Plugin for UiLayoutPlugin {
             .add_systems(
                 PostUpdate,
                 (
-                    navigation_motion::apply_capsule_pose.in_set(bevy::ui::UiSystems::Prepare),
                     toolbar::layout_insets.in_set(bevy::ui::UiSystems::Prepare),
                     toolbar::project.in_set(bevy::ui::UiSystems::Prepare),
                     trace_first_business_layout.after(bevy::ui::UiSystems::Layout),
@@ -132,11 +129,27 @@ pub(crate) struct OrdinarySkinScope;
 #[derive(Component, Default, Clone)]
 struct ShellNeedsWidgets;
 
+fn install_toast_close(
+    event: On<Add<ui_widget::controls::toast::ToastCloseButton>>,
+    i18n: Res<crate::i18n::I18n>,
+    icons: Res<ResSvgIcons>,
+    mut commands: Commands,
+) {
+    commands
+        .entity(event.entity)
+        .insert(ui_widget::design_system::icon_button_bundle(
+            i18n.t("toast-close"),
+            icons.icons.x(),
+            ButtonKind::Ghost,
+        ));
+}
+
 fn sync_ordinary_skin(
     mut commands: Commands,
     assets: Option<Res<AssetServer>>,
     stylesheets: Option<Res<Assets<bevy_flair::prelude::StyleSheet>>>,
     theme: Option<Res<ui_widget::UiTheme>>,
+    touch: Option<Res<super::viewport::TouchControls>>,
     scopes: Query<(Entity, Option<&Styled>, Option<&ClassList>), With<OrdinarySkinScope>>,
 ) {
     let (Some(assets), Some(_), Some(theme)) = (assets, stylesheets, theme) else {
@@ -147,6 +160,9 @@ fn sync_ordinary_skin(
         if !installed {
             let mut classes = classes.cloned().unwrap_or_default();
             classes.add("ly-ordinary");
+            if touch.is_some() {
+                classes.add("ly-touch");
+            }
             commands
                 .entity(scope)
                 .insert((Styled::new(assets.load("native-ui/ordinary.css")), classes));
@@ -215,8 +231,6 @@ pub(crate) fn ordinary_theme_style(theme: &ui_widget::UiTheme) -> InlineStyle {
     };
     set_color("--ly-accent-hover", accent.mix(&contrast, 0.12));
     set_color("--ly-accent-pressed", accent.mix(&contrast, 0.24));
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    roles.set("--ly-compact-action-height", "44px");
     roles.set("--ly-page-width", format!("{ORDINARY_CONTENT_WIDTH}px"));
     roles.set("--ly-wide-gutter", format!("{ORDINARY_WIDE_GUTTER}px"));
     roles.set("--ly-compact-gutter", format!("{ORDINARY_COMPACT_GUTTER}px"));
@@ -234,13 +248,6 @@ pub(crate) struct ShellNavigationBar;
 
 #[derive(Component, Default, Clone)]
 struct ShellPlayback;
-
-/// A glass surface in the ordinary shell. The same camera is reused by Player.
-#[derive(Component, Clone, Copy)]
-pub(crate) enum ShellGlassPane {
-    Navigation,
-    Playback,
-}
 
 pub(crate) const NAVIGATION_HEIGHT: f32 = 58.0;
 const CHROME_GAP: f32 = 6.0;
@@ -277,54 +284,8 @@ fn set_scroll_bottom(end: &ShellScrollEnd, inset: &ChromeScrollInset, node: &mut
     }
 }
 
-#[cfg(test)]
-pub(crate) fn mobile_chrome_height() -> f32 {
-    MOBILE_PLAYER_HEIGHT + CHROME_GAP + NAVIGATION_HEIGHT + CHROME_BOTTOM_GAP
-}
-
 #[derive(Component, Default, Clone)]
 struct ShellSafeAreaBottom;
-
-/// 导航项标记（用于高亮当前选中）
-#[derive(Component)]
-struct NavItem {
-    slot: u8,
-}
-
-const NAV_SECTIONS: [&str; 4] = [R_HOME, R_MUSIC, R_PLAYLISTS, R_CONNECTION];
-
-/// Project the published route onto the tabs. The router transition owns motion.
-fn update_shell_navigation_visuals(
-    router: Res<PageNavigationState>,
-    motion: Res<ShellMotion>,
-    scrub: Res<navigation_scrub::ShellScrub>,
-    mut nav_items: Query<(&NavItem, &mut ClassList)>,
-    new_items: Query<(), Added<NavItem>>,
-    mut indicator: Query<&mut NavCapsulePose>,
-    mut selected: Local<Option<u8>>,
-) {
-    let current = router
-        .current()
-        .and_then(|page| navigation_motion::nav_slot(&page.route_id));
-    if !motion.moves_capsule()
-        && !scrub.is_moving()
-        && let Ok(mut pose) = indicator.single_mut()
-        && (pose.destination, pose.slot) != (current, f32::from(current.unwrap_or(0)))
-    {
-        pose.select(current);
-    }
-    if *selected == current && new_items.is_empty() {
-        return;
-    }
-    *selected = current;
-    for (item, mut classes) in &mut nav_items {
-        match (current == Some(item.slot), classes.contains("current")) {
-            (true, false) => classes.add("current"),
-            (false, true) => classes.remove("current"),
-            _ => {}
-        }
-    }
-}
 
 // A retained route has zero computed geometry while hidden. Stop the framework's
 // motion so it does not overwrite the retained page position.
@@ -379,7 +340,7 @@ fn sync_shell_safe_area(
         }
     }
     let structural_reserve = if edge_to_edge { 0.0 } else { insets.structural_bottom };
-    let nav_offset = CHROME_BOTTOM_GAP + insets.navigation_bottom.max(insets.structural_bottom) - structural_reserve;
+    let nav_offset = CHROME_BOTTOM_GAP + insets.system_edges().bottom - structural_reserve;
     let end = nav_offset + metrics.controls_height();
     for mut node in &mut chrome {
         if node.bottom != px(nav_offset) {
@@ -414,8 +375,7 @@ pub(crate) fn main_safe_area_frame(insets: SafeAreaInsets) -> impl Bundle {
 }
 
 fn main_safe_area_frame_node(insets: SafeAreaInsets) -> Node {
-    let left = insets.structural_left.max(insets.navigation_left);
-    let right = insets.structural_right.max(insets.navigation_right);
+    let edges = insets.system_edges();
     Node {
         width: Val::Percent(100.0),
         min_width: Val::ZERO,
@@ -425,8 +385,8 @@ fn main_safe_area_frame_node(insets: SafeAreaInsets) -> Node {
         flex_direction: FlexDirection::Column,
         overflow: Overflow::clip(),
         padding: UiRect {
-            left: Val::Px(left),
-            right: Val::Px(right),
+            left: Val::Px(edges.left),
+            right: Val::Px(edges.right),
             top: Val::Px(0.0),
             bottom: Val::Px(0.0),
         },
@@ -453,30 +413,6 @@ fn main_area_node() -> Node {
         overflow: Overflow::clip(),
         ..default()
     }
-}
-
-fn nav_button_builder(name: &str, route_id: &'static str, slot: u8, icon: bevy_resvg::prelude::UiSvg) -> impl Bundle {
-    let (button, hovered, tab, mut classes) = button_root(ButtonKind::Ghost);
-    classes.add("ordinary-nav-item");
-    (
-        button,
-        hovered,
-        tab,
-        classes,
-        NavItem { slot },
-        Name::new(format!("nav-{route_id}")),
-        Node::default(),
-        PageLink::push(page_location(route_id, PageArgs::new())),
-        bevy::ui_widgets::observe(navigation_scrub::start),
-        bevy::ui_widgets::observe(navigation_scrub::drag),
-        bevy::ui_widgets::observe(navigation_scrub::end),
-        bevy::ui_widgets::observe(navigation_scrub::cancel),
-        bevy::ui_widgets::observe(navigation_scrub::remember_pointer_focus),
-        children![
-            button_icon(icon),
-            (button_label(name.to_owned()), TextLayout::no_wrap())
-        ],
-    )
 }
 
 // ─── Main Layout ────────────────────────────────────────────────────────────
@@ -570,29 +506,7 @@ fn layout(
     info!("Setting up UI layout...");
     let initial_insets = *insets;
     let svgs = res_svgs.icons.clone();
-    let nav_items = (
-        Name::new("nav_items"),
-        TabGroup::default(),
-        Node {
-            width: Val::Percent(100.0),
-            max_width: Val::Px(448.0),
-            ..default()
-        },
-        children![
-            (
-                Name::new("nav-selection"),
-                NavCapsulePose::default(),
-                Node::default(),
-                bevy::picking::Pickable::IGNORE,
-                ClassList::new("ordinary-nav-selection"),
-            ),
-            nav_button_builder(&i18n.t("nav-home"), R_HOME, 0, svgs.house()),
-            nav_button_builder(&i18n.t("nav-songs"), R_MUSIC, 1, svgs.music()),
-            nav_button_builder(&i18n.t("nav-queue"), R_PLAYLISTS, 2, svgs.list_music()),
-            nav_button_builder(&i18n.t("nav-connection"), R_CONNECTION, 3, svgs.link_2()),
-        ],
-    );
-
+    let nav_items = navigation::rail(&svgs, &i18n);
     let control_bar = build_control_bar(&svgs, &i18n);
     let i18n = i18n.clone();
     let safe_area_top = (
@@ -1330,7 +1244,7 @@ mod tests {
             .get::<Children>(nav_items)
             .unwrap()
             .iter()
-            .filter(|entity| app.world().get::<super::NavItem>(*entity).is_some())
+            .filter(|entity| app.world().get::<super::navigation::NavItem>(*entity).is_some())
             .count();
         assert_eq!(buttons, 4);
     }

@@ -9,7 +9,7 @@
 // - 设备选择 (DeviceManager/LocalDevice)
 
 mod actors;
-#[cfg(test)]
+#[cfg(any(test, not(feature = "local-preview")))]
 pub(crate) use actors::EndpointClockSessionCapability;
 #[cfg(not(feature = "local-preview"))]
 pub(crate) use actors::local_device::OutputFile;

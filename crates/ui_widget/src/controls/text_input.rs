@@ -1,82 +1,64 @@
-//! 文本输入控件
-//!
-//! 基于 Bevy 0.20 `EditableText` 与 `TextInput` 的主题化包装，保留业务侧稳定语义：
-//! * `TextInputValue` — 读写输入框当前值
-//! * `TextInputContainer` — 标记输入框实体
+//! 表单和搜索共用 Bevy 编辑器。文本内容交给 EditableText，皮肤和焦点反馈交给 Flair。
 
 use bevy::{
     app::{App, Plugin, Update},
-    color::Alpha,
     ecs::{
         bundle::Bundle,
         component::Component,
-        entity::Entity,
         event::EntityEvent,
         hierarchy::{ChildOf, Children},
         observer::On,
-        query::{Added, Changed, Has, With},
+        query::{Changed, With},
         relationship::RelatedSpawner,
         spawn::{SpawnRelated, SpawnWith},
-        system::{Commands, Query, Res},
+        system::{Commands, Query},
     },
     input::{
         ButtonState,
         keyboard::{KeyCode, KeyboardInput},
     },
-    input_focus::{FocusedInput, InputFocus, tab_navigation::TabIndex},
+    input_focus::{FocusCause, FocusedInput, InputFocus, tab_navigation::TabIndex},
     picking::Pickable,
-    prelude::{Name, Text, TextColor, Visibility, default},
+    prelude::{DetectChangesMut, Entity, Name, Text, TextColor, Visibility, World, default},
     text::{
         EditableText, EditableTextFilter, FontSize, Justify, LineBreak, LineHeight, TextCursorStyle, TextEdit,
-        TextEditChange, TextFont, TextLayout,
+        TextEditChange, TextLayout,
     },
-    ui::{
-        AlignItems, BorderColor, BorderRadius, Display, FlexDirection, InteractionDisabled, JustifyContent, Node,
-        Overflow, PositionType, UiRect, Val,
-    },
-    ui_widgets::SelectAllOnFocus,
+    ui::{AlignItems, BorderRadius, Node, Overflow, PositionType, UiRect, Val},
 };
+use bevy_flair::prelude::ClassList;
 
-use crate::{
-    font_styles::ui_text_font,
-    theme::{ThemeBackgroundColor, ThemeBorderColor, ThemeTextColor, UiTheme},
-    tokens,
-};
-
+use crate::font_styles::ui_text_font;
 #[cfg(target_os = "android")]
 use bevy::ecs::schedule::IntoScheduleConfigs;
 
-const TEXT_INPUT_BORDER_WIDTH: f32 = 1.0;
-const TEXT_INPUT_LINE_HEIGHT: f32 = 1.4;
-const TEXT_INPUT_MIN_CONTENT_WIDTH: f32 = 1.0;
-
-/// 业务兼容：输入框当前值。
+/// 已提交的编辑值。程序写入此组件时也会同步到原生编辑器。
 #[derive(Component, Clone, Debug, Default)]
 pub struct TextInputValue(pub String);
 
-/// 标记输入框容器（即真实 `EditableText` 实体）。
+/// 编辑器提交了不同的文本。处理时可以读取已同步的 TextInputValue。
+/// 光标、选区、预编辑和直接赋值都不会发起表单操作。
+#[derive(EntityEvent)]
+pub struct TextInputEdited {
+    pub entity: Entity,
+}
+
+/// 同一次挂载即具备键盘导航、原生编辑和光标，无需等下一帧补组件。
 #[derive(Component, Clone, Copy, Default)]
+#[require(bevy::ui_widgets::TextInput, TabIndex(0), TextCursorStyle)]
 pub struct TextInputContainer;
 
-/// 输入框构建属性。
 #[derive(Clone)]
 pub struct TextInputProps {
     pub placeholder: String,
     pub initial_value: String,
     pub max_characters: Option<usize>,
-    pub font_size: f32,
+    /// 多行框保留三行可见内容，超出后由原生编辑器滚动。
     pub multiline: bool,
-    pub min_rows: Option<u32>,
-    pub centered: bool,
     pub filter: Option<EditableTextFilter>,
     pub masked: bool,
-    pub select_all_on_focus: bool,
-    pub focusable: bool,
     pub width: Val,
     pub min_width: Val,
-    pub padding_x: f32,
-    pub padding_y: f32,
-    pub border_radius: f32,
 }
 
 impl Default for TextInputProps {
@@ -85,347 +67,222 @@ impl Default for TextInputProps {
             placeholder: String::new(),
             initial_value: String::new(),
             max_characters: None,
-            font_size: 15.0,
             multiline: false,
-            min_rows: None,
-            centered: false,
             filter: None,
             masked: false,
-            select_all_on_focus: false,
-            focusable: true,
             width: Val::Percent(100.0),
-            min_width: Val::Auto,
-            padding_x: 12.0,
-            padding_y: 10.0,
-            border_radius: 8.0,
+            min_width: Val::ZERO,
         }
     }
 }
 
 #[derive(Component)]
-struct TextInputPlaceholderLabel {
-    owner: Entity,
-}
+struct TextInputPlaceholderLabel;
 
-#[derive(Component)]
-struct ShowPlaceholderWhenFocused;
-
-#[derive(Component, Clone, Copy, Default)]
-struct TextInputPropsMarker {
-    multiline: bool,
-}
-
-#[derive(Component, Clone)]
-struct TextInputRuntimeOptions {
-    filter: Option<EditableTextFilter>,
-    select_all_on_focus: bool,
-    focusable: bool,
-}
-
-#[derive(Bundle)]
-struct TextInputCoreBundle {
-    name: Name,
-    container: TextInputContainer,
-    props: TextInputPropsMarker,
-    runtime_options: TextInputRuntimeOptions,
-    value: TextInputValue,
-    editable_text: EditableText,
-    input_widget: bevy::ui_widgets::TextInput,
-    text_layout: TextLayout,
-    text_font: TextFont,
-    line_height: LineHeight,
-    text_color: TextColor,
-    cursor_style: TextCursorStyle,
-    node: Node,
-}
-
-/// 构建单行文本输入框。
-pub fn text_input(placeholder: &str) -> impl Bundle {
-    text_input_with_props(TextInputProps {
-        placeholder: placeholder.to_string(),
-        ..default()
-    })
-}
-
-/// 构建带初始值的单行文本输入框。
-pub fn text_input_with_value(placeholder: &str, initial_value: &str) -> impl Bundle {
-    text_input_with_props(TextInputProps {
-        placeholder: placeholder.to_string(),
-        initial_value: initial_value.to_string(),
-        ..default()
-    })
-}
-
-/// 构建多行文本域。
-pub fn textarea(placeholder: &str, min_rows: u32) -> impl Bundle {
-    text_input_with_props(TextInputProps {
-        placeholder: placeholder.to_string(),
-        multiline: true,
-        min_rows: Some(min_rows),
-        ..default()
-    })
-}
-
-/// 构建自定义文本输入框。
-pub fn text_input_with_props(props: TextInputProps) -> impl Bundle {
-    (
-        editor(props, ThemeTextColor(tokens::INPUT_PLACEHOLDER), |_| {}),
-        ThemeTextColor(tokens::INPUT_TEXT),
-        ThemeBackgroundColor(tokens::INPUT_BG),
-        ThemeBorderColor(tokens::INPUT_BORDER),
-    )
-}
-
-#[cfg(feature = "design-system")]
 pub fn dialog_input(props: TextInputProps) -> impl Bundle {
     let class = if props.multiline {
         "ly-standard-dialog-input is-multiline"
     } else {
         "ly-standard-dialog-input"
     };
-    (
-        editor(
-            TextInputProps {
-                padding_y: if props.multiline { 10.0 } else { 0.0 },
-                font_size: 14.0,
-                ..props
-            },
-            (),
-            |_| {},
-        ),
-        crate::design_system::DesignTextInput,
-        bevy_flair::prelude::ClassList::new(class),
-        ShowPlaceholderWhenFocused,
-        BorderColor::default(),
-    )
+    (ClassList::new(class), editor(props, |_| {}))
 }
 
-#[cfg(feature = "design-system")]
 pub(crate) fn search_field(props: TextInputProps, icon: bevy_resvg::prelude::UiSvg) -> impl Bundle {
     (
-        bevy_flair::prelude::ClassList::new("ly-search-field"),
-        BorderColor::default(),
-        ThemeTextColor(tokens::INPUT_TEXT),
-        editor(
-            TextInputProps {
-                padding_x: 40.0,
-                padding_y: 0.0,
-                font_size: 14.0,
-                ..props
-            },
-            ThemeTextColor(tokens::INPUT_PLACEHOLDER),
-            move |parent| {
-                parent.spawn((
-                    Name::new("SearchFieldIcon"),
-                    icon,
-                    Node::default(),
-                    bevy::prelude::TextColor::default(),
-                    bevy_flair::prelude::ClassList::new("ly-search-icon"),
-                    Pickable::IGNORE,
-                ));
-            },
-        ),
+        ClassList::new("ly-search-field"),
+        editor(props, move |parent| {
+            parent.spawn((
+                Name::new("SearchFieldIcon"),
+                icon,
+                Node::default(),
+                TextColor::default(),
+                ClassList::new("ly-search-icon"),
+                Pickable::IGNORE,
+            ));
+        }),
     )
 }
 
-#[cfg(feature = "design-system")]
 pub(crate) fn search_input(label: String, props: TextInputProps) -> impl bevy::scene::Scene {
     use bevy::{a11y::AccessibilityNode, picking::hover::Hovered, prelude::bsn};
-    use bevy_flair::prelude::ClassList;
 
     let mut accessibility = accesskit::Node::new(accesskit::Role::TextInput);
     accessibility.set_label(label);
-    let props = TextInputProps {
+    let (editor, value, filter) = editable_text(TextInputProps {
         multiline: false,
         ..props
-    };
-    let editor = editable_text(&props);
-    let value = TextInputValue(props.initial_value.clone());
-    let options = runtime_options(&props);
+    });
     bsn! {
-        bevy::ui_widgets::TextInput editor TextInputContainer value
-        TextInputPropsMarker { multiline: false } options
-        crate::design_system::DesignTextInput TextCursorStyle::default()
+        TextInputContainer editor value filter
         Node::default() Hovered::default() ClassList::new("search")
         AccessibilityNode(accessibility)
     }
 }
 
-fn runtime_options(props: &TextInputProps) -> TextInputRuntimeOptions {
-    TextInputRuntimeOptions {
-        filter: props.filter.clone(),
-        select_all_on_focus: props.select_all_on_focus,
-        focusable: props.focusable,
-    }
-}
-
-fn editable_text(props: &TextInputProps) -> EditableText {
-    EditableText {
+fn editable_text(props: TextInputProps) -> (EditableText, TextInputValue, EditableTextFilter) {
+    let editor = EditableText {
         cursor_width: 0.3,
         max_characters: props.max_characters,
-        visible_lines: props.min_rows.map(|rows| rows as f32).or(Some(1.0)),
+        visible_lines: Some(if props.multiline { 3.0 } else { 1.0 }),
         allow_newlines: props.multiline,
         mask: props.masked.then_some('•'),
         ..EditableText::new(&props.initial_value)
-    }
+    };
+    (
+        editor,
+        TextInputValue(props.initial_value),
+        props.filter.unwrap_or_default(),
+    )
 }
 
 fn editor(
-    props: TextInputProps,
-    placeholder_style: impl Bundle,
+    mut props: TextInputProps,
     adornment: impl FnOnce(&mut RelatedSpawner<ChildOf>) + Send + Sync + 'static,
 ) -> impl Bundle {
-    let min_height = text_input_min_height(&props);
-    let min_width = text_input_min_width(&props);
-    let justify = if props.centered { Justify::Center } else { Justify::Left };
-    let linebreak = if props.multiline {
-        LineBreak::WordBoundary
+    let multiline = props.multiline;
+    let linebreak = if multiline {
+        LineBreak::WordOrCharacter
     } else {
         LineBreak::NoWrap
     };
-    let placeholder = props.placeholder.clone();
-    let placeholder_font_size = props.font_size;
-    let placeholder_centered = props.centered;
-    let placeholder_padding_x = props.padding_x;
-    let placeholder_padding_y = props.padding_y;
-    let editable_text = editable_text(&props);
-
-    let core = TextInputCoreBundle {
-        name: Name::new(if props.multiline { "TextArea" } else { "TextInput" }),
-        container: TextInputContainer,
-        props: TextInputPropsMarker {
-            multiline: props.multiline,
-        },
-        runtime_options: runtime_options(&props),
-        value: TextInputValue(props.initial_value.clone()),
-        input_widget: bevy::ui_widgets::TextInput,
-        editable_text,
-        text_layout: TextLayout::new(justify, linebreak),
-        text_font: ui_text_font(FontSize::Px(props.font_size)),
-        line_height: LineHeight::RelativeToFont(TEXT_INPUT_LINE_HEIGHT),
-        text_color: TextColor::default(),
-        cursor_style: TextCursorStyle::default(),
-        node: Node {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: if props.multiline {
+    let placeholder = std::mem::take(&mut props.placeholder);
+    let empty = props.initial_value.is_empty();
+    let font = || ui_text_font(FontSize::Px(14.0));
+    let line_height = LineHeight::RelativeToFont(1.4);
+    (
+        Name::new(if multiline { "TextArea" } else { "TextInput" }),
+        TextInputContainer,
+        TextLayout::new(Justify::Left, linebreak),
+        font(),
+        line_height,
+        TextColor::default(),
+        Node {
+            align_items: if multiline {
                 AlignItems::FlexStart
             } else {
                 AlignItems::Center
             },
-            justify_content: if props.centered {
-                JustifyContent::Center
-            } else {
-                JustifyContent::FlexStart
-            },
-            padding: UiRect::axes(Val::Px(props.padding_x), Val::Px(props.padding_y)),
-            border: UiRect::all(Val::Px(TEXT_INPUT_BORDER_WIDTH)),
-            border_radius: BorderRadius::all(Val::Px(props.border_radius)),
+            padding: UiRect::horizontal(Val::Px(12.0)),
+            border_radius: BorderRadius::all(Val::Px(8.0)),
             overflow: Overflow::clip(),
             width: props.width,
-            min_width,
-            min_height,
+            min_width: props.min_width,
             ..default()
         },
-    };
-
-    (
-        core,
+        editable_text(props),
         Children::spawn(SpawnWith(move |parent: &mut RelatedSpawner<ChildOf>| {
-            let label = (
-                Name::new("TextInputPlaceholder"),
-                TextInputPlaceholderLabel {
-                    owner: parent.target_entity(),
-                },
-                Pickable::IGNORE,
-                Text::new(placeholder),
-                ui_text_font(FontSize::Px(placeholder_font_size)),
-                LineHeight::RelativeToFont(TEXT_INPUT_LINE_HEIGHT),
-                TextLayout::new(
-                    if placeholder_centered {
-                        Justify::Center
+            if !placeholder.is_empty() {
+                parent.spawn((
+                    Name::new("TextInputPlaceholder"),
+                    TextInputPlaceholderLabel,
+                    if empty {
+                        Visibility::Inherited
                     } else {
-                        Justify::Left
+                        Visibility::Hidden
                     },
-                    linebreak,
-                ),
-                placeholder_style,
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: Val::Px(placeholder_padding_x),
-                    right: Val::Px(placeholder_padding_x),
-                    top: Val::Px(placeholder_padding_y),
-                    ..default()
-                },
-            );
-            #[cfg(feature = "design-system")]
-            let label = (label, bevy_flair::prelude::ClassList::new("ly-editor-placeholder"));
-            parent.spawn(label);
+                    Pickable::IGNORE,
+                    Text::new(placeholder),
+                    font(),
+                    line_height,
+                    TextLayout::new(Justify::Left, linebreak),
+                    ClassList::new("ly-editor-placeholder"),
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(12.0),
+                        right: Val::Px(12.0),
+                        ..default()
+                    },
+                ));
+            }
             adornment(parent);
         })),
     )
 }
 
-fn text_input_min_height(props: &TextInputProps) -> Val {
-    let line_height = props.min_rows.unwrap_or(1).max(1) as f32 * TEXT_INPUT_LINE_HEIGHT;
-    let insets = (props.padding_y + TEXT_INPUT_BORDER_WIDTH) * 2.0;
-    if props.multiline && props.font_size > 0.0 {
-        Val::Em(line_height + insets / props.font_size)
-    } else {
-        Val::Px(line_height * props.font_size + insets)
-    }
-}
-
-fn text_input_min_width(props: &TextInputProps) -> Val {
-    match props.min_width {
-        Val::Auto => Val::Px(props.padding_x * 2.0 + TEXT_INPUT_BORDER_WIDTH * 2.0 + TEXT_INPUT_MIN_CONTENT_WIDTH),
-        min_width => min_width,
-    }
-}
-
-fn apply_text_input_runtime_options(
-    mut commands: Commands,
-    options: Query<(Entity, &TextInputRuntimeOptions), Added<TextInputRuntimeOptions>>,
-) {
-    for (entity, options) in &options {
-        let mut entity_commands = commands.entity(entity);
-
-        if options.focusable {
-            entity_commands.insert(TabIndex(0));
-        }
-
-        if options.select_all_on_focus {
-            entity_commands.insert(SelectAllOnFocus);
-        }
-
-        if let Some(filter) = &options.filter {
-            entity_commands.insert(filter.clone());
-        }
-    }
-}
-
 fn sync_text_input_value_from_editable(
     edit: On<TextEditChange>,
-    editable_text: Query<&EditableText, With<TextInputContainer>>,
-    mut values: Query<&mut TextInputValue, With<TextInputContainer>>,
+    mut commands: Commands,
+    mut inputs: Query<(&EditableText, &mut TextInputValue, Option<&Children>), With<TextInputContainer>>,
+    mut placeholders: Query<&mut Visibility, With<TextInputPlaceholderLabel>>,
 ) {
-    let entity = edit.event_target();
-    let Ok(editable_text) = editable_text.get(entity) else {
+    let Ok((editor, mut value, children)) = inputs.get_mut(edit.event_target()) else {
         return;
     };
-    let Ok(mut value) = values.get_mut(entity) else {
-        return;
-    };
-    let current = editable_text.value().to_string();
+    // 光标和选区移动也会产生 TextEditChange，不为相同内容分配字符串。
+    let current = editor.value();
     if value.0 != current {
-        value.0 = current;
+        current.as_ref().clone_into(&mut value.0);
+        commands.trigger(TextInputEdited {
+            entity: edit.event_target(),
+        });
     }
+    // IME 预编辑尚未提交，必须按编辑器实际显示的内容判断占位。
+    if let Some(children) = children {
+        for &child in children {
+            if let Ok(mut visibility) = placeholders.get_mut(child) {
+                visibility.set_if_neq(if editor.editor().raw_text().is_empty() {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                });
+            }
+        }
+    }
+}
+
+#[derive(Component)]
+struct ClearButton(Entity);
+
+/// Empty an editor without leaving a queued edit to restore the previous query.
+pub fn clear_text_input(world: &mut World, editor: Entity) {
+    if let Some(mut input) = world.get_mut::<EditableText>(editor)
+        && !input.pending_edits.is_empty()
+    {
+        input.pending_edits.clear();
+    }
+    if let Some(mut value) = world.get_mut::<TextInputValue>(editor)
+        && !value.0.is_empty()
+    {
+        value.0.clear();
+    }
+}
+
+/// Bind one editor and its adjacent clear action. Layout stays with the caller.
+pub fn bind_clear_button(world: &mut World, editor: Entity, button: Entity) {
+    let visible = world
+        .get::<TextInputValue>(editor)
+        .is_some_and(|value| !value.0.is_empty());
+    crate::focus::set_flex(world, button, visible, editor);
+    world.entity_mut(editor).insert(ClearButton(button));
+    world
+        .entity_mut(button)
+        .observe(move |_: On<crate::TapActivate>, mut commands: Commands| {
+            commands.queue(move |world: &mut World| {
+                clear_text_input(world, editor);
+                if world.get::<TextInputContainer>(editor).is_some()
+                    && let Some(mut focus) = world.get_resource_mut::<InputFocus>()
+                {
+                    focus.set(editor, FocusCause::Pressed);
+                }
+            });
+        });
 }
 
 fn sync_editable_from_text_input_value(
-    mut inputs: Query<(&TextInputValue, &mut EditableText), (With<TextInputContainer>, Changed<TextInputValue>)>,
+    mut inputs: Query<
+        (Entity, &TextInputValue, &mut EditableText, Option<&ClearButton>),
+        (With<TextInputContainer>, Changed<TextInputValue>),
+    >,
+    buttons: Query<&Node>,
+    mut commands: Commands,
 ) {
-    for (value, mut editable) in &mut inputs {
+    for (editor, value, mut editable, clear) in &mut inputs {
+        if let Some(&ClearButton(button)) = clear
+            && let Ok(node) = buttons.get(button)
+        {
+            crate::focus::sync_flex(&mut commands, button, node, !value.0.is_empty(), editor);
+        }
         if editable.value() == value.0 {
             continue;
         }
@@ -441,68 +298,6 @@ fn sync_editable_from_text_input_value(
     }
 }
 
-fn sync_text_input_decorations(
-    focus: Res<InputFocus>,
-    theme: Res<UiTheme>,
-    mut inputs: Query<
-        (
-            Entity,
-            &TextInputValue,
-            &mut BorderColor,
-            &mut TextCursorStyle,
-            Has<InteractionDisabled>,
-            Has<ThemeBorderColor>,
-            Has<ThemeTextColor>,
-            Has<ShowPlaceholderWhenFocused>,
-        ),
-        With<TextInputContainer>,
-    >,
-    mut placeholders: Query<(&TextInputPlaceholderLabel, &mut Visibility)>,
-) {
-    let focused = focus.get();
-    let cursor = theme.color(&tokens::INPUT_CURSOR);
-    let selection = cursor.with_alpha(0.28);
-    let unfocused_selection = cursor.with_alpha(0.14);
-
-    for (entity, _, mut border, mut cursor_style, disabled, theme_border, theme_text, _) in &mut inputs {
-        let is_focused = !disabled && focused == Some(entity);
-        let border_token = if is_focused {
-            tokens::INPUT_BORDER_FOCUS
-        } else {
-            tokens::INPUT_BORDER
-        };
-        let desired_border = BorderColor::all(theme.color(&border_token));
-        if theme_border && *border != desired_border {
-            *border = desired_border;
-        }
-        let desired_cursor = TextCursorStyle {
-            color: cursor,
-            selection_color: selection,
-            unfocused_selection_color: unfocused_selection,
-            ..*cursor_style
-        };
-        if theme_text && *cursor_style != desired_cursor {
-            *cursor_style = desired_cursor;
-        }
-    }
-
-    // Each placeholder already names its owner; avoid scanning all placeholders for every input.
-    for (placeholder, mut visibility) in &mut placeholders {
-        let Ok((entity, value, _, _, disabled, _, _, show_when_focused)) = inputs.get(placeholder.owner) else {
-            continue;
-        };
-        let is_focused = !disabled && focused == Some(entity);
-        let desired = if value.0.is_empty() && (!is_focused || show_when_focused) {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-        if *visibility != desired {
-            *visibility = desired;
-        }
-    }
-}
-
 fn should_consume_enter(key_code: KeyCode, state: ButtonState, multiline: bool, composing: bool) -> bool {
     state == ButtonState::Pressed
         && matches!(key_code, KeyCode::Enter | KeyCode::NumpadEnter)
@@ -512,16 +307,16 @@ fn should_consume_enter(key_code: KeyCode, state: ButtonState, multiline: bool, 
 
 fn consume_single_line_enter(
     mut ev: On<FocusedInput<KeyboardInput>>,
-    inputs: Query<(&TextInputPropsMarker, &EditableText), With<TextInputContainer>>,
+    inputs: Query<&EditableText, With<TextInputContainer>>,
 ) {
-    let Ok((props, editable)) = inputs.get(ev.focused_entity) else {
+    let Ok(editable) = inputs.get(ev.focused_entity) else {
         return;
     };
 
     if should_consume_enter(
         ev.input.key_code,
         ev.input.state,
-        props.multiline,
+        editable.allow_newlines,
         editable.is_composing(),
     ) {
         ev.propagate(false);
@@ -539,14 +334,7 @@ impl Plugin for ThemeTextInputPlugin {
     fn build(&self, app: &mut App) {
         app.add_observer(sync_text_input_value_from_editable)
             .add_observer(consume_single_line_enter)
-            .add_systems(
-                Update,
-                (
-                    apply_text_input_runtime_options,
-                    sync_editable_from_text_input_value,
-                    sync_text_input_decorations,
-                ),
-            );
+            .add_systems(Update, sync_editable_from_text_input_value);
 
         #[cfg(target_os = "android")]
         {
@@ -570,107 +358,76 @@ mod tests {
     use bevy::{
         asset::AssetPlugin,
         input::keyboard::Key,
+        input_focus::InputFocus,
         prelude::{App, Entity, MinimalPlugins, Window},
         text::TextPlugin,
     };
 
     use super::*;
 
-    #[derive(bevy::prelude::Resource, Default, Debug, PartialEq)]
-    struct DecorationChanges {
-        borders: usize,
-        cursors: usize,
-        placeholders: usize,
-    }
-
-    fn observe_decoration_changes(
-        borders: Query<bevy::prelude::Ref<BorderColor>, With<TextInputContainer>>,
-        cursors: Query<bevy::prelude::Ref<TextCursorStyle>, With<TextInputContainer>>,
-        placeholders: Query<bevy::prelude::Ref<Visibility>, With<TextInputPlaceholderLabel>>,
-        mut changes: bevy::prelude::ResMut<DecorationChanges>,
-    ) {
-        use bevy::prelude::DetectChanges;
-        changes.borders += borders.iter().filter(|value| value.is_changed()).count();
-        changes.cursors += cursors.iter().filter(|value| value.is_changed()).count();
-        changes.placeholders += placeholders.iter().filter(|value| value.is_changed()).count();
-    }
-
-    // T2: the real constructor and scheduled producer feed an independent Changed consumer.
-    // A pure value helper cannot detect redundant ECS writes or missed new owners.
-    fn decoration_test_app() -> App {
-        let mut app = App::new();
-        app.init_resource::<InputFocus>()
-            .init_resource::<UiTheme>()
-            .init_resource::<DecorationChanges>()
-            .add_systems(Update, sync_text_input_decorations)
-            .add_systems(bevy::prelude::PostUpdate, observe_decoration_changes);
-        app
-    }
-
     #[test]
-    fn text_input_equal_frames_do_not_dirty_decorations() {
-        let mut app = decoration_test_app();
-        app.world_mut().spawn(text_input_with_props(TextInputProps::default()));
-        app.update();
-        *app.world_mut().resource_mut::<DecorationChanges>() = DecorationChanges::default();
-
-        app.update();
-        app.update();
-
-        assert_eq!(
-            *app.world().resource::<DecorationChanges>(),
-            DecorationChanges::default()
-        );
-    }
-
-    #[test]
-    fn text_input_decorations_follow_current_focus_value_theme_and_new_mounts() {
-        let mut app = decoration_test_app();
+    fn placeholder_tracks_the_editor_including_ime_preedit_and_programmatic_clear() {
+        let (mut app, window, _) = text_input_enter_test_app(false);
         let input = app
             .world_mut()
-            .spawn(text_input_with_props(TextInputProps::default()))
+            .spawn((
+                ChildOf(window),
+                dialog_input(TextInputProps {
+                    placeholder: "名称".into(),
+                    ..default()
+                }),
+            ))
             .id();
+        #[derive(Component, Default)]
+        struct Edits(Vec<String>);
+        app.world_mut().entity_mut(input).insert(Edits::default()).observe(
+            |ev: On<TextInputEdited>, mut changes: Query<(&TextInputValue, &mut Edits)>| {
+                let (value, mut edits) = changes.get_mut(ev.entity).unwrap();
+                edits.0.push(value.0.clone());
+            },
+        );
+        let clear = app.world_mut().spawn((ChildOf(window), Node::default())).id();
+        bind_clear_button(app.world_mut(), input, clear);
+        let clear_hidden = |app: &App| {
+            app.world()
+                .get::<bevy::input_focus::tab_navigation::TabNavigationDisabled>(clear)
+                .unwrap()
+                .0
+        };
         let placeholder = app.world().get::<Children>(input).unwrap()[0];
-        app.update();
-        assert_eq!(app.world().get::<Visibility>(placeholder), Some(&Visibility::Inherited));
+        let visibility = |app: &App| *app.world().get::<Visibility>(placeholder).unwrap();
+        assert_eq!(visibility(&app), Visibility::Inherited);
 
-        app.world_mut().insert_resource(InputFocus::from_entity(input));
-        app.update();
-        let theme = app.world().resource::<UiTheme>();
-        assert_eq!(
-            app.world().get::<BorderColor>(input),
-            Some(&BorderColor::all(theme.color(&tokens::INPUT_BORDER_FOCUS)))
-        );
-        assert_eq!(app.world().get::<Visibility>(placeholder), Some(&Visibility::Hidden));
-
-        app.world_mut().entity_mut(input).insert(InteractionDisabled);
-        app.update();
-        let theme = app.world().resource::<UiTheme>();
-        assert_eq!(
-            app.world().get::<BorderColor>(input),
-            Some(&BorderColor::all(theme.color(&tokens::INPUT_BORDER)))
-        );
-        assert_eq!(app.world().get::<Visibility>(placeholder), Some(&Visibility::Inherited));
-
-        app.world_mut().get_mut::<TextInputValue>(input).unwrap().0 = "value".into();
         app.world_mut()
-            .insert_resource(UiTheme::from_id(crate::theme::ThemeId::DarkFlat));
+            .get_mut::<EditableText>(input)
+            .unwrap()
+            .queue_edit(TextEdit::ImeSetCompose {
+                value: "拼".into(),
+                cursor: None,
+            });
         app.update();
-        assert_eq!(app.world().get::<Visibility>(placeholder), Some(&Visibility::Hidden));
-        let cursor = app.world().resource::<UiTheme>().color(&tokens::INPUT_CURSOR);
-        assert_eq!(app.world().get::<TextCursorStyle>(input).unwrap().color, cursor);
+        assert_eq!(visibility(&app), Visibility::Hidden);
+        assert!(app.world().get::<TextInputValue>(input).unwrap().0.is_empty());
+        assert!(clear_hidden(&app));
 
-        let new_input = app
-            .world_mut()
-            .spawn(text_input_with_props(TextInputProps::default()))
-            .id();
-        let new_placeholder = app.world().get::<Children>(new_input).unwrap()[0];
+        app.world_mut()
+            .get_mut::<EditableText>(input)
+            .unwrap()
+            .queue_edit(TextEdit::ImeCommit { value: "拼音".into() });
         app.update();
-        assert_eq!(
-            app.world().get::<Visibility>(new_placeholder),
-            Some(&Visibility::Inherited)
-        );
-        assert_eq!(app.world().get::<TextCursorStyle>(new_input).unwrap().color, cursor);
+        assert_eq!(app.world().get::<TextInputValue>(input).unwrap().0, "拼音");
+        app.world_mut()
+            .get_mut::<EditableText>(input)
+            .unwrap()
+            .queue_edit(TextEdit::TextStart(false));
+        app.update();
+        assert!(!clear_hidden(&app));
+        app.world_mut().trigger(crate::TapActivate { entity: clear });
+        app.update();
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(input));
+        assert!(clear_hidden(&app));
+        assert_eq!(visibility(&app), Visibility::Inherited);
+        assert_eq!(app.world().get::<Edits>(input).unwrap().0, ["拼音"]);
     }
 
     #[test]
@@ -731,7 +488,6 @@ mod tests {
                 bevy::input_focus::InputFocusPlugin,
                 bevy::input_focus::InputDispatchPlugin,
             ))
-            .insert_resource(UiTheme::default())
             .add_plugins(ThemeTextInputPlugin)
             .init_resource::<PropagatedInputCount>();
 
@@ -744,8 +500,10 @@ mod tests {
             .world_mut()
             .spawn((
                 TextInputContainer,
-                TextInputPropsMarker { multiline },
-                EditableText::new(""),
+                EditableText {
+                    allow_newlines: multiline,
+                    ..EditableText::new("")
+                },
             ))
             .id();
         app.world_mut().entity_mut(window).add_child(input);
@@ -823,8 +581,6 @@ mod tests {
         assert!(editable.editor().raw_text().is_empty());
     }
 
-    // The workspace frontend enables design-system; isolated ui_widget runs
-    // use --features design-system to cover the DS constructor as well.
     // Use the actual keyboard/IME handlers to exercise the TextInput marker.
     #[test]
     fn constructed_text_input_accepts_keyboard_and_chinese_ime() {
@@ -840,7 +596,6 @@ mod tests {
         ))
         .add_message::<bevy::window::Ime>()
         .add_message::<bevy::picking::events::PointerRelease>()
-        .init_resource::<UiTheme>()
         .init_resource::<bevy::ui::UiScale>()
         .init_resource::<bevy::picking::events::PointerState>()
         .add_plugins((bevy::ui_widgets::TextInputPlugin, ThemeTextInputPlugin));
@@ -848,9 +603,14 @@ mod tests {
             .world_mut()
             .spawn((Window::default(), bevy::window::PrimaryWindow))
             .id();
-        let input = app.world_mut().spawn(text_input("Search")).id();
+        let input = app
+            .world_mut()
+            .spawn(dialog_input(TextInputProps {
+                placeholder: "Search".into(),
+                ..default()
+            }))
+            .id();
         let inputs = [input].into_iter();
-        #[cfg(feature = "design-system")]
         let inputs = {
             use bevy::scene::WorldSceneExt;
             let search = app

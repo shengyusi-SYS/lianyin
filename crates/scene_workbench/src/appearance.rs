@@ -9,7 +9,6 @@ struct File {
     wave_speed: f32,
     cover_transition_seconds: f32,
     environment_transition_seconds: f32,
-    motion_fade_seconds: f32,
 }
 pub(crate) fn load() -> Result<Appearance> {
     let bytes = fs::read(
@@ -29,7 +28,6 @@ pub(crate) fn load() -> Result<Appearance> {
             f.wave_speed,
             f.cover_transition_seconds,
             f.environment_transition_seconds,
-            f.motion_fade_seconds
         ]
         .iter()
         .all(|v| v.is_finite() && *v > 0.0),
@@ -41,6 +39,5 @@ pub(crate) fn load() -> Result<Appearance> {
         wave_speed: f.wave_speed,
         cover_transition_seconds: f.cover_transition_seconds,
         environment_transition_seconds: f.environment_transition_seconds,
-        motion_fade_seconds: f.motion_fade_seconds,
     })
 }

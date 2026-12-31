@@ -135,7 +135,7 @@ pub(super) fn sync_controls(world: &mut World, owner: Entity, busy: bool) {
         .filter_map(|(id, ctrl)| (ctrl.0 == owner).then_some(id))
         .collect();
     for id in controls {
-        presentation::set_disabled(world, id, busy);
+        ds::set_disabled(world, id, busy);
     }
 }
 

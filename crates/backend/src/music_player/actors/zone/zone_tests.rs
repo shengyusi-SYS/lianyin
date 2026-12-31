@@ -1,18 +1,11 @@
 use std::sync::atomic::AtomicBool;
-use std::{
-    collections::{HashMap, HashSet},
-    ffi::OsString,
-    fs,
-    path::Path,
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::HashMap, ffi::OsString, fs, path::Path, sync::Arc, time::Instant};
 
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use uuid::Uuid;
 
-use super::{Zone, ZoneState, output_route};
+use super::{Zone, ZoneState};
 use crate::music_player::types::{
     DefaultDeviceProjectionSnapshot, DeviceEligibilityResult, DeviceLostReason, DeviceManagerMessage, DeviceUser,
     LoadSource, LocalDeviceMessage, PlaybackLoopMode, PlaybackOrderMode, PlaybackPosition, PlaybackState,
@@ -280,6 +273,7 @@ impl Actor for StubDeviceManagerActor {
                             device_id,
                             exclusion_reason,
                             runtime_binding_identity,
+                            ..Default::default()
                         }
                     })
                     .collect();
@@ -378,8 +372,7 @@ async fn build_zone_state(active_device_ids: &[&str]) -> (ZoneState, UnboundedRe
             precise_admission_cleanup: Vec::new(),
             precise_member_admissions: HashMap::new(),
             precise_playback_admission: None,
-            pending_output_route_play: None,
-            pending_output_route_add: Default::default(),
+            output_routes: Default::default(),
             consumed_output_route_failures: Vec::new(),
             consumed_output_route_delivery_epochs: std::collections::VecDeque::new(),
             music_list: None,
@@ -409,6 +402,7 @@ async fn build_zone_state(active_device_ids: &[&str]) -> (ZoneState, UnboundedRe
             playback_order_mode: PlaybackOrderMode::Sequential,
             volume: 1.0,
             output_levels: Default::default(),
+            output_channels: Default::default(),
             playback_loop: super::state::PlaybackLoopTask::test_active(),
             is_transitioning: false,
             last_save_time: Instant::now(),
@@ -447,8 +441,6 @@ async fn build_zone_state(active_device_ids: &[&str]) -> (ZoneState, UnboundedRe
             accepted_order_projection: None,
             producer_stop_flag: Arc::new(AtomicBool::new(false)),
             producer_push_gate: Arc::new(AtomicBool::new(false)),
-            device_recovery_state: HashMap::new(),
-            pending_offline_devices: HashSet::new(),
             producer_handle: None,
             audio_inputs: Default::default(),
         },
@@ -458,19 +450,48 @@ async fn build_zone_state(active_device_ids: &[&str]) -> (ZoneState, UnboundedRe
 }
 
 #[tokio::test]
+async fn output_route_ux_late_click_does_not_supersede_current_resume() {
+    let (mut state, _rx, _) = build_zone_state(&["phone"]).await;
+    let (manager, _events) = spawn_stub_device_manager(None).await;
+    state.device_manager = Some(manager);
+    state
+        .output_routes
+        .headphones_disconnected
+        .insert("phone".into(), Some(4));
+    let (tx, mut rx) = unbounded_channel();
+    let (owner, join) = Actor::spawn(None, ZoneMessageCaptureActor, tx).await.unwrap();
+    state.myself = owner.clone();
+    let mut submit = |version| {
+        let (reply, result) = ractor::concurrency::oneshot();
+        let message = ZoneMessage::ResumeZoneOutput {
+            device_id: "phone".into(),
+            observed_version: Some(version),
+            reply: reply.into(),
+        };
+        assert!(Zone::begin_output_route_play(&mut state, message).is_none());
+        result
+    };
+    let current = submit(4);
+    let mut old = submit(3);
+    assert!(matches!(old.try_recv(), Ok(Ok(false))));
+    // The stub drops the query. The accepted request still receives its own
+    // outcome, rather than a cancellation from the second, stale click.
+    let completed = rx.recv().await.unwrap();
+    assert!(Zone::begin_output_route_play(&mut state, completed).is_none());
+    assert!(matches!(current.await, Ok(Ok(false))));
+    owner.stop(None);
+    join.await.unwrap();
+}
+
+#[tokio::test]
 async fn output_route_ux_stop_rejects_late_play_release_without_restarting() {
     let (mut state, _rx, _) = build_zone_state(&[]).await;
     state.transport_preference = ZoneTransportPreference::Raw;
-    let operation_id = Uuid::now_v7();
-    state.pending_output_route_play = Some(output_route::PendingOutputRoutePlay {
-        operation_id,
-        authority: None,
-        cancellation: tokio_util::sync::CancellationToken::new(),
-    });
+    let (operation_id, cancellation) = state.output_routes.begin(&ZoneMessage::Play);
     <Zone as Actor>::handle(&Zone, state.myself.clone(), ZoneMessage::Stop, &mut state)
         .await
         .expect("actual Stop consumer");
-    assert!(state.pending_output_route_play.is_none());
+    assert!(cancellation.is_cancelled());
     let intent = state.playback_intent;
     let (reply, response) = ractor::concurrency::oneshot();
     <Zone as Actor>::handle(
@@ -515,7 +536,10 @@ async fn output_route_ux_local_noisy_preserves_stable_stopped_quiet_guard() {
             &Zone,
             owner.clone(),
             ZoneMessage::DevicesUpdated {
-                removed: vec![(DEFAULT_DEVICE_ID.into(), DeviceLostReason::HeadphonesDisconnected)],
+                removed: vec![(
+                    DEFAULT_DEVICE_ID.into(),
+                    DeviceLostReason::HeadphonesDisconnected { version: Some(4) },
+                )],
                 added: Vec::new(),
                 control_authority_revision: 0,
             },
@@ -523,6 +547,16 @@ async fn output_route_ux_local_noisy_preserves_stable_stopped_quiet_guard() {
         )
         .await
         .unwrap();
+        let snapshot = Zone::build_zone_sync_snapshot(&state);
+        assert!(
+            snapshot
+                .excluded_devices
+                .iter()
+                .any(|device| device.device_id == DEFAULT_DEVICE_ID
+                    && device.resume_version == Some(4)
+                    && device.feedback
+                        == Some(lianyin_share::structs::player_state::OutputFeedback::HeadphonesDisconnected))
+        );
         // A Stop already queued behind the NOISY fact is accepted before any
         // message produced by that fact, just as in the real actor mailbox.
         <Zone as Actor>::handle(&Zone, owner.clone(), ZoneMessage::Stop, &mut state)
@@ -1120,10 +1154,10 @@ async fn get_current_music_id_uses_current_entry_order() {
 async fn runtime_route_exclusion_is_cleared_when_default_route_is_readded() {
     let (mut state, _rx, _) = build_zone_state(&[]).await;
     state.device_ids = vec![DEFAULT_DEVICE_ID.to_string()];
-    state.excluded_devices = vec![ExcludedDeviceInfo {
-        device_id: DEFAULT_DEVICE_ID.to_string(),
-        reason: ExclusionReason::RuntimeRouteChanged,
-    }];
+    state.excluded_devices = vec![ExcludedDeviceInfo::new(
+        DEFAULT_DEVICE_ID.to_string(),
+        ExclusionReason::RuntimeRouteChanged,
+    )];
 
     Zone::update_excluded_devices_from_runtime(
         &mut state,
@@ -1148,10 +1182,10 @@ async fn non_default_current_zone_can_reactivate_default_device_before_playback(
         duration_ms: 1_000,
         ..Default::default()
     });
-    state.excluded_devices = vec![ExcludedDeviceInfo {
-        device_id: DEFAULT_DEVICE_ID.to_string(),
-        reason: ExclusionReason::RuntimeRouteChanged,
-    }];
+    state.excluded_devices = vec![ExcludedDeviceInfo::new(
+        DEFAULT_DEVICE_ID.to_string(),
+        ExclusionReason::RuntimeRouteChanged,
+    )];
 
     Zone::update_excluded_devices_from_runtime(&mut state, &[], &[DEFAULT_DEVICE_ID.to_string()], None);
     let activated = Zone::ensure_active_devices(&mut state).await;
@@ -1200,10 +1234,10 @@ async fn refresh_sync_snapshot_preserves_replayed_truth_before_devices_attach() 
     state.transport_preference = ZoneTransportPreference::Pcm;
     state.active_devices.clear();
     state.participants = vec!["device-a".to_string()];
-    state.excluded_devices = vec![ExcludedDeviceInfo {
-        device_id: "device-b".to_string(),
-        reason: ExclusionReason::LeaseExpired,
-    }];
+    state.excluded_devices = vec![ExcludedDeviceInfo::new(
+        "device-b".to_string(),
+        ExclusionReason::LeaseExpired,
+    )];
 
     Zone::refresh_sync_snapshot_from_device_manager(&mut state).await;
 
@@ -1265,6 +1299,7 @@ async fn zone_shared_control_observation_tracks_member_permissions_and_exit() {
     let mut config = ZoneConfig {
         mixing: Default::default(),
         output_levels: Default::default(),
+        output_channels: Default::default(),
         output_device_names: Default::default(),
         id: state.zone_id.clone(),
         name: "Shared test".into(),
@@ -1433,6 +1468,7 @@ async fn zone_shared_control_observation_keeps_playing_and_browsing_queue_versio
     db.save_zone_config(ZoneConfig {
         mixing: Default::default(),
         output_levels: Default::default(),
+        output_channels: Default::default(),
         output_device_names: Default::default(),
         id: state.zone_id.clone(),
         name: "Shared queues".into(),

@@ -1,60 +1,4 @@
 #[test]
-fn agent_device_login_accepts_start_wait_and_cancel() {
-    use clap::Parser;
-    for args in [
-        vec!["lianyinctl", "--json", "account", "login", "start"],
-        vec![
-            "lianyinctl",
-            "--json",
-            "account",
-            "login",
-            "wait",
-            "--attempt-id",
-            "attempt-a",
-        ],
-        vec![
-            "lianyinctl",
-            "--json",
-            "account",
-            "login",
-            "cancel",
-            "--attempt-id",
-            "attempt-a",
-        ],
-        vec!["lianyinctl", "account", "login"],
-    ] {
-        assert!(super::Cli::try_parse_from(&args).is_ok(), "{args:?}");
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn agent_login_wait_reuses_poll_until_completion() {
-    use std::{cell::RefCell, rc::Rc};
-    let polls = Rc::new(RefCell::new(0));
-    let count = Rc::clone(&polls);
-    let send = move |_request_id: String, command: super::CliCommand| {
-        assert!(
-            matches!(command, super::CliCommand::Commercial(super::CommercialCommand::LoginPoll { ref attempt_id }) if attempt_id == "attempt-a")
-        );
-        let mut calls = count.borrow_mut();
-        *calls += 1;
-        let data = if *calls == 1 {
-            super::json!({"status":"pending", "poll_interval_seconds": 2})
-        } else {
-            super::json!({"status":"complete", "authorization": {
-                "session":"signed_in", "access":"local_only", "tier":"none", "trial_expires_at":null,
-                "current_device_enabled":false, "device_quota":null, "online_required_for_account_actions":true,
-                "has_local_account_scope":true, "primary_action":"none"
-            }})
-        };
-        std::future::ready(super::CliResponse::success("poll", data))
-    };
-    let response = super::wait_commercial_login("request".into(), "attempt-a".into(), 0, None, None, false, send).await;
-    assert!(response.ok, "{:?}", response.error);
-    assert_eq!(response.data.unwrap()["session"], "signed_in");
-    assert_eq!(*polls.borrow(), 2);
-}
-#[test]
 fn cli_ux_common_management_commands_accept_interactive_selection() {
     use super::args::Cli;
     use clap::Parser;
@@ -432,8 +376,6 @@ fn runtime_settings_cli_accepts_explicit_changes() {
     assert!(Cli::try_parse_from(["lianyinctl", "settings", "set-update-policy"]).is_err());
 }
 
-use std::{cell::RefCell, rc::Rc};
-
 use super::*;
 use lianyin_local_ipc::contract::{LibraryCommand, SetupCommand};
 
@@ -571,21 +513,6 @@ fn license_cli_accepts_explicit_version_and_offline_terms() {
     Cli::try_parse_from(["lianyinctl", "setup", "terms", "--language", "zh-cn"])
         .expect("offline Chinese terms command");
     Cli::try_parse_from(["lianyinctl", "setup", "terms", "--language", "en"]).expect("offline English terms command");
-}
-
-struct FailingWriter {
-    write_attempted: bool,
-}
-
-impl Write for FailingWriter {
-    fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
-        self.write_attempted = true;
-        Err(std::io::Error::other("synthetic stderr failure"))
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 #[test]
@@ -839,6 +766,20 @@ fn cli_output_auto_approval_uses_existing_global_setting() {
 }
 
 #[test]
+fn cli_zone_channels_sends_one_named_batch_and_distinguishes_silent_from_auto() {
+    let batch = r#"{"desk":{"1":["R","L","L"],"2":["FC"]},"remote:peer:left":{},"phone":null}"#;
+    let args = Cli::try_parse_from(["lianyinctl", "zone", "set-channels", "客厅", batch]).unwrap();
+    let cmd = to_contract(args.group, preferences::Locale::English, false).unwrap();
+    assert!(cmd.is_mutation());
+    assert_eq!(
+        serde_json::to_value(cmd).unwrap(),
+        json!({"zone":{"set_channels":{"zone":"客厅","changes":{
+            "desk":{"1":["L","R"],"2":["FC"]},"remote:peer:left":{},"phone":null
+        }}}})
+    );
+}
+
+#[test]
 fn cli_zone_selection_maps_all_preferences_to_the_named_zone() {
     for preference in ["host-local-first", "quality-first"] {
         let args = Cli::try_parse_from(["lianyinctl", "zone", "set-source", "客厅", preference]).unwrap();
@@ -1065,10 +1006,10 @@ fn json_parser_failure_uses_invalid_argument_envelope() {
 }
 
 #[test]
-fn parse_commercial_status_login_verify_activate_and_logout() {
+fn parse_commercial_status_verify_activate_and_logout() {
+    assert!(Cli::try_parse_from(["lianyinctl", "account", "login"]).is_err());
     let cases = [
         ("status", CommercialCommand::Status),
-        ("login", CommercialCommand::LoginStart),
         ("verify", CommercialCommand::Verify),
         ("activate-device", CommercialCommand::ActivateDevice),
         ("logout", CommercialCommand::Logout),
@@ -1110,219 +1051,4 @@ fn mutation_timeout_maps_to_indeterminate_without_retry() {
         response.error.expect("transport error").code,
         CliErrorCode::Indeterminate
     );
-}
-
-#[test]
-fn commercial_login_instructions_expose_only_public_start_values() {
-    let start = CommercialDeviceLoginStart {
-        attempt_id: "private-routing-id".to_string(),
-        user_code: "ABCD-EFGH".to_string(),
-        verification_uri: "https://example.test/activate".to_string(),
-        verification_uri_complete: Some("https://example.test/activate?user_code=ABCD-EFGH".to_string()),
-        expires_at: 1_800_000_000,
-        poll_interval_seconds: 5,
-    };
-
-    let output = commercial_login_instructions(&start, &output::Context::default()).join("\n");
-    assert!(output.contains(&start.user_code));
-    assert!(output.contains(&start.verification_uri));
-    assert!(!output.contains(&start.attempt_id));
-    assert!(!output.to_ascii_lowercase().contains("token"));
-    assert!(!output.contains("device_code"));
-}
-
-#[test]
-fn commercial_login_prelude_keeps_start_after_optional_reminder() {
-    fn status(session: &str, access: &str, has_local_account_scope: bool) -> CliResponse {
-        CliResponse::success(
-            "status-request",
-            json!({
-                "session": session,
-                "access": access,
-                "tier": "none",
-                "trial_expires_at": null,
-                "current_device_enabled": false,
-                "device_quota": null,
-                "online_required_for_account_actions": true,
-                "has_local_account_scope": has_local_account_scope,
-                "primary_action": "sign_in"
-            }),
-        )
-    }
-
-    let reminder = Some(
-        "If you switch accounts, the old account's authorization will be overwritten, and its device slot will not be released.",
-    );
-    for access in ["active", "local_only"] {
-        let prelude = commercial_login_prelude(&status("signed_out", access, true));
-        assert_eq!(prelude.reminder, reminder);
-        assert_eq!(prelude.command, CommercialCommand::LoginStart);
-    }
-
-    let cases = [
-        status("signed_out", "local_only", false),
-        status("signed_in", "active", true),
-        CliResponse::failure(
-            "status-request",
-            CliError::new(CliErrorCode::Unavailable, "status unavailable"),
-        ),
-        CliResponse {
-            schema_version: lianyin_local_ipc::contract::CLI_SCHEMA_VERSION,
-            request_id: "status-request".to_string(),
-            ok: true,
-            data: None,
-            error: None,
-        },
-        CliResponse::success("status-request", serde_json::Value::Null),
-        CliResponse::success("status-request", json!({"invalid": true})),
-    ];
-    for response in cases {
-        let prelude = commercial_login_prelude(&response);
-        assert_eq!(prelude.reminder, None);
-        assert_eq!(prelude.command, CommercialCommand::LoginStart);
-    }
-}
-
-#[tokio::test]
-async fn commercial_login_start_orchestration_orders_status_reminder_and_login_start() {
-    #[derive(Debug, PartialEq, Eq)]
-    enum Event {
-        Status,
-        Reminder(String),
-        LoginStart,
-    }
-
-    fn status(has_local_account_scope: bool) -> CliResponse {
-        CliResponse::success(
-            "status-response",
-            json!({
-                "session": "signed_out",
-                "access": "local_only",
-                "tier": "none",
-                "trial_expires_at": null,
-                "current_device_enabled": false,
-                "device_quota": null,
-                "online_required_for_account_actions": true,
-                "has_local_account_scope": has_local_account_scope,
-                "primary_action": "sign_in"
-            }),
-        )
-    }
-
-    async fn run_case(
-        status_response: CliResponse,
-        expected_session: Option<CommercialSessionView>,
-        expected: Vec<Event>,
-        fail_reminder_write: bool,
-    ) {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let sender_events = Rc::clone(&events);
-        let mut status_response = Some(status_response);
-        let sender = move |_request_id: String, command: CliCommand| {
-            let response = match command {
-                CliCommand::Commercial(CommercialCommand::Status) => {
-                    sender_events.borrow_mut().push(Event::Status);
-                    status_response.take().expect("status requested once")
-                }
-                CliCommand::Commercial(CommercialCommand::LoginStart) => {
-                    sender_events.borrow_mut().push(Event::LoginStart);
-                    CliResponse::success("login-request", json!({ "started": true }))
-                }
-                command => panic!("unexpected command: {command:?}"),
-            };
-            std::future::ready(response)
-        };
-        let reminder_events = Rc::clone(&events);
-        let reminder_sink = move |reminder: Option<&str>| {
-            if let Some(reminder) = reminder {
-                reminder_events.borrow_mut().push(Event::Reminder(reminder.to_string()));
-                if fail_reminder_write {
-                    let mut writer = FailingWriter { write_attempted: false };
-                    write_commercial_login_reminder(&mut writer, Some(reminder));
-                    assert!(writer.write_attempted);
-                }
-            }
-        };
-
-        let (baseline_session, started) =
-            start_commercial_login("login-request".to_string(), sender, reminder_sink).await;
-
-        assert_eq!(baseline_session, expected_session);
-        assert!(started.ok);
-        assert_eq!(*events.borrow(), expected);
-    }
-
-    let reminder = "If you switch accounts, the old account's authorization will be overwritten, and its device slot will not be released.";
-    run_case(
-        status(true),
-        Some(CommercialSessionView::SignedOut),
-        vec![Event::Status, Event::Reminder(reminder.to_string()), Event::LoginStart],
-        false,
-    )
-    .await;
-    run_case(
-        status(false),
-        Some(CommercialSessionView::SignedOut),
-        vec![Event::Status, Event::LoginStart],
-        false,
-    )
-    .await;
-    run_case(
-        CliResponse::failure(
-            "status-response",
-            CliError::new(CliErrorCode::Unavailable, "status unavailable"),
-        ),
-        None,
-        vec![Event::Status, Event::LoginStart],
-        false,
-    )
-    .await;
-    run_case(
-        CliResponse::success("status-response", json!({ "invalid": true })),
-        None,
-        vec![Event::Status, Event::LoginStart],
-        false,
-    )
-    .await;
-    run_case(
-        status(true),
-        Some(CommercialSessionView::SignedOut),
-        vec![Event::Status, Event::Reminder(reminder.to_string()), Event::LoginStart],
-        true,
-    )
-    .await;
-}
-
-#[test]
-fn commercial_login_reminder_write_failure_is_non_blocking() {
-    let mut writer = FailingWriter { write_attempted: false };
-
-    write_commercial_login_reminder(&mut writer, Some(COMMERCIAL_ACCOUNT_SWITCH_REMINDER_EN));
-
-    assert!(writer.write_attempted);
-}
-
-#[test]
-fn indeterminate_commercial_poll_accepts_only_signed_in_status_recovery() {
-    fn status(session: &str) -> CliResponse {
-        CliResponse::success(
-            "status-request",
-            json!({
-                "session": session,
-                "access": "local_only",
-                "tier": "none",
-                "trial_expires_at": null,
-                "current_device_enabled": false,
-                "device_quota": null,
-                "online_required_for_account_actions": false,
-                "has_local_account_scope": false,
-                "primary_action": "sign_in"
-            }),
-        )
-    }
-
-    assert!(recovered_login_data(Some(CommercialSessionView::SignedOut), status("signed_in")).is_some());
-    assert!(recovered_login_data(Some(CommercialSessionView::SignedOut), status("signed_out")).is_none());
-    assert!(recovered_login_data(Some(CommercialSessionView::SignedIn), status("signed_in")).is_none());
-    assert!(recovered_login_data(None, status("signed_in")).is_none());
 }

@@ -438,6 +438,7 @@ impl Plugin for FrontendRouterPlugin {
                     initialize_pages,
                     navigation::sync_page_navigation,
                     navigation::normalize_legacy_page_location,
+                    push_pending_home_route.run_if(in_state(GuiLifecycleState::Activated)),
                     request_redraw_on_navigation,
                 )
                     .chain()
@@ -445,10 +446,6 @@ impl Plugin for FrontendRouterPlugin {
             )
             .add_systems(Update, tab_navigation::sync.after(PageNavigationSet::Published))
             .add_systems(OnEnter(GuiLifecycleState::Activated), mark_home_on_activated)
-            .add_systems(
-                Update,
-                push_pending_home_route.run_if(in_state(GuiLifecycleState::Activated)),
-            )
             .add_plugins(view::resources::ResourcesPlugin)
             .add_plugins(view::LibraryPlugin)
             .add_plugins(view::music::MusicIndexPlugin)
@@ -464,12 +461,8 @@ impl Plugin for FrontendRouterPlugin {
 fn mark_home_on_activated(mut pending: ResMut<PendingActivatedHomeRoute>) {
     pending.0 = true;
 }
-fn push_pending_home_route(
-    mut pending: ResMut<PendingActivatedHomeRoute>,
-    mut navigation: PageNavigator,
-    hosts: Query<Entity, With<RouterHostRegistration>>,
-) {
-    if !pending.0 || hosts.is_empty() || navigation.has_pending() {
+fn push_pending_home_route(mut pending: ResMut<PendingActivatedHomeRoute>, mut navigation: PageNavigator) {
+    if !pending.0 || navigation.has_pending() || navigation.awaiting_host() {
         return;
     }
     match navigation.replace(page_location(R_HOME, PageArgs::new())) {

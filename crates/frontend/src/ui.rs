@@ -15,6 +15,7 @@ pub(crate) mod assisted_activation;
 pub(crate) mod catalog_refresh;
 pub(crate) mod catalog_source;
 pub(crate) mod display_name;
+pub(crate) mod foreground_activation;
 pub(crate) mod layout;
 mod observer;
 pub mod playback_display_clock;

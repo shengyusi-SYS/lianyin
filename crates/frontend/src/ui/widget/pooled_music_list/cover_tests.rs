@@ -19,7 +19,6 @@ fn first_frame_cover_slot_starts_loading_and_keeps_its_size_when_the_image_arriv
     let mut app = crate::router_setup::test_support::normal_ui_layout_app();
     app.insert_resource(context(&runtime))
         .insert_resource(crate::i18n::build_i18n("en"))
-        .init_resource::<UiRedrawBurst>()
         .init_resource::<CurrentPlayingTrack>()
         .add_message::<RequestRedraw>()
         .add_plugins(PooledMusicListPlugin);
@@ -412,16 +411,74 @@ fn capture_cover_tasks(world: &mut World) {
     });
 }
 
+// T2: no disk completion comes back for unknown hashes. Drive the real producer
+// through the batch boundary and inspect the typed requests and redraw demand.
+#[tokio::test]
+async fn local_cover_demand_batches_visible_tracks_and_stops_after_the_tail() {
+    use bevy::ecs::system::RunSystemOnce;
+    use lianyin_share::structs::invoke::Ivk;
+
+    let (ivk_tx, mut ivk_rx) = tokio::sync::mpsc::channel(8);
+    let (_, emt_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut world = World::new();
+    world.insert_resource(ResourceClientCtx {
+        invoke_sender: InvokeSender { ivk_tx },
+        emt_rx,
+        rt: tokio::runtime::Handle::current(),
+    });
+    world.init_resource::<Messages<RequestRedraw>>();
+    world.init_resource::<CoverLoadChannel>();
+    world.init_resource::<super::super::cover_images::CoverImages>();
+    let mut pending = HashSet::new();
+    for _ in 0..6 {
+        let music_id = MusicId::new();
+        pending.insert(music_id.clone());
+        world.spawn((
+            InheritedVisibility::VISIBLE,
+            PooledMusicCover {
+                music_id,
+                cover_hash: String::new(),
+                load: CoverLoad::Local,
+                retired: None,
+            },
+        ));
+    }
+    for count in [5, 1] {
+        world.run_system_once(spawn_cover_load_tasks).unwrap();
+        let Ivk::EnsureCovers(reply, request) = tokio::time::timeout(Duration::from_secs(1), ivk_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("local tracks should use one cover request per batch")
+        };
+        assert_eq!(request.music_ids.len(), count);
+        assert!(request.music_ids.iter().all(|id| pending.remove(id)));
+        reply.send(Ok(())).unwrap();
+        assert_eq!(
+            world.resource_mut::<Messages<RequestRedraw>>().drain().count(),
+            usize::from(!pending.is_empty())
+        );
+    }
+    assert!(pending.is_empty());
+}
+
 // T2: drive the visible-slot demand and apply an actual failed Invoke's
 // completion. Advance the slot timestamps instead of waiting in real time.
 #[test]
 fn queue_cover_demand_skips_passing_slots_and_refills_after_failure() {
     use bevy::ecs::system::RunSystemOnce;
+    use lianyin_share::structs::invoke::{CoverTemporarilyUnavailable, Ivk};
     use lianyin_share::structs::zone_control::ZoneQueueRef;
     let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
     let mut world = World::new();
-    world.insert_resource(context(&runtime));
+    let (ivk_tx, mut ivk_rx) = tokio::sync::mpsc::channel(4);
+    world.insert_resource(ResourceClientCtx {
+        invoke_sender: InvokeSender { ivk_tx },
+        ..context(&runtime)
+    });
     capture_cover_tasks(&mut world);
+    world.init_resource::<Messages<RequestRedraw>>();
     world.init_resource::<UiUpdateDemand>();
     world.init_resource::<CoverLoadChannel>();
     world.init_resource::<super::super::cover_images::CoverImages>();
@@ -491,9 +548,48 @@ fn queue_cover_demand_skips_passing_slots_and_refills_after_failure() {
     assert_eq!(world.resource::<Tasks>().0.len(), 4);
     let task = world.resource_mut::<Tasks>().0.pop().unwrap().0.unwrap();
     let sender = world.resource::<ResourceClientCtx>().invoke_sender.clone();
-    runtime.block_on(task(sender)).unwrap().apply(&mut world);
+    let (mut commands, entry) = runtime.block_on(async {
+        let invocation = tokio::spawn(task(sender));
+        let Ivk::EnsureZoneEntryCover(reply, request) = ivk_rx.recv().await.unwrap() else {
+            panic!("queue artwork must use the bound entry");
+        };
+        reply.send(Err(CoverTemporarilyUnavailable.into())).unwrap();
+        (invocation.await.unwrap().unwrap(), request.entry)
+    });
+    commands.apply(&mut world);
     world.run_system_once(spawn_cover_load_tasks).unwrap();
     assert_eq!(world.resource::<Tasks>().0.len(), 4);
+    let failed = slots
+        .iter()
+        .copied()
+        .find(|&slot| world.get::<CoverRetry>(slot).unwrap().pending())
+        .unwrap();
+    let row = world.get::<ChildOf>(failed).unwrap().parent();
+    assert_eq!(
+        world
+            .get::<PooledMusicData>(row)
+            .unwrap()
+            .0
+            .playlist_track
+            .as_ref()
+            .unwrap()
+            .entry_id,
+        entry.entry_id
+    );
+    world.entity_mut(failed).insert(bevy::ui::CalculatedClip::FullyClipped);
+    world.insert_resource(UiUpdateDemand::default());
+    world.run_system_once(spawn_cover_load_tasks).unwrap();
+    assert!(
+        world.resource::<UiUpdateDemand>().deadline().is_none(),
+        "a clipped retry must not wake the app"
+    );
+    world.entity_mut(failed).remove::<bevy::ui::CalculatedClip>();
+    world.get_mut::<CoverRetry>(failed).unwrap().elapse();
+    world.run_system_once(spawn_cover_load_tasks).unwrap();
+    assert!(matches!(
+        world.get::<PooledMusicCover>(failed).unwrap().load,
+        CoverLoad::ZoneMiss(Some(_))
+    ));
 }
 
 // T2/default: cross the real visible-row demand -> typed Invoke -> returned CQ
@@ -518,8 +614,8 @@ async fn remote_cover_demand_installs_on_current_binding() {
         world.init_resource::<super::super::cover_images::CoverImages>();
         world.init_resource::<Assets<Image>>();
         world.init_resource::<Messages<RequestRedraw>>();
-        world.init_resource::<UiRedrawBurst>();
         world.init_resource::<PendingScrapeRequest>();
+        world.init_resource::<UiUpdateDemand>();
 
         world.add_observer(remote_cover::request_remote_song_cover);
         world.add_observer(remote_cover::install_remote_song_cover);
@@ -591,30 +687,39 @@ async fn remote_cover_demand_installs_on_current_binding() {
         assert_eq!(request.music_id, music_id);
         assert!(request.cover_hash.is_empty());
         assert!(!request.manual);
-        let (reply, invocation) = if search_result {
-            (reply, invocation)
+        if search_result {
+            reply
+                .send(Err(lianyin_share::structs::invoke::CoverTemporarilyUnavailable.into()))
+                .unwrap();
+            invocation.await.unwrap().unwrap().apply(&mut world);
+            world.run_system_once(spawn_cover_load_tasks).unwrap();
+            assert!(world.resource::<Tasks>().0.is_empty(), "do not poll a slow peer");
+            assert!(
+                world.resource::<UiUpdateDemand>().deadline().is_some(),
+                "an unchanged visible search result must recover without scrolling"
+            );
+            world.get_mut::<CoverRetry>(cover).unwrap().elapse();
         } else {
             reply.send(Ok(RemoteSongCoverResult::NoImage)).unwrap();
             invocation.await.unwrap().unwrap().apply(&mut world);
-            world.flush();
+            world.run_system_once(spawn_cover_load_tasks).unwrap();
+            assert!(world.resource::<UiUpdateDemand>().deadline().is_none());
             let mut refreshed = world.get::<MusicListDataSource>(owner).unwrap().clone();
             refreshed.items[0].music.title = "Updated tags".into();
             replace_music_list_source(&mut world, owner, refreshed);
             world.entity_mut(row).insert(NeedRebind { target_index: 0 });
             world.run_system_once(pooled_music_rebind_system).unwrap();
-            world.run_system_once(spawn_cover_load_tasks).unwrap();
-            world.flush();
-            let mut tasks = std::mem::take(&mut world.resource_mut::<Tasks>().0);
-            assert_eq!(tasks.len(), 1, "new data must release a previous negative cover result");
-            let sender = world.resource::<ResourceClientCtx>().invoke_sender.clone();
-            let invocation = tokio::spawn(tasks.pop().unwrap().0.take().unwrap()(sender));
-            let Ivk::GetRemoteSongCover(reply, request) = ivk_rx.recv().await.unwrap() else {
-                panic!("a refreshed shared row must request its original song cover");
-            };
-            assert_eq!(request.music_id, music_id);
-            assert!(request.cover_hash.is_empty());
-            (reply, invocation)
+        }
+        world.run_system_once(spawn_cover_load_tasks).unwrap();
+        let mut tasks = std::mem::take(&mut world.resource_mut::<Tasks>().0);
+        assert_eq!(tasks.len(), 1, "the row must request exactly one recovery");
+        let sender = world.resource::<ResourceClientCtx>().invoke_sender.clone();
+        let invocation = tokio::spawn(tasks.pop().unwrap().0.take().unwrap()(sender));
+        let Ivk::GetRemoteSongCover(reply, request) = ivk_rx.recv().await.unwrap() else {
+            panic!("a refreshed shared row must request its original song cover");
         };
+        assert_eq!(request.music_id, music_id);
+        assert!(request.cover_hash.is_empty());
         // The search case delivers after the slot was reused for another song.
         // It must retain the logical result without repainting that new song.
         let replacement = MusicId::new();

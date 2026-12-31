@@ -165,6 +165,7 @@ pub(crate) fn should_reset_playback_metadata(
         && patch.cover_hash.is_none()
         && patch.alias.is_none()
         && patch.quality.is_none()
+        && patch.source_format.is_none()
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -202,6 +203,7 @@ pub(crate) fn reset_player_state_metadata(state: &mut PlayerState) {
     state.artist = None;
     state.album = None;
     state.quality = None;
+    state.source_format = None;
     state.playback_position = None;
 }
 

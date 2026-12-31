@@ -258,7 +258,7 @@ fn remote_transport_switch_excludes_hidden_button_and_hands_off_focus() {
             uuid::Uuid::from_u128(1),
             "Other".into(),
             "Host".into(),
-            Some(snapshot),
+            Some(snapshot.into()),
             icons,
             i18n,
         ))

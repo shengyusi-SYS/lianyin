@@ -11,7 +11,7 @@ use bevy_flair::prelude::ClassList;
 use fluent_bundle::FluentArgs;
 use ui_widget::{
     CollapsibleChevron, CollapsibleContent, CollapsibleHeader, CollapsiblePanel, SelectChanged, SelectOption,
-    SelectProps,
+    SelectProps, focus,
 };
 
 pub(super) fn count(i18n: &I18n, total: u64) -> String {
@@ -117,23 +117,6 @@ fn text(world: &mut World, entity: Entity, value: String) {
         current.0 = value;
     }
 }
-fn visible(world: &mut World, entity: Entity, show: bool) {
-    let display = if show { Display::Flex } else { Display::None };
-    if let Some(mut node) = world.get_mut::<Node>(entity)
-        && node.display != display
-    {
-        node.display = display;
-    }
-}
-fn disable(world: &mut World, entity: Entity, disabled: bool) {
-    if world.get::<InteractionDisabled>(entity).is_some() != disabled {
-        if disabled {
-            world.entity_mut(entity).insert(InteractionDisabled);
-        } else {
-            world.entity_mut(entity).remove::<InteractionDisabled>();
-        }
-    }
-}
 
 fn cancel(world: &mut World, root: Entity, parent: Entity) -> Entity {
     let caption = world.resource::<I18n>().t("cancel");
@@ -147,14 +130,14 @@ fn cancel(world: &mut World, root: Entity, parent: Entity) -> Entity {
 }
 fn clear_slots(world: &mut World, slots: &ds::DialogShell) {
     for parent in [slots.body, slots.footer] {
-        super::super::dialog_surface::prepare_subtree_removal(world, parent);
+        ds::leave_dialog_subtree(world, parent);
         world.entity_mut(parent).despawn_children();
     }
 }
 
 pub(super) fn loading(world: &mut World, root: Entity, retry: Option<ZoneTarget>) {
     world.entity_mut(root).remove::<(Draft, Parts)>();
-    let slots = world.get::<Task>(root).unwrap().slots.clone();
+    let slots = world.get::<Task>(root).unwrap().slots;
     if let Some(parts) = world.get::<ds::ModalParts>(root) {
         let panel = parts.dialog;
         // The loading button is replaced when the source snapshot arrives.
@@ -202,7 +185,6 @@ pub(super) struct Parts {
     message: Entity,
     cancel: Entity,
     confirm: Entity,
-    caption: Entity,
 }
 
 fn fold(world: &mut World, parent: Entity, caption: String, icons: &SvgIconsArc) -> (Entity, Entity, Entity, Entity) {
@@ -242,7 +224,7 @@ fn radio_change(root: Entity) -> impl Fn(On<ValueChange<Entity>>, Query<&Choice>
 }
 
 pub(super) fn mount(world: &mut World, root: Entity, player: &PlayerState) -> Entity {
-    let slots = world.get::<Task>(root).unwrap().slots.clone();
+    let slots = world.get::<Task>(root).unwrap().slots;
     let i18n = world.resource::<I18n>().clone();
     let icons = world.resource::<ResSvgIcons>().icons.clone();
     let source = &world.get::<Draft>(root).unwrap().source;
@@ -278,8 +260,6 @@ pub(super) fn mount(world: &mut World, root: Entity, player: &PlayerState) -> En
     );
     let (blocked, blocked_label, _, blocked_rows) = fold(world, slots.body, String::new(), &icons);
     let (options, _, summary, controls) = fold(world, slots.body, i18n.t("transfer-options"), &icons);
-    visible(world, blocked, false);
-    visible(world, options, false);
     let mode = queue_options::group(world, controls, "TransferMode", i18n.t("transfer-mode"));
     world.entity_mut(mode).observe(radio_change(root));
     for (value, key) in [
@@ -308,6 +288,9 @@ pub(super) fn mount(world: &mut World, root: Entity, player: &PlayerState) -> En
     let message = label(world, slots.footer, String::new(), "ordinary-queue-target-summary");
     let actions = block(world, slots.footer, "ordinary-queue-target-actions");
     let cancel = cancel(world, root, actions);
+    for section in [blocked, options] {
+        focus::set_flex(world, section, false, cancel);
+    }
     let confirm = world
         .spawn((
             ChildOf(actions),
@@ -318,12 +301,6 @@ pub(super) fn mount(world: &mut World, root: Entity, player: &PlayerState) -> En
             }),
         ))
         .id();
-    let caption = world
-        .get::<Children>(confirm)
-        .unwrap()
-        .iter()
-        .find(|e| world.get::<Text>(*e).is_some())
-        .unwrap();
     world.entity_mut(root).insert(Parts {
         rows,
         loading,
@@ -339,7 +316,6 @@ pub(super) fn mount(world: &mut World, root: Entity, player: &PlayerState) -> En
         message,
         cancel,
         confirm,
-        caption,
     });
     update(world, root);
     rows
@@ -381,21 +357,11 @@ pub(super) fn add_target(world: &mut World, root: Entity, index: usize) {
             None => receiver.host.clone(),
         },
     };
-    let (button, hovered, tab, _) = ds::button_root(ButtonKind::Ghost);
     let row = world
         .spawn((
-            button,
-            hovered,
-            tab,
-            Node::default(),
+            ds::choice_option(name.clone(), ds::choice_copy(name, detail), icons.check()),
             Choice::Destination(index),
             Name::new(format!("transfer-zone-{index}")),
-            queue_options::choice_classes(false),
-            queue_options::choice_accessibility(name.clone(), false),
-            children![
-                ds::choice_copy(name, detail),
-                (ds::button_icon(icons.check()), Visibility::Hidden)
-            ],
         ))
         .id();
     world.entity_mut(parent).insert_child(rank, row);
@@ -406,11 +372,11 @@ pub(super) fn add_target(world: &mut World, root: Entity, index: usize) {
                 commands.queue(move |world: &mut World| change(world, root, Choice::Destination(index)));
             });
     } else {
-        disable(world, row, true);
+        ds::set_disabled(world, row, true);
     }
-    visible(world, parts.rows, available > 0);
-    visible(world, parts.loading, !complete);
-    visible(world, parts.blocked, blocked > 0);
+    focus::set_flex(world, parts.rows, available > 0, parts.cancel);
+    ds::set_flex_visible(world, parts.loading, !complete);
+    focus::set_flex(world, parts.blocked, blocked > 0, parts.cancel);
     if blocked > 0 {
         let mut args = FluentArgs::new();
         args.set("count", blocked.to_string());
@@ -419,21 +385,22 @@ pub(super) fn add_target(world: &mut World, root: Entity, index: usize) {
             world.get_mut::<CollapsiblePanel>(parts.blocked).unwrap().expanded = true;
         }
     }
-    visible(world, parts.options, available > 0);
+    focus::set_flex(world, parts.options, available > 0, parts.cancel);
 }
 
 #[derive(Component)]
 struct MountedPicker(usize);
-fn picker(world: &mut World, root: Entity, slot: Entity) {
+fn picker(world: &mut World, root: Entity, parts: Parts) {
+    let slot = parts.picker;
     let draft = world.get::<Draft>(root).unwrap();
     let selected = draft.selected;
     let dest = draft.destination().map(|(_, d)| d);
     let show = draft.write != Write::New && dest.is_some_and(|d| d.queues.len() > 1 && d.versions.is_some());
     if !show {
+        focus::set_flex(world, slot, false, parts.cancel);
         if world.get::<MountedPicker>(slot).is_some_and(|p| Some(p.0) != selected) {
             world.entity_mut(slot).despawn_children().remove::<MountedPicker>();
         }
-        visible(world, slot, false);
         return;
     }
     let index = selected.unwrap();
@@ -455,6 +422,7 @@ fn picker(world: &mut World, root: Entity, slot: Entity) {
             chevron: Some(world.resource::<ResSvgIcons>().icons.chevron_down().0),
             ..default()
         };
+        focus::leave_subtree(world, slot, parts.cancel);
         world.entity_mut(slot).despawn_children().insert(MountedPicker(index));
         world.spawn((
             ChildOf(slot),
@@ -480,9 +448,9 @@ fn picker(world: &mut World, root: Entity, slot: Entity) {
             ),
         ));
     }
-    visible(world, slot, true);
+    focus::set_flex(world, slot, true, parts.cancel);
     if let Some(select) = world.get::<Children>(slot).and_then(|c| c.first()).copied() {
-        disable(world, select, pending);
+        ds::set_disabled(world, select, pending);
     }
 }
 
@@ -494,6 +462,7 @@ pub(super) fn update(world: &mut World, root: Entity) {
     let error = draft.error;
     let selected = draft.selected;
     let can_move = draft.source.can_move;
+    let selected_write = draft.write;
     let moving = draft.mode == TransferMode::Move;
     let dest = draft.destination();
     let existing = dest.is_some_and(|(_, d)| !d.queues.is_empty());
@@ -553,21 +522,14 @@ pub(super) fn update(world: &mut World, root: Entity) {
         || (draft.request().is_none() && error != Some("transfer-read-failed"));
     text(world, parts.summary, summary);
     text(world, parts.hint, hint);
-    visible(world, parts.message, !message.is_empty());
+    ds::set_flex_visible(world, parts.message, !message.is_empty());
     text(world, parts.message, message);
-    if let Some(mut class) = world.get_mut::<ClassList>(parts.message) {
-        if error.is_some() {
-            class.add("transfer-error");
-        } else {
-            class.remove("transfer-error");
-        }
+    if let Some(mut classes) = world.get_mut::<ClassList>(parts.message) {
+        ds::set_class(&mut classes, "transfer-error", error.is_some());
     }
-    disable(world, parts.confirm, disabled);
-    disable(world, parts.cancel, pending);
-    text(world, parts.caption, caption.clone());
-    if let Some(mut a11y) = world.get_mut::<bevy::a11y::AccessibilityNode>(parts.confirm) {
-        a11y.set_label(caption);
-    }
+    ds::set_disabled(world, parts.confirm, disabled);
+    ds::set_disabled(world, parts.cancel, pending);
+    ds::set_button_caption(world, parts.confirm, caption);
     let controls: Vec<_> = [parts.rows, parts.mode, parts.queue]
         .into_iter()
         .filter_map(|group| world.get::<Children>(group))
@@ -579,52 +541,20 @@ pub(super) fn update(world: &mut World, root: Entity) {
         };
         match choice {
             Choice::Destination(i) => {
-                disable(world, entity, pending);
-                let on = Some(i) == selected;
-                if on == world.get::<Checked>(entity).is_some() {
-                    continue;
-                }
-                let check = world.get::<Children>(entity).unwrap()[1];
-                world
-                    .entity_mut(check)
-                    .insert(if on { Visibility::Inherited } else { Visibility::Hidden });
-                if on {
-                    world.entity_mut(entity).insert(Checked);
-                } else {
-                    world.entity_mut(entity).remove::<Checked>();
-                }
-                world.entity_mut(entity).insert(queue_options::choice_classes(on));
-                if let Some(mut node) = world.get_mut::<bevy::a11y::AccessibilityNode>(entity) {
-                    node.set_toggled(if on {
-                        accesskit::Toggled::True
-                    } else {
-                        accesskit::Toggled::False
-                    });
-                }
+                ds::set_disabled(world, entity, pending);
+                ds::set_checked(world, entity, Some(i) == selected);
             }
-            Choice::Mode(mode) => disable(world, entity, pending || (!can_move && mode == TransferMode::Move)),
+            Choice::Mode(mode) => ds::set_disabled(world, entity, pending || (!can_move && mode == TransferMode::Move)),
             Choice::Queue(write) => {
-                disable(world, entity, pending || (!existing && write != Write::New));
-                if write == Write::New
-                    && let Some(label) = world
-                        .get::<Children>(entity)
-                        .and_then(|children| children.last())
-                        .copied()
-                {
-                    text(world, label, initial.clone());
+                ds::set_disabled(world, entity, pending || (!existing && write != Write::New));
+                if write == Write::New {
+                    ds::set_button_caption(world, entity, initial.clone());
                 }
-                let active = world.get::<Draft>(root).is_some_and(|draft| draft.write == write);
-                if active != world.get::<Checked>(entity).is_some() {
-                    if active {
-                        world.entity_mut(entity).insert(Checked);
-                    } else {
-                        world.entity_mut(entity).remove::<Checked>();
-                    }
-                }
+                ds::set_checked(world, entity, selected_write == write);
             }
         }
     }
-    picker(world, root, parts.picker);
+    picker(world, root, parts);
 }
 
 pub(super) fn success(
@@ -636,7 +566,7 @@ pub(super) fn success(
     pause_failed: bool,
     selection_failed: bool,
 ) {
-    use ui_widget::controls::toast::{ShowToast, ToastContainer, ToastLevel, toast_item_bundle};
+    use ui_widget::controls::toast::{ShowToast, ToastContainer, ToastLevel, dismiss_on_activate, toast_with_action};
     let i18n = world.resource::<I18n>().clone();
     let mut args = FluentArgs::new();
     args.set("name", target);
@@ -651,18 +581,19 @@ pub(super) fn success(
             &args,
         );
         if let Ok(container) = world.query_filtered::<Entity, With<ToastContainer>>().single(world) {
-            world
-                .spawn((
-                    toast_item_bundle(&message, &ToastLevel::Warning, 6000),
-                    ChildOf(container),
-                    crate::ui::layout::OrdinarySkinScope,
-                ))
-                .with_child((
-                    ds::labelled_button(i18n.t("transfer-view"), ButtonKind::Ghost, None),
-                    observe(|_: On<TapActivate>, mut commands: Commands| {
-                        commands.queue(crate::ui::view::player::open_visible_zone_panel)
-                    }),
-                ));
+            let label = i18n.t("transfer-view");
+            world.spawn((
+                toast_with_action(&message, &ToastLevel::Warning, 6000, move |row, owner| {
+                    row.spawn((
+                        ds::labelled_button(label, ButtonKind::Ghost, None),
+                        observe(|_: On<TapActivate>, mut commands: Commands| {
+                            commands.queue(crate::ui::view::player::open_visible_zone_panel)
+                        }),
+                        dismiss_on_activate(owner),
+                    ));
+                }),
+                ChildOf(container),
+            ));
         } else {
             world.trigger(ShowToast::warning(message));
         }

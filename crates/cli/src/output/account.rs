@@ -7,18 +7,6 @@ use lianyin_share::structs::commercial_authorization::{
 
 pub(super) fn render(lines: &mut Vec<String>, data: &Value, command: &CommercialCommand, ctx: &Context) -> Result<()> {
     match command {
-        CommercialCommand::LoginStart if data.get("user_code").is_some() => {
-            let start: lianyin_share::structs::commercial_authorization::CommercialDeviceLoginStart = decode(data)?;
-            lines.extend(crate::commercial_login_instructions(&start, ctx));
-            ctx.hint(
-                lines,
-                ctx.locale.text("Wait for sign-in", "等待登录"),
-                ["account", "login", "wait", "--attempt-id", &start.attempt_id],
-            );
-        }
-        CommercialCommand::LoginPoll { .. } if data.get("session").is_some() => {
-            return render(lines, data, &CommercialCommand::Status, ctx);
-        }
         CommercialCommand::PageUrl { .. } => lines.push(string(data, "/url")?.to_owned()),
         CommercialCommand::ActivationStart { endpoint_id } => {
             let id = string(data, "/operation_id")?;
@@ -102,8 +90,7 @@ pub(super) fn render(lines: &mut Vec<String>, data: &Value, command: &Commercial
         | CommercialCommand::Verify
         | CommercialCommand::ActivateDevice
         | CommercialCommand::StartTrial
-        | CommercialCommand::Logout
-        | CommercialCommand::LoginStart => {
+        | CommercialCommand::Logout => {
             let view: CommercialAuthorizationView = decode(data)?;
             lines.push(message!(
                 ctx,
@@ -152,13 +139,16 @@ pub(super) fn render(lines: &mut Vec<String>, data: &Value, command: &Commercial
             }
             match view.primary_action {
                 CommercialPrimaryAction::SignIn => {
-                    ctx.hint(lines, ctx.locale.text("Sign in", "登录"), ["account", "login"]);
                     if !view.current_device_enabled {
                         ctx.hint(
                             lines,
-                            ctx.locale
-                                .text("Or find a device to help activate", "或寻找设备帮助激活"),
+                            ctx.locale.text("Find a helper", "查找协助设备"),
                             ["node", "discover"],
+                        );
+                        ctx.hint(
+                            lines,
+                            ctx.locale.text("Request activation", "请求代激活"),
+                            ["account", "activate", "--via", "<HELPER-ID>"],
                         );
                     }
                 }
@@ -185,7 +175,9 @@ pub(super) fn render(lines: &mut Vec<String>, data: &Value, command: &Commercial
                 CommercialPrimaryAction::None => {}
             }
         }
-        CommercialCommand::LoginPoll { .. } | CommercialCommand::LoginCancel { .. } => record(ctx, lines, data),
+        CommercialCommand::LoginStart | CommercialCommand::LoginPoll { .. } | CommercialCommand::LoginCancel { .. } => {
+            return Err(anyhow!("device login is not available"));
+        }
     }
     Ok(())
 }

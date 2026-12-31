@@ -1,7 +1,7 @@
 //! Exact song-cover demand for directly browsed remote libraries/search results.
 //! State belongs to the logical source, so recycling a row retains discoveries.
 use super::*;
-use lianyin_share::structs::invoke::{GetRemoteSongCoverInvoke, RemoteSongCoverResult};
+use lianyin_share::structs::invoke::{CoverTemporarilyUnavailable, GetRemoteSongCoverInvoke, RemoteSongCoverResult};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SongCoverKey {
@@ -38,7 +38,13 @@ impl RemoteSongCovers {
         if self.0.is_empty() {
             return None;
         }
-        self.hash(&RequestRemoteSongCover::new(owner, source, music, false)?)
+        self.hash(&RequestRemoteSongCover::new(
+            owner,
+            source,
+            &music.id,
+            &music.cover_hash,
+            false,
+        )?)
     }
 
     pub(super) fn hash(&self, request: &RequestRemoteSongCover) -> Option<&str> {
@@ -76,15 +82,21 @@ impl RequestRemoteSongCover {
         ))
     }
 
-    pub(super) fn new(owner: Entity, source: &MusicListDataSource, music: &MusicMeta, manual: bool) -> Option<Self> {
+    pub(super) fn new(
+        owner: Entity,
+        source: &MusicListDataSource,
+        id: &MusicId,
+        expected_hash: &str,
+        manual: bool,
+    ) -> Option<Self> {
         let endpoint_id = source.song_cover_endpoint()?;
         Some(Self {
             owner,
             source_index: None,
             key: SongCoverKey {
                 endpoint_id: endpoint_id.to_owned(),
-                music_id: music.id.clone(),
-                expected_hash: music.cover_hash.clone(),
+                music_id: id.clone(),
+                expected_hash: expected_hash.to_owned(),
             },
             manual,
         })
@@ -110,7 +122,7 @@ impl RequestRemoteSongCover {
 pub(super) struct RemoteSongCoverReady {
     request: RequestRemoteSongCover,
     source_revision: u32,
-    result: RemoteSongCoverResult,
+    result: anyhow::Result<RemoteSongCoverResult>,
 }
 
 pub(super) fn request_remote_song_cover(
@@ -150,11 +162,7 @@ pub(super) fn request_remote_song_cover(
                 cover_hash: request.key.expected_hash.clone(),
                 manual: request.manual,
             })
-            .await
-            .unwrap_or_else(|error| {
-                debug!(%error, "Remote song cover demand did not complete");
-                RemoteSongCoverResult::Unavailable
-            });
+            .await;
         let mut queue = CommandQueue::default();
         queue.push(move |world: &mut World| {
             world.trigger(RemoteSongCoverReady {
@@ -173,7 +181,7 @@ pub(super) fn install_remote_song_cover(
     sources: Query<Ref<MusicListDataSource>>,
     parents: Query<&ChildOf>,
     mut states: Query<&mut RemoteSongCovers>,
-    mut covers: Query<(Entity, &mut PooledMusicCover, &mut ImageNode)>,
+    mut covers: Query<(Entity, &mut PooledMusicCover, &mut ImageNode, &mut CoverRetry)>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let request = &event.request;
@@ -188,24 +196,28 @@ pub(super) fn install_remote_song_cover(
         state.0.remove(&request.key);
         return;
     };
-    let retry =
-        matches!(event.result, RemoteSongCoverResult::NoImage) && event.source_revision != source.last_changed().get();
+    let stale_absence = matches!(event.result, Ok(RemoteSongCoverResult::NoImage))
+        && event.source_revision != source.last_changed().get();
+    let temporary = !request.manual
+        && event
+            .result
+            .as_ref()
+            .is_err_and(|error| error.is::<CoverTemporarilyUnavailable>());
     let hash = match &event.result {
-        RemoteSongCoverResult::Available(hash) if !hash.is_empty() => {
+        Ok(RemoteSongCoverResult::Available(hash)) if !hash.is_empty() => {
             state
                 .0
                 .insert(request.key.clone(), SongCoverStatus::Available(hash.clone()));
             Some(hash)
         }
-        RemoteSongCoverResult::NoImage if !retry => {
+        Ok(RemoteSongCoverResult::NoImage) if !stale_absence => {
             state
                 .0
                 .insert(request.key.clone(), SongCoverStatus::NoImage(event.source_revision));
             None
         }
         _ => {
-            // A transient failure settles this binding. A later row/view demand
-            // or explicit menu action may try again; there is no timer retry.
+            // Neither a transport error nor a policy refusal proves absence.
             if let Some(hash) = previous.as_ref() {
                 state
                     .0
@@ -216,10 +228,10 @@ pub(super) fn install_remote_song_cover(
             None
         }
     };
-    if hash.is_none() && (!retry || previous.is_some()) {
+    if hash.is_none() && (!(stale_absence || temporary) || previous.is_some()) {
         return;
     }
-    for (entity, mut cover, mut node) in &mut covers {
+    for (entity, mut cover, mut node, mut retry) in &mut covers {
         if cover.music_id != request.key.music_id
             || (cover.cover_hash != request.key.expected_hash && previous.as_ref() != Some(&cover.cover_hash))
         {
@@ -231,6 +243,11 @@ pub(super) fn install_remote_song_cover(
         if owner != Some(request.owner) {
             continue;
         }
+        if temporary {
+            retry.schedule();
+            continue;
+        }
+        *retry = default();
         if let Some(hash) = hash
             && cover.cover_hash != *hash
         {

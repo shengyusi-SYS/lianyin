@@ -25,20 +25,20 @@ impl SelectionInput {
 impl Handler {
     pub(in crate::handler) async fn submit_selection_content(
         &self,
-        input: &SelectionInput,
+        input: SelectionInput,
     ) -> Result<(ZoneEntryRef, Option<ZoneSourceSharingHint>)> {
+        let target = input.guard().target.clone();
+        let remote = input.guard().remote;
         let (name, content, selected_index, source) = match input {
-            SelectionInput::Music(params) => self.collect_music_selection_content(params).await?,
+            SelectionInput::Music(params) => self.collect_music_selection_content(&params).await?,
             SelectionInput::Musiclist(params) => {
                 self.collect_musiclist_selection_content(&params.musiclist_id, None)?
             }
-            SelectionInput::Library(params) => self.collect_library_selection_content(params).await?,
-            SelectionInput::Playlist(params) => self.collect_playlist_selection_content(params).await?,
-            SelectionInput::Audio(params) => self.collect_audio_selection_content(params).await?,
-            SelectionInput::File(params) => self.file_selection_content(params)?,
+            SelectionInput::Library(params) => self.collect_library_selection_content(&params).await?,
+            SelectionInput::Playlist(params) => self.collect_playlist_selection_content(&params).await?,
+            SelectionInput::Audio(params) => self.collect_audio_selection_content(&params).await?,
+            SelectionInput::File(params) => self.file_selection_content(params).await?,
         };
-        let guard = input.guard();
-        let target = guard.target.clone();
         let directory = self
             .get_zone_queues(GetZoneQueuesInvoke { target: target.clone() })
             .await?
@@ -46,7 +46,7 @@ impl Handler {
         let outcome = self
             .edit_zone_workspace(
                 target.clone(),
-                guard.remote,
+                remote,
                 directory.revision,
                 ZoneWorkspaceEdit::Create {
                     source: Some(source),
@@ -76,66 +76,6 @@ impl Handler {
             None => error,
         })?;
         Ok((selected, source_sharing))
-    }
-
-    /// The file the user picked is separate from the endpoint's offers.
-    /// A private cache contributes its digest, never an exported instance.
-    fn file_selection_content(
-        &self,
-        params: &PlayResourceFileInvoke,
-    ) -> Result<(String, ZoneQueueSubmission, usize, ZoneQueueSource)> {
-        use lianyin_share::structs::{invoke::ResourceFileTarget, music_list::SourceType, sharing::RemoteSource};
-        let (id, file, purpose) = match &params.file {
-            ResourceFileTarget::Cache(file) => (
-                self.db.verify_cached_audio(file)?,
-                ZoneSelectedFile::Content(file.content_key.clone()),
-                "audio_cache",
-            ),
-            ResourceFileTarget::Library {
-                original_id,
-                observation,
-            } => {
-                let candidate = self
-                    .db
-                    .resolve_music_resources(original_id)?
-                    .into_iter()
-                    .find(|c| c.observation == Some(*observation))
-                    .ok_or(ZoneAccessError::StaleRevision)?;
-                let file = if let Some(key) = candidate.content_key {
-                    ZoneSelectedFile::Content(key)
-                } else {
-                    let version = observation.file_version;
-                    anyhow::ensure!(
-                        version.modified_ns.is_some_and(|ns| ns > 0),
-                        ZoneAccessError::StaleRevision
-                    );
-                    ZoneSelectedFile::Instance {
-                        source: RemoteSource {
-                            endpoint_id: self.local_endpoint_id().to_string(),
-                            remote_id: original_id.clone(),
-                        },
-                        instance_id: observation.instance_id,
-                        version,
-                    }
-                };
-                (original_id.clone(), file, "resource_file")
-            }
-        };
-        let source = ZoneQueueSource::from_scope(
-            self.local_endpoint_id().parse()?,
-            SourceType::Explicit,
-            serde_json::json!({"purpose": purpose}),
-            SourceQueueReusePolicy::SameBaselineSequence,
-        )?;
-        let member = self.selected_member(&id, params.selection.as_ref())?;
-        let mut entry = ZoneQueueSubmissionEntry::track(id, member);
-        entry.file = Some(file);
-        Ok((
-            params.queue_name.clone(),
-            self.prepare_zone_queue_submission(vec![entry])?,
-            0,
-            source,
-        ))
     }
 
     async fn collect_playlist_selection_content(
@@ -204,7 +144,7 @@ impl Handler {
         self.music_player_controller.finish_dispatch_admission();
         // The same workspace transaction atomically creates and registers the
         // Queue. Cancellation affects playback, never repeats or undoes this edit.
-        let selected = self.submit_selection_content(&input).await;
+        let selected = self.submit_selection_content(input).await;
         let prepared = match &selected {
             Ok((entry, _)) => self
                 .existing_entry_selection(target.zone_id.clone(), entry.queue_id.clone(), entry.entry_id.clone())

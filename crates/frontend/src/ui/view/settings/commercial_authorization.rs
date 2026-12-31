@@ -899,8 +899,7 @@ fn action_button(
 fn commercial_refresh_icon_button(icons: SvgIconsArc, i18n: I18n) -> impl Bundle {
     let label = action_label(CommercialUiAction::Refresh, &i18n);
     (
-        ds::icon_button_root(label.clone(), ds::ButtonKind::Ghost),
-        children![ds::button_icon(icons.refresh_cw())],
+        ds::icon_button_bundle(label.clone(), icons.refresh_cw(), ds::ButtonKind::Ghost),
         Name::new("settings_commercial_authorization_refresh"),
         Tooltip::new(label),
         observe(|_: On<TapActivate>, mut commands: Commands| {

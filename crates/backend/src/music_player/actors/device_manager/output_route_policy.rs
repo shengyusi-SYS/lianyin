@@ -245,6 +245,25 @@ mod tests {
 }
 
 impl super::DeviceManager {
+    /// Re-enumerating an output cannot clear the route owner's protection.
+    pub(super) fn output_route_policy(
+        state: &super::DeviceManagerState,
+        device_id: &str,
+    ) -> Option<OutputRoutePolicySnapshot> {
+        if device_id.starts_with(super::helpers::REMOTE_DEVICE_PREFIX) {
+            state.remote_devices.get(device_id)?.info.output_route_policy
+        } else {
+            Some(
+                state
+                    .output_route_policies
+                    .get(device_id)?
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .snapshot(),
+            )
+        }
+    }
+
     #[cfg(feature = "sync-kernel")]
     pub(super) fn attach_output_route_policy(
         state: &mut super::DeviceManagerState,
@@ -320,15 +339,19 @@ impl super::DeviceManager {
                     .map(|(id, _)| id.clone()),
             );
             // Close every affected callback before awaiting any original owner exit.
+            let mut removed = Vec::with_capacity(affected.len());
             for id in &affected {
                 Self::publish_precise_route_invalidation(id);
                 Self::attach_output_route_policy(state, myself, id);
-                if let Some(policy) = state.output_route_policies.get(id) {
-                    policy
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .headphones_disconnected();
-                }
+                let version = state.output_route_policies.get(id).map(|policy| {
+                    let mut policy = policy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    policy.headphones_disconnected();
+                    policy.snapshot().version
+                });
+                removed.push((
+                    id.clone(),
+                    crate::music_player::types::DeviceLostReason::HeadphonesDisconnected { version },
+                ));
                 let route = if id == lianyin_share::structs::player_state::DEFAULT_DEVICE_ID {
                     state.default_output_route.clone()
                 } else {
@@ -346,15 +369,7 @@ impl super::DeviceManager {
                 && let Some(zone_manager) = &state.zone_manager
             {
                 let _ = zone_manager.cast(crate::music_player::types::ZoneManagerMessage::DevicesUpdated {
-                    removed: affected
-                        .iter()
-                        .map(|id| {
-                            (
-                                id.clone(),
-                                crate::music_player::types::DeviceLostReason::HeadphonesDisconnected,
-                            )
-                        })
-                        .collect(),
+                    removed,
                     added: Vec::new(),
                     fenced_zone_lifetimes: Default::default(),
                 });

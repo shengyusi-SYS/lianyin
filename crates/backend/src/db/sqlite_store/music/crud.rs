@@ -4,7 +4,7 @@ use super::*;
 use crate::db::sqlite_store::catalog_scope::PUBLIC_SHARED_SCOPE_CTE;
 use crate::{
     db::{PlaylistImportCandidateSnapshot, PublicExactMusicScopeEntry, RequestedResolvedMusicScopeEntry},
-    playlist_import::PlaylistImportCandidate,
+    playlist_file::PlaylistImportCandidate,
 };
 
 const SQLITE_BIND_LIMIT: usize = 999;

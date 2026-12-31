@@ -1,7 +1,9 @@
 //! Shared initial grant editor for invitations, applications and per-peer defaults.
 use super::*;
-use crate::ui::widget::setting_row::{settings_row_with_initial_switch, settings_row_with_real_select};
-use ui_widget::{SelectChanged, SelectOption, SelectProps, design_system as ds};
+use crate::ui::widget::setting_row::{
+    mount_settings_row, settings_row_with_initial_switch, settings_row_with_real_select,
+};
+use ui_widget::{SelectChanged, SelectOption, SelectProps, design_system as ds, focus};
 
 pub(super) const ACTIONS: [(Permissions, &str); 5] = [
     (Permissions::ZONE_TRANSPORT, "zone-clients-transport"),
@@ -65,9 +67,13 @@ fn options(world: &World, labels: impl Iterator<Item = String>, selected: usize)
 
 pub(super) fn grant_editor(world: &mut World, root: Entity, value: ZoneCapabilities, i18n: &I18n) {
     let bits = value.permissions();
-    let props = options(world, PRESETS.iter().map(|key| i18n.t(key)), preset(bits));
+    let initial = preset(bits);
+    let props = options(world, PRESETS.iter().map(|key| i18n.t(key)), initial);
     let custom = world
-        .spawn((column(), bevy_flair::prelude::ClassList::new("zone-custom-actions")))
+        .spawn((
+            focus::flex_node(column(), initial == 3),
+            bevy_flair::prelude::ClassList::new("zone-custom-actions"),
+        ))
         .id();
     world
         .entity_mut(root)
@@ -77,53 +83,71 @@ pub(super) fn grant_editor(world: &mut World, root: Entity, value: ZoneCapabilit
             "",
             props,
             observe(move |ev: On<SelectChanged>, mut commands: Commands| {
-                let choice = ev.value.clone();
+                let next = match ev.value.as_str() {
+                    "0" => Some(Permissions::empty()),
+                    "1" => Some(playback()),
+                    "2" => Some(ZoneCapabilities::CONTROL_AND_EDIT.permissions()),
+                    "3" => None,
+                    _ => return,
+                };
+                let selector = ev.source;
                 commands.queue(move |world: &mut World| {
                     let Some(mut grant) = world.get_mut::<Grant>(root) else {
                         return;
                     };
-                    grant.0 = match choice.as_str() {
-                        "0" => Permissions::empty(),
-                        "1" => playback(),
-                        "2" => ZoneCapabilities::CONTROL_AND_EDIT.permissions(),
-                        "3" => grant.0,
-                        _ => return,
-                    };
-                    custom_switches(world, root, custom, choice == "3");
-                    world.trigger(PolicyEdited { entity: root });
+                    let bits = grant.0;
+                    if let Some(next) = next {
+                        if next != bits {
+                            grant.0 = next;
+                            world.trigger(PolicyEdited { entity: root });
+                        }
+                        focus::set_flex(world, custom, false, selector);
+                    } else {
+                        custom_switches(world, root, custom, bits);
+                        focus::set_flex(world, custom, true, selector);
+                    }
                 });
             }),
             true,
         ))
         .add_child(custom);
-    custom_switches(world, root, custom, preset(bits) == 3);
+    if initial == 3 {
+        custom_switches(world, root, custom, bits);
+    }
 }
 
-fn custom_switches(world: &mut World, root: Entity, custom: Entity, visible: bool) {
-    world.entity_mut(custom).despawn_children();
-    world.get_mut::<Node>(custom).unwrap().display = if visible { Display::Flex } else { Display::None };
-    if !visible {
-        return;
-    }
-    let bits = world.get::<Grant>(root).unwrap().0;
-    for (bit, key) in ACTIONS {
-        let label = world.resource::<I18n>().t(key);
-        world.entity_mut(custom).with_child(settings_row_with_initial_switch(
-            label,
-            String::new(),
-            bits.contains(bit),
-            (
-                observe(bevy::ui_widgets::checkbox_self_update),
-                observe(
-                    move |ev: On<ValueChange<bool>>, mut grants: Query<&mut Grant>, mut commands: Commands| {
-                        if let Ok(mut grant) = grants.get_mut(root) {
-                            grant.0.set(bit, ev.value);
-                            commands.trigger(PolicyEdited { entity: root });
-                        }
-                    },
+#[derive(Component, Clone, Copy)]
+struct GrantToggles([Entity; ACTIONS.len()]);
+
+fn custom_switches(world: &mut World, root: Entity, custom: Entity, bits: Permissions) {
+    let controls = if let Some(&GrantToggles(controls)) = world.get::<GrantToggles>(custom) {
+        controls
+    } else {
+        let controls = ACTIONS.map(|(bit, key)| {
+            let label = world.resource::<I18n>().t(key);
+            let control = ds::switch_control(
+                label.clone(),
+                (
+                    observe(bevy::ui_widgets::checkbox_self_update),
+                    observe(
+                        move |ev: On<ValueChange<bool>>, mut grants: Query<&mut Grant>, mut commands: Commands| {
+                            if let Ok(mut grant) = grants.get_mut(root)
+                                && grant.0.contains(bit) != ev.value
+                            {
+                                grant.0.set(bit, ev.value);
+                                commands.trigger(PolicyEdited { entity: root });
+                            }
+                        },
+                    ),
                 ),
-            ),
-        ));
+            );
+            mount_settings_row(world, custom, label, "", control)
+        });
+        world.entity_mut(custom).insert(GrantToggles(controls));
+        controls
+    };
+    for (id, (flag, _)) in controls.into_iter().zip(ACTIONS) {
+        ds::set_checked(world, id, bits.contains(flag));
     }
 }
 
@@ -189,16 +213,7 @@ pub(crate) fn policy_tab(body: &mut ChildSpawner, peer: EndpointId) -> Entity {
                     return;
                 }
             };
-            let editor = world
-                .spawn(Node {
-                    display: if policy.auto_approve {
-                        Display::Flex
-                    } else {
-                        Display::None
-                    },
-                    ..column()
-                })
-                .id();
+            let editor = world.spawn(focus::flex_node(column(), policy.auto_approve)).id();
             world.entity_mut(root).insert(PolicyDraft {
                 editor,
                 peer,
@@ -219,12 +234,12 @@ pub(crate) fn policy_tab(body: &mut ChildSpawner, peer: EndpointId) -> Entity {
                             move |ev: On<ValueChange<bool>>,
                                   mut drafts: Query<&mut PolicyDraft>,
                                   mut commands: Commands,
-                                  mut nodes: Query<&mut Node>| {
+                                  nodes: Query<&Node>| {
                                 let Ok(mut draft) = drafts.get_mut(root) else { return };
                                 if approve {
                                     draft.draft.auto_approve = ev.value;
-                                    if let Ok(mut node) = nodes.get_mut(editor) {
-                                        node.display = if ev.value { Display::Flex } else { Display::None };
+                                    if let Ok(node) = nodes.get(editor) {
+                                        focus::sync_flex(&mut commands, editor, node, ev.value, ev.source);
                                     }
                                 } else {
                                     draft.draft.auto_accept = ev.value;
@@ -294,9 +309,8 @@ pub(crate) fn open(commands: &mut Commands, source: Entity, from: InviteFrom) {
 }
 
 pub(super) fn peer_name(world: &World, peer: EndpointId) -> String {
-    crate::emit_handler::current_discovered_clients(world)
-        .and_then(|peers| peers.iter().find(|p| p.endpoint_id == peer.to_string()))
-        .map(|peer| discovered_client_name(peer).to_owned())
+    super::known_peer_name(world, peer)
+        .map(str::to_owned)
         .unwrap_or_else(|| peer_display_name(None, &peer.to_string()))
 }
 

@@ -14,7 +14,21 @@ pub(crate) struct MainLibrary {
 }
 
 impl MainLibrary {
-    pub(super) fn active(library: Library) -> Option<Self> {
+    pub(crate) fn current(db: &AppDb) -> anyhow::Result<Option<Self>> {
+        Ok(db.find_default_library()?.and_then(Self::active))
+    }
+
+    /// A long write must still publish to the root selected when it began.
+    pub(crate) fn accepts(db: &AppDb, id: &str, path: &std::path::Path) -> anyhow::Result<bool> {
+        use lianyin_share::structs::invoke::ParentFilter;
+        Ok(db
+            .get_list_library(Some(vec![id.to_owned()]), &ParentFilter::Any)?
+            .into_iter()
+            .filter_map(Self::active)
+            .any(|root| root.path == path && root.path.is_dir()))
+    }
+
+    fn active(library: Library) -> Option<Self> {
         (library.private.is_default
             && library.private.enabled
             && library.private.source.is_none()

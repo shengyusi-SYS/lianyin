@@ -5,9 +5,6 @@ edition = "2024"
 description = "LianYin UI widget library, based on bevy_feathers ThemeToken pattern"
 license = "GPL-3.0-only"
 
-[features]
-design-system = ["dep:bevy_flair"]
-
 [dependencies.bevy_ui_virtual_list]
 workspace = true
 
@@ -28,4 +25,3 @@ workspace = true
 
 [dependencies.bevy_flair]
 workspace = true
-optional = true

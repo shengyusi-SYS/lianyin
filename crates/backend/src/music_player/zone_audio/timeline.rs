@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use uuid::Uuid;
 
-use super::InputSpan;
+use super::{InputSpan, latency::ProducerTiming};
 use crate::music_player::audio_input::timed::{InputTime, SourceClock};
 use crate::music_player::types::ExecutionLivenessGrant;
 
@@ -23,14 +23,20 @@ struct PositionSpan {
     frames: u64,
 }
 
+/// One presentation observation shared by all input lanes of this mix.
+#[derive(Clone, Copy)]
+pub(crate) struct PresentationCursor {
+    frame: u64,
+    buffering: bool,
+}
+
 /// Producer appends before sending PCM. Zone reads/prunes at confirmed output
 /// boundaries, retaining this owner until the old execution has retired.
 pub(crate) struct InputTimeline {
     rate: u32,
-    pub(crate) latency_limit: Option<std::num::NonZeroU32>,
-    pub(crate) file_mix_lead_us: i64,
-    pub(crate) carry_source_time: bool,
-    pub(crate) output_presenting: bool,
+    pub(crate) timing: ProducerTiming,
+    /// A finite mix has no ready input. Previously scheduled audio can still be playing.
+    pub(crate) file_pending: bool,
     pub(crate) prepared_origins: Vec<(InputTime, SourceClock)>,
     /// Submitted overlay EOF remains recoverable until every healthy output reaches it.
     pub(crate) overlay_end: Option<(Uuid, u64)>,
@@ -48,10 +54,8 @@ impl InputTimeline {
     pub(crate) fn new(rate: u32) -> Self {
         Self {
             rate,
-            latency_limit: None,
-            file_mix_lead_us: 0,
-            carry_source_time: false,
-            output_presenting: true,
+            timing: ProducerTiming::default(),
+            file_pending: false,
             prepared_origins: Vec::new(),
             overlay_end: None,
             presentation_origin_us: Some(0),
@@ -61,10 +65,6 @@ impl InputTimeline {
             origins: VecDeque::new(),
             checkpoints: HashMap::new(),
         }
-    }
-
-    pub(crate) fn rate(&self) -> u32 {
-        self.rate
     }
 
     pub(crate) fn set_presentation_origin(&mut self, origin_us: Option<i64>) {
@@ -98,6 +98,7 @@ impl InputTimeline {
     }
 
     pub(crate) fn record_chunk(&mut self, start_us: i64, frames: u64, submitted_us: i64) {
+        self.file_pending = false;
         self.prepared_origins.clear();
         self.chunks.push_back(OutputChunk {
             start_us,
@@ -116,17 +117,39 @@ impl InputTimeline {
         }
     }
 
+    /// End of the last background contribution in the just scheduled interval.
+    /// Encoder lookahead can split an input block across two publications.
+    pub(crate) fn last_chunk_input_end_us(&self, id: Uuid, end_us: i64) -> Option<i64> {
+        let chunk = self.chunks.back()?;
+        let end = chunk.frame + chunk.frames;
+        let span = self
+            .spans
+            .iter()
+            .rev()
+            .find(|span| span.id == id && span.frame < end && span.frame + span.frames > chunk.frame)?;
+        let frames = (span.frame + span.frames).min(end) - chunk.frame;
+        if frames == chunk.frames {
+            // The last Opus fragment has its own rounded timestamp.
+            return Some(end_us);
+        }
+        Some(
+            chunk
+                .start_us
+                .saturating_add((frames * 1_000_000 / u64::from(self.rate)) as i64),
+        )
+    }
+
     /// Split only where a contributing input changes. Each output can then
     /// evaluate the same source times against its own hardware callback.
     pub(crate) fn chunk_source_times(
         &self,
+        first: u64,
         frames: usize,
         submitted_us: i64,
     ) -> Vec<(Range<usize>, Option<PcmSourceTime>)> {
-        if !self.carry_source_time {
+        if !self.timing.carry_source_time {
             return Vec::new();
         }
-        let first = self.produced_frames;
         let end = first + frames as u64;
         let spans: Vec<_> = self
             .origins
@@ -175,11 +198,11 @@ impl InputTimeline {
         first.map(|time| now_us.saturating_sub(time).max(0) as u64 / 1_000)
     }
 
-    fn output_frame_at(&self, boundary_us: i64) -> u64 {
-        let Some(origin_us) = self.presentation_origin_us else {
-            return 0;
-        };
-        self.frame_at(boundary_us, origin_us)
+    pub(crate) fn presentation_at(&self, boundary_us: i64) -> PresentationCursor {
+        let (frame, buffering) = self
+            .presentation_origin_us
+            .map_or((0, false), |origin| self.cursor_at(boundary_us, origin));
+        PresentationCursor { frame, buffering }
     }
 
     // A mix can contain only overlay or padding. Use the submitted source
@@ -197,14 +220,28 @@ impl InputTimeline {
     }
 
     fn frame_at(&self, boundary_us: i64, origin_us: i64) -> u64 {
+        self.cursor_at(boundary_us, origin_us).0
+    }
+
+    fn cursor_at(&self, boundary_us: i64, origin_us: i64) -> (u64, bool) {
         let boundary_us = boundary_us.saturating_sub(origin_us);
         let Some(chunk) = self.chunks.iter().rev().find(|chunk| chunk.start_us <= boundary_us) else {
-            return 0;
+            return (0, false);
         };
         // Chunk timestamps and their durations are rounded independently by the
         // existing PCM contract. Invert that rounding, rather than flooring a
         // second time and losing the final frame at rates such as 44,117 Hz.
-        chunk.frame + self.frame_offset(chunk, boundary_us).min(chunk.frames)
+        let offset = self.frame_offset(chunk, boundary_us).min(chunk.frames);
+        let frame = chunk.frame + offset;
+        // A future interval may already be scheduled. Do not turn the
+        // sub-microsecond rounding of continuous chunks into a visible wait.
+        let between = frame < self.produced_frames
+            && offset == chunk.frames
+            && boundary_us
+                > chunk
+                    .start_us
+                    .saturating_add((chunk.frames * 1_000_000 / u64::from(self.rate)) as i64);
+        (frame, between || (self.file_pending && frame == self.produced_frames))
     }
 
     fn frame_offset(&self, chunk: &OutputChunk, media_us: i64) -> u64 {
@@ -251,13 +288,25 @@ impl InputTimeline {
         PcmSourceTime::from_origins(linear, fixed)
     }
 
-    pub(crate) fn position_frames(&self, id: Uuid, boundary_us: i64) -> u64 {
-        self.input_position_at(id, self.output_frame_at(boundary_us))
+    fn input_cursor(&self, id: Uuid, at: PresentationCursor) -> (u64, bool) {
+        (self.input_position_at(id, at.frame), at.buffering)
+    }
+
+    pub(crate) fn cursor_ms(&self, id: Uuid, base_ms: u64, at: PresentationCursor) -> (u64, bool) {
+        let (frames, buffering) = self.input_cursor(id, at);
+        (base_ms.saturating_add(frames * 1000 / u64::from(self.rate)), buffering)
+    }
+
+    pub(crate) fn overlay_presented(&self, id: Uuid, at: PresentationCursor) -> bool {
+        self.overlay_end
+            .is_some_and(|(ended, frames)| ended == id && self.input_position_at(id, at.frame) >= frames)
     }
 
     pub(crate) fn submitted_input_frames(&self, id: Uuid) -> u64 {
+        // Input EOF is settled on submission to the encoder, including any
+        // retained codec tail. Presentation still uses only published frames.
         self.presentation_origin_us
-            .map_or(0, |_| self.input_position_at(id, self.produced_frames))
+            .map_or(0, |_| self.input_position_at(id, u64::MAX))
     }
 
     /// A RAW overlay can resume later on the output timeline while its input
@@ -294,8 +343,8 @@ impl InputTimeline {
             .unwrap_or_else(|| self.checkpoints.get(&id).copied().unwrap_or(0))
     }
 
-    pub(crate) fn retain_from(&mut self, confirmed_boundary_us: i64) {
-        let frame = self.output_frame_at(confirmed_boundary_us);
+    pub(crate) fn retain_from(&mut self, confirmed: PresentationCursor) {
+        let frame = confirmed.frame;
         let checkpoints = &mut self.checkpoints;
         self.spans.retain_mut(|span| {
             let consumed = frame.saturating_sub(span.frame).min(span.frames);
@@ -318,9 +367,14 @@ impl InputTimeline {
 
     /// Ended/replaced lanes no longer own a resumable cursor. Their submitted
     /// PCM belongs to the output chain and does not depend on this mapping.
-    pub(crate) fn retain_inputs(&mut self, active: &[Uuid]) {
-        self.spans.retain(|span| active.contains(&span.id));
-        self.checkpoints.retain(|id, _| active.contains(id));
+    pub(crate) fn retain_inputs(&mut self, active: impl Fn(Uuid) -> bool) {
+        self.spans.retain(|span| active(span.id));
+        self.checkpoints.retain(|id, _| active(*id));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn position_frames(&self, id: Uuid, boundary_us: i64) -> u64 {
+        self.input_position_at(id, self.presentation_at(boundary_us).frame)
     }
 
     #[cfg(test)]
@@ -336,6 +390,51 @@ mod tests {
     use crate::music_player::audio_input::{buffered::InputTime, timed::SourceClock};
 
     #[test]
+    fn repeated_file_waits_keep_the_pause_cursor_on_the_last_presentable_frame() {
+        let mut timeline = InputTimeline::new(48_000);
+        let id = Uuid::from_u128(1);
+        timeline.record_inputs([InputSpan {
+            id,
+            frame: 0,
+            input_frame: 0,
+            frames: 3 * 960,
+            time: InputTime::Paced,
+            clock: SourceClock::Local,
+        }]);
+        let mut start = 1_000_000;
+        timeline.record_chunk(start, 960, 900_000);
+        for consumed in [960, 1_920] {
+            timeline.file_pending = true;
+            let end = start + 20_000;
+            assert_eq!(
+                timeline.input_cursor(id, timeline.presentation_at(end - 10_000)),
+                (consumed - 480, false)
+            );
+            let now = end + 8_000_000;
+            assert_eq!(
+                timeline.input_cursor(id, timeline.presentation_at(now)),
+                (consumed, true)
+            );
+            timeline.retain_from(timeline.presentation_at(end));
+            start = end + timeline.timing.file_resume_delay_us(end, now);
+            timeline.record_chunk(start, 960, now);
+            // The next interval is already sent. A pause still belongs to the gap.
+            assert_eq!(
+                timeline.input_cursor(id, timeline.presentation_at(now)),
+                (consumed, true)
+            );
+            assert_eq!(
+                timeline.input_cursor(id, timeline.presentation_at(start)),
+                (consumed, false)
+            );
+        }
+        assert_eq!(
+            timeline.input_cursor(id, timeline.presentation_at(start + 20_000)),
+            (2_880, false)
+        );
+    }
+
+    #[test]
     fn sparse_file_overlay_positions_exclude_idle_background_frames() {
         let mut timeline = InputTimeline::new(8_000);
         let input = Uuid::from_u128(71);
@@ -349,11 +448,14 @@ mod tests {
             clock: SourceClock::Local,
         }]);
         timeline.record_chunk(3_000_000, 160, 2_900_000);
-        assert_eq!(timeline.rate(), 8_000);
+        assert_eq!(
+            timeline.cursor_ms(input, 100, timeline.presentation_at(3_010_000)),
+            (110, false)
+        );
         assert_eq!(timeline.position_frames(input, 2_999_999), 0);
         assert_eq!(timeline.position_frames(input, 3_010_000), 80);
         assert_eq!(timeline.position_frames(input, 3_020_000), 160);
-        timeline.retain_from(3_020_000);
+        timeline.retain_from(timeline.presentation_at(3_020_000));
         assert_eq!(timeline.position_frames(input, 4_000_000), 160);
         assert!(!timeline.presented_input(input, 0, 2_999_750, 3_000_000));
         assert!(timeline.presented_input(input, 0, 3_000_000, 3_000_125));
@@ -394,7 +496,7 @@ mod tests {
         assert_eq!(timeline.earliest_source_us(1_105_000), Some(905_000));
         assert_eq!(timeline.earliest_source_us(1_110_000), None);
         // The output can report an audible frame after the short input and its cursor retired.
-        timeline.retain_from(1_120_000);
+        timeline.retain_from(timeline.presentation_at(1_120_000));
         timeline.forget(capture);
         let canonical = CanonicalEndpointClock::new_local_zone_session();
         ready.send_replace(Some(EndpointClockSessionCapability::for_test(
@@ -432,8 +534,8 @@ mod tests {
             ]);
             timeline.record_chunk(1_000_000 + chunk as i64 * 20_000, 960, chunk as i64 * 20_000);
             let boundary = 1_000_000 + (chunk + 1) as i64 * 20_000;
-            timeline.retain_from(boundary);
-            timeline.retain_inputs(&[background]);
+            timeline.retain_from(timeline.presentation_at(boundary));
+            timeline.retain_inputs(|id| id == background);
             assert_eq!(timeline.position_frames(background, boundary), (chunk + 1) * 960);
             assert_eq!(timeline.position_frames(ended_overlay, boundary), 0);
             let retained = ExecutionLivenessGrant::TTL_MS as usize / 20;

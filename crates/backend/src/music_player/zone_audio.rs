@@ -65,6 +65,14 @@ struct Lane {
     consumed_frames: u64,
 }
 
+/// Only a mix made entirely of files can read ahead. An overlay still
+/// constrains how early the background can be committed to the mix.
+#[derive(Clone, Copy)]
+pub(crate) enum FileMix {
+    Background,
+    WithOverlay,
+}
+
 pub(crate) struct ZoneAudioMixer {
     format: SyncSampleFormat,
     background: Option<Lane>,
@@ -84,10 +92,6 @@ impl ZoneAudioMixer {
             duck_gain: 0.25,
             enabled: false,
         }
-    }
-
-    pub(crate) fn overlay_only(&self) -> bool {
-        self.background.is_none() && self.overlay.is_some()
     }
 
     pub(crate) fn set_presenting(&mut self, playing: bool) {
@@ -156,13 +160,20 @@ impl ZoneAudioMixer {
         self.background.is_some() || self.overlay.is_some()
     }
 
-    pub(crate) fn can_read_ahead(&self) -> bool {
-        self.has_inputs()
-            && self
-                .background
-                .iter()
-                .chain(&self.overlay)
-                .all(|lane| lane.input.can_read_ahead)
+    pub(crate) fn file_mix(&self) -> Option<FileMix> {
+        if self
+            .background
+            .iter()
+            .chain(&self.overlay)
+            .any(|lane| !lane.input.can_read_ahead)
+        {
+            return None;
+        }
+        if self.overlay.is_some() {
+            Some(FileMix::WithOverlay)
+        } else {
+            self.background.as_ref().map(|_| FileMix::Background)
+        }
     }
 
     pub(crate) fn prepared_origins(&self) -> Vec<(InputTime, super::audio_input::timed::SourceClock)> {

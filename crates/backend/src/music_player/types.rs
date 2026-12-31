@@ -62,9 +62,10 @@ use crate::music_player::actors::{EndpointClockRegistryMessage, EndpointClockSes
 use crate::music_player::sendspin_adapter::pcm::{
     Gate0AudioPath, Gate0PcmEnqueueOutcome, LocalStartWindowReader, set_player_output_budget,
 };
+use crate::music_player::sync::lifecycle_clock::PreciseLifecycleInstant;
 use crate::music_player::sync::pcm_chunk::SyncPcmChunk;
 
-mod file_delivery;
+mod output_delivery;
 
 pub type AudioDeviceType = cpal::DeviceType;
 pub type StreamId = uuid::Uuid;
@@ -443,7 +444,9 @@ pub enum DeviceLostReason {
         actor_id: ActorId,
     },
     LocalRuntimeError(String),
-    HeadphonesDisconnected,
+    HeadphonesDisconnected {
+        version: Option<u64>,
+    },
     RemoteOffline,
     RemoteDeviceGone,
     RemoteDefaultOutputUnavailable,
@@ -465,7 +468,7 @@ impl std::fmt::Display for DeviceLostReason {
         match self {
             Self::LocalRemoved | Self::LocalRemovedProven { .. } => f.write_str("本地设备被移除"),
             Self::LocalRuntimeError(msg) => write!(f, "本地设备运行时错误: {msg}"),
-            Self::HeadphonesDisconnected => f.write_str("耳机已断开"),
+            Self::HeadphonesDisconnected { .. } => f.write_str("耳机已断开"),
             Self::RemoteOffline => f.write_str("远端节点离线"),
             Self::RemoteDeviceGone => f.write_str("远端设备列表变化"),
             Self::RemoteDefaultOutputUnavailable => f.write_str("远端系统默认输出暂不可用"),
@@ -642,6 +645,34 @@ impl PreciseDeviceDelayUs {
 
     pub fn as_millis_f64(self) -> f64 {
         self.0 as f64 / 1_000.0
+    }
+}
+
+/// Immutable for one attachment. Local opens, peer replays and session
+/// publication compare the same settings, independently of the audio format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreciseOutputSettings {
+    pub device_delay: PreciseDeviceDelayUs,
+    pub target_queue_depth_ms: i64,
+    pub channel_map: Option<OutputChannelMap>,
+}
+
+impl PreciseOutputSettings {
+    #[cfg(test)]
+    pub(crate) fn automatic(target_queue_depth_ms: i64) -> Self {
+        Self::new(PreciseDeviceDelayUs(0), target_queue_depth_ms, None)
+    }
+
+    pub fn new(
+        device_delay: PreciseDeviceDelayUs,
+        target_queue_depth_ms: i64,
+        channel_map: Option<OutputChannelMap>,
+    ) -> Self {
+        Self {
+            device_delay,
+            target_queue_depth_ms,
+            channel_map,
+        }
     }
 }
 
@@ -845,9 +876,7 @@ impl Eq for PreciseAttachReceipt {}
 pub struct AttachedPcmStreamRuntime {
     execution: StreamExecutionTuple,
     transport_metadata: TransportProfileMetadata,
-    device_delay: PreciseDeviceDelayUs,
-    /// 目标队列深度（毫秒），从 attach 请求携带而来的折叠值。
-    target_queue_depth_ms: i64,
+    settings: PreciseOutputSettings,
     stream_format: SyncSampleFormat,
     audio_path: Mutex<Option<Gate0AudioPath>>,
     endpoint_clock_capability: Option<EndpointClockSessionCapability>,
@@ -1036,6 +1065,12 @@ impl AttachedPcmStreamRuntime {
         if let Some(fault) = fault {
             let _ = self.facts.failure.set(PreciseOutputFacts::classify_fault(fault));
         }
+        if self
+            .endpoint_clock_capability()
+            .is_some_and(|clock| !clock.is_current())
+        {
+            self.record_output_failure(lianyin_share::structs::request::PlaybackOutputFailure::ClockInvalidated);
+        }
         self.facts.failure.get().copied()
     }
 
@@ -1055,13 +1090,6 @@ impl AttachedPcmStreamRuntime {
     pub(crate) fn install_renderer_terminal_watch(
         &self,
         decoded: Option<Arc<crate::music_player::quality::progress::ProgressWindow<u64>>>,
-        on_terminal: Arc<
-            dyn Fn(
-                    crate::music_player::sendspin_adapter::output::RendererTerminalObservation,
-                    Option<lianyin_share::structs::request::PlaybackOutputFailure>,
-                ) + Send
-                + Sync,
-        >,
     ) -> anyhow::Result<()> {
         let mut audio_path = self
             .audio_path
@@ -1073,7 +1101,6 @@ impl AttachedPcmStreamRuntime {
                 if let Some(fault) = observation.fault {
                     let _ = facts.failure.set(PreciseOutputFacts::classify_fault(fault));
                 }
-                on_terminal(observation, facts.failure.get().copied());
             },
         );
         let source = crate::music_player::sendspin_adapter::diagnostics::SourceDiagnostics {
@@ -1106,30 +1133,27 @@ impl AttachedPcmStreamRuntime {
         stream_format: SyncSampleFormat,
         endpoint_clock_capability: Option<EndpointClockSessionCapability>,
     ) -> Self {
-        Self::new_with_device_delay(
+        Self::new_with_settings(
             execution,
             transport_metadata,
-            PreciseDeviceDelayUs::new(0).expect("zero device delay is valid"),
-            target_queue_depth_ms,
+            PreciseOutputSettings::automatic(target_queue_depth_ms),
             stream_format,
             endpoint_clock_capability,
         )
     }
 
     #[cfg(test)]
-    pub(crate) fn new_with_device_delay(
+    pub(crate) fn new_with_settings(
         execution: StreamExecutionTuple,
         transport_metadata: TransportProfileMetadata,
-        device_delay: PreciseDeviceDelayUs,
-        target_queue_depth_ms: i64,
+        settings: PreciseOutputSettings,
         stream_format: SyncSampleFormat,
         endpoint_clock_capability: Option<EndpointClockSessionCapability>,
     ) -> Self {
         Self {
             execution,
             transport_metadata,
-            device_delay,
-            target_queue_depth_ms,
+            settings,
             stream_format,
             audio_path: Mutex::new(None),
             endpoint_clock_capability,
@@ -1173,8 +1197,7 @@ impl AttachedPcmStreamRuntime {
     pub(crate) fn with_audio_path(
         execution: StreamExecutionTuple,
         transport_metadata: TransportProfileMetadata,
-        device_delay: PreciseDeviceDelayUs,
-        target_queue_depth_ms: i64,
+        settings: PreciseOutputSettings,
         stream_format: SyncSampleFormat,
         audio_path: Gate0AudioPath,
         endpoint_clock_capability: Option<EndpointClockSessionCapability>,
@@ -1184,14 +1207,13 @@ impl AttachedPcmStreamRuntime {
             media_output: Some(audio_path.media_output.clone()),
             ..PreciseOutputFacts::new(
                 audio_path.gain_control().clone(),
-                Some(audio_path.local_start_window_reader(device_delay)),
+                Some(audio_path.local_start_window_reader(settings.device_delay)),
             )
         });
         Self {
             execution,
             transport_metadata,
-            device_delay,
-            target_queue_depth_ms,
+            settings,
             stream_format,
             audio_path: Mutex::new(Some(audio_path)),
             endpoint_clock_capability,
@@ -1292,15 +1314,27 @@ impl AttachedPcmStreamRuntime {
     ) -> anyhow::Result<Self> {
         let consumer = self.test_pcm_consumer.as_ref().expect("route owns software output");
         let origin = std::time::Instant::now();
-        use crate::music_player::sendspin_adapter::device_format::DevicePcmAdapter;
+        use lianyin_playback_audio::format::DevicePcmAdapter;
         use sendspin::audio::synced_player::test_support::HeadlessPlayerHarness;
-        let mut driver = if let Some((rate, layout)) = device_format {
-            let output = sendspin::audio::AudioFormat {
-                sample_rate: rate,
-                channels: layout.channel_count(),
-                ..format.clone()
+        let mut driver = if device_format.is_some() || self.settings.channel_map.is_some() {
+            let (output, layout) = match device_format {
+                Some((rate, layout)) => (
+                    sendspin::audio::AudioFormat {
+                        sample_rate: rate,
+                        channels: layout.channel_count(),
+                        ..format.clone()
+                    },
+                    Some(layout),
+                ),
+                None => (format.clone(), source_layout),
             };
-            let adapter = DevicePcmAdapter::new(&format, output.clone(), source_layout, Some(layout))?;
+            let adapter = DevicePcmAdapter::new(
+                &format,
+                output.clone(),
+                source_layout,
+                layout,
+                self.settings.channel_map.as_ref(),
+            )?;
             HeadlessPlayerHarness::with_format_adapter(
                 format,
                 output,
@@ -1329,7 +1363,7 @@ impl AttachedPcmStreamRuntime {
             consumer.renderer.clone(),
             consumer.scope,
             clock,
-            self.device_delay,
+            self.settings.device_delay,
         ));
         let (frames, latency_us) = warmup.unwrap_or((player.format().sample_rate as usize / 100, 3_000));
         let _ = driver.render_at(0, latency_us, frames);
@@ -1454,92 +1488,68 @@ impl AttachedPcmStreamRuntime {
             .schedule_prefix(origin_us)
     }
 
+    #[cfg(test)]
     pub(crate) fn enqueue_pcm(&self, chunk: SyncPcmChunk) -> anyhow::Result<()> {
-        self.enqueue_pcm_ref(&chunk)
+        use futures_util::FutureExt;
+        let sent = self
+            .output_delivery(None)?
+            .chunk(&chunk)
+            .now_or_never()
+            .context("test renderer blocked")??;
+        anyhow::ensure!(sent, "retired receiver cannot consume PCM");
+        Ok(())
     }
 
-    pub(crate) fn enqueue_pcm_ref(&self, chunk: &SyncPcmChunk) -> anyhow::Result<()> {
-        let prepared = self.requires_pcm_prefix();
-        anyhow::ensure!(
-            !prepared || self.installed_execution().is_some(),
-            "stream audio arrived before the prepared output was scheduled"
-        );
-        chunk.validate_semantics()?;
-        anyhow::ensure!(
-            chunk.is_opus() == (self.transport_metadata.profile == TransportProfile::Opus)
-                && (!prepared || chunk.format() == self.stream_format),
-            "audio payload differs from the attached transport"
-        );
-        let audio_path = self
-            .audio_path
-            .lock()
-            .map_err(|_| anyhow::anyhow!("audio path poisoned"))?;
-        let Some(audio_path) = audio_path.as_ref() else {
-            #[cfg(test)]
-            {
-                if let Some((player, pcm)) = &self.test_canonical_player {
-                    anyhow::ensure!(self.is_active(), "retired receiver cannot consume PCM");
-                    let outcome = pcm.enqueue_chunk(player, chunk);
-                    if matches!(
-                        outcome,
-                        Gate0PcmEnqueueOutcome::Enqueue(sendspin::audio::EnqueueOutcome::Accepted { .. })
-                    ) {
-                        self.record_test_audio_ingress(chunk);
-                    }
-                    return outcome.into_result();
-                }
-                if let Some(consumer) = &self.test_pcm_consumer {
-                    anyhow::ensure!(self.is_active(), "retired receiver cannot consume PCM");
-                    let frames = chunk.validate_semantics()?.frame_count;
-                    let source_end = chunk.start_usec()
-                        + (u64::from(frames) * 1_000_000 / u64::from(chunk.format().rate_hz())) as i64;
-                    anyhow::ensure!(
-                        matches!(
-                            consumer.renderer.enqueue(consumer.scope, frames as usize),
-                            sendspin::audio::EnqueueOutcome::Accepted { .. }
-                        ),
-                        "receiver renderer rejected ingress"
-                    );
-                    let mut payload = vec![0; chunk.data.len()];
-                    let mut chunk = chunk.clone();
-                    let read = chunk.read_frames(&mut payload, frames);
-                    anyhow::ensure!(
-                        read == frames && chunk.is_end(),
-                        "receiver did not read complete PCM frames"
-                    );
-                    anyhow::ensure!(
-                        matches!(
-                            consumer.renderer.consume(consumer.scope, read as usize),
-                            sendspin::audio::RendererOperationOutcome::Applied
-                        ),
-                        "receiver renderer consumption rejected"
-                    );
-                    let consumed = consumer
-                        .renderer
-                        .consumed_frames(consumer.scope)
-                        .map_err(|error| anyhow::anyhow!("receiver consumed boundary: {error:?}"))?;
-                    self.test_consumed_frames.store(consumed, Ordering::Release);
-                    self.set_test_media_boundary(source_end);
-                    if let Some(observe) = consumer.marker_observer.get() {
-                        observe(&payload, chunk.format());
-                    }
-                    if payload.chunks_exact(4).any(|sample| {
-                        let value = f32::from_le_bytes(sample.try_into().expect("four-byte PCM sample"));
-                        value.is_finite() && value != 0.0
-                    }) {
-                        consumer.nonzero_chunks.fetch_add(1, Ordering::Release);
-                        consumer.consumed_notify.notify_one();
-                    }
-                }
-                self.test_enqueued_chunks.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
+    #[cfg(test)]
+    fn enqueue_hardwareless(&self, chunk: &SyncPcmChunk) -> anyhow::Result<()> {
+        anyhow::ensure!(self.is_active(), "retired receiver cannot consume PCM");
+        if let Some(consumer) = &self.test_pcm_consumer {
+            let frames = chunk.validate_semantics()?.frame_count;
+            let source_end =
+                chunk.start_usec() + (u64::from(frames) * 1_000_000 / u64::from(chunk.format().rate_hz())) as i64;
+            anyhow::ensure!(
+                matches!(
+                    consumer.renderer.enqueue(consumer.scope, frames as usize),
+                    sendspin::audio::EnqueueOutcome::Accepted { .. }
+                ),
+                "receiver renderer rejected ingress"
+            );
+            let mut payload = vec![0; chunk.data.len()];
+            let mut chunk = chunk.clone();
+            let read = chunk.read_frames(&mut payload, frames);
+            anyhow::ensure!(
+                read == frames && chunk.is_end(),
+                "receiver did not read complete PCM frames"
+            );
+            anyhow::ensure!(
+                matches!(
+                    consumer.renderer.consume(consumer.scope, read as usize),
+                    sendspin::audio::RendererOperationOutcome::Applied
+                ),
+                "receiver renderer consumption rejected"
+            );
+            let consumed = consumer
+                .renderer
+                .consumed_frames(consumer.scope)
+                .map_err(|error| anyhow::anyhow!("receiver consumed boundary: {error:?}"))?;
+            self.test_consumed_frames.store(consumed, Ordering::Release);
+            self.set_test_media_boundary(source_end);
+            if let Some(observe) = consumer.marker_observer.get() {
+                observe(&payload, chunk.format());
             }
-            #[cfg(not(test))]
-            anyhow::bail!("canonical PCM runtime has no audio path");
-        };
-        audio_path.enqueue_chunk(chunk).into_result()
+            if payload.chunks_exact(4).any(|sample| {
+                let value = f32::from_le_bytes(sample.try_into().expect("four-byte PCM sample"));
+                value.is_finite() && value != 0.0
+            }) {
+                consumer.nonzero_chunks.fetch_add(1, Ordering::Release);
+                consumer.consumed_notify.notify_one();
+            }
+        }
+        self.test_enqueued_chunks.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_pcm_input(&self) -> anyhow::Result<()> {
         self.try_finish_pcm_input()?.into_result()
     }
@@ -1710,73 +1720,6 @@ impl AttachedPcmStreamRuntime {
         anyhow::bail!("canonical PCM runtime has no audio path")
     }
 
-    pub(crate) fn apply_output_budget(
-        &self,
-        budget: OutputPlaybackBudget,
-    ) -> lianyin_share::structs::request::OutputLatencyFeedback {
-        self.output_latency_feedback(Some(budget))
-    }
-
-    fn record_file_budget(&self, budget: OutputPlaybackBudget) {
-        if self.file_overlays.get().is_some() {
-            self.file_manual_budget.store(
-                matches!(budget, OutputPlaybackBudget::Milliseconds(_)),
-                Ordering::Relaxed,
-            );
-        }
-    }
-
-    pub(crate) fn output_latency_feedback(
-        &self,
-        budget: Option<OutputPlaybackBudget>,
-    ) -> lianyin_share::structs::request::OutputLatencyFeedback {
-        if let Some(budget) = budget {
-            self.record_file_budget(budget);
-        }
-        if budget.is_some_and(|budget| budget != OutputPlaybackBudget::Hold) && self.endpoint_clock_capability.is_some()
-        {
-            self.facts.release_legacy_file();
-        }
-        let file_mix_lead_us = self.file_mix_lead_us();
-        #[cfg(test)]
-        if let Some((player, _)) = &self.test_canonical_player {
-            if let Some(budget) = budget {
-                set_player_output_budget(player, budget);
-            }
-            return lianyin_share::structs::request::OutputLatencyFeedback {
-                muted: player.source_age_muted(),
-                frame: None,
-                file_mix_lead_us,
-            };
-        }
-        let path = self.audio_path.lock().unwrap_or_else(|error| error.into_inner());
-        let budget_muted = path.as_ref().map_or(
-            budget.is_some_and(|budget| budget != OutputPlaybackBudget::Automatic),
-            |path| {
-                if let Some(budget) = budget {
-                    path.apply_output_budget(budget)
-                } else {
-                    path.player().source_age_muted()
-                }
-            },
-        );
-        let frame = if self
-            .endpoint_clock_capability
-            .as_ref()
-            .is_none_or(|clock| clock.is_ready_for_precise_sync())
-        {
-            path.as_ref()
-                .and_then(|path| path.frame_presentation(self.device_delay))
-        } else {
-            None
-        };
-        lianyin_share::structs::request::OutputLatencyFeedback {
-            muted: budget_muted,
-            frame,
-            file_mix_lead_us,
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn consumed_frames(&self) -> anyhow::Result<u64> {
         Ok(self.test_consumed_frames.load(Ordering::Acquire))
@@ -1819,12 +1762,16 @@ impl AttachedPcmStreamRuntime {
         }
     }
 
+    pub(crate) fn output_settings(&self) -> &PreciseOutputSettings {
+        &self.settings
+    }
+
     pub fn target_queue_depth_ms(&self) -> i64 {
-        self.target_queue_depth_ms
+        self.settings.target_queue_depth_ms
     }
 
     pub fn device_delay(&self) -> PreciseDeviceDelayUs {
-        self.device_delay
+        self.settings.device_delay
     }
 
     pub fn is_active(&self) -> bool {
@@ -1902,14 +1849,12 @@ impl AttachedPcmStreamRuntime {
         &self,
         execution: StreamExecutionTuple,
         transport_metadata: &TransportProfileMetadata,
-        device_delay: PreciseDeviceDelayUs,
-        target_queue_depth_ms: i64,
+        settings: &PreciseOutputSettings,
     ) -> bool {
         self.is_active()
             && self.execution == execution
             && &self.transport_metadata == transport_metadata
-            && self.device_delay == device_delay
-            && self.target_queue_depth_ms == target_queue_depth_ms
+            && &self.settings == settings
     }
 
     pub fn pcm_transport_format(&self) -> Option<(u32, u8)> {
@@ -1960,6 +1905,8 @@ pub struct DeviceEligibilityInput {
 pub struct DeviceEligibilityResult {
     pub device_id: DeviceId,
     pub eligible: bool,
+    /// Presentation only. Preparing a stream can still prove a headphone reconnect.
+    pub restricted_route_version: Option<u64>,
     pub exclusion_reason: Option<ExclusionReason>,
     pub runtime_binding_identity: Option<RuntimeBindingIdentity>,
 }
@@ -1985,6 +1932,15 @@ pub(crate) struct PreciseCommittedExecutionReceipt {
     pub mapping: PreciseExecutionMapping,
 }
 
+/// Identity shared by the device reply and all deadlines for one renewal.
+#[derive(Clone, Debug)]
+pub struct ExecutionRenewalRequest {
+    pub request_id: uuid::Uuid,
+    pub execution_id: uuid::Uuid,
+    pub authority_revision: u64,
+    pub device_id: DeviceId,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ExecutionLivenessScope {
     pub stream_id: StreamId,
@@ -1995,6 +1951,21 @@ pub struct ExecutionLivenessScope {
 }
 
 impl ExecutionLivenessScope {
+    pub(crate) fn renewal_scope(
+        response: &lianyin_share::structs::request::RenewZoneExecutionLivenessResponse,
+    ) -> Option<Self> {
+        use lianyin_share::structs::request::RenewZoneExecutionLivenessResponse as Reply;
+        match response {
+            Reply::Accepted(ack) => Some(Self::from(ack)),
+            Reply::OutputTerminated(fact) => Some(Self::from(fact)),
+            Reply::Rejected => None,
+        }
+    }
+
+    pub(crate) fn stream(self) -> StreamExecutionTuple {
+        StreamExecutionTuple::new(self.stream_id, self.generation, self.participant_epoch)
+    }
+
     pub(crate) fn matches_teardown_ack(self, ack: &lianyin_share::structs::request::PreciseTeardownAck) -> bool {
         self.stream_id == ack.stream_id
             && self.generation == ack.generation
@@ -2018,6 +1989,18 @@ impl ExecutionLivenessScope {
     }
 }
 
+impl From<&lianyin_share::structs::request::ExecutionLivenessAck> for ExecutionLivenessScope {
+    fn from(ack: &lianyin_share::structs::request::ExecutionLivenessAck) -> Self {
+        Self {
+            stream_id: ack.stream_id,
+            generation: ack.generation,
+            participant_epoch: ack.participant_epoch,
+            execution_id: ack.execution_id,
+            authority_revision: ack.authority_revision,
+        }
+    }
+}
+
 impl From<&lianyin_share::structs::request::PreciseOutputTermination> for ExecutionLivenessScope {
     fn from(fact: &lianyin_share::structs::request::PreciseOutputTermination) -> Self {
         Self {
@@ -2033,7 +2016,9 @@ impl From<&lianyin_share::structs::request::PreciseOutputTermination> for Execut
 #[derive(Clone, Debug)]
 pub struct ExecutionLivenessGrant {
     scope: ExecutionLivenessScope,
-    deadline: crate::music_player::sync::lifecycle_clock::PreciseLifecycleInstant,
+    deadline: PreciseLifecycleInstant,
+    // Consumed frames and the fixed deadline for the current backlog.
+    pending_consumption: Option<(u64, PreciseLifecycleInstant)>,
     audio_resources_active: bool,
 }
 
@@ -2049,6 +2034,7 @@ impl ExecutionLivenessGrant {
             scope,
             deadline: now.saturating_add(std::time::Duration::from_millis(Self::TTL_MS)),
             audio_resources_active: true,
+            pending_consumption: None,
         }
     }
 
@@ -2070,16 +2056,20 @@ impl ExecutionLivenessGrant {
         self.scope
     }
 
-    pub fn renew<T: Into<crate::music_player::sync::lifecycle_clock::PreciseLifecycleInstant>>(
-        &mut self,
-        scope: ExecutionLivenessScope,
-        now: T,
-    ) -> bool {
-        let now = now.into();
-        if !self.audio_resources_active || self.scope != scope || !self.is_alive(now) {
-            return false;
-        }
-        self.deadline = now.saturating_add(std::time::Duration::from_millis(Self::TTL_MS));
+    /// A live control connection must not renew a stalled output forever.
+    /// Empty or not-yet-due audio carries no consumption deadline.
+    pub(crate) fn renew(&mut self, now: PreciseLifecycleInstant, pending: Option<u64>) -> bool {
+        let next = now.saturating_add(std::time::Duration::from_millis(Self::TTL_MS));
+        self.pending_consumption = match (self.pending_consumption, pending) {
+            (Some((last, deadline)), Some(frames)) if frames == last => {
+                if now >= deadline {
+                    return false;
+                }
+                Some((frames, deadline))
+            }
+            (_, current) => current.map(|frames| (frames, next)),
+        };
+        self.deadline = next;
         true
     }
 
@@ -2144,20 +2134,14 @@ pub enum PreciseExecutionEvent {
         participant_epoch: u64,
         failure: PreciseParticipantFailure,
     },
-    PresentationBoundary {
-        execution_id: uuid::Uuid,
-        authority_revision: u64,
-        device_id: DeviceId,
-        participant_epoch: u64,
-        boundary_zone_us: i64,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreciseParticipantFailure {
     Source(lianyin_share::structs::request::PlaybackSourceFailure),
     TransportDisconnected,
-    /// The PCM request failed; this does not establish connection closure.
+    ClockInvalidated,
+    /// This stream stopped accepting audio. The device session may still be usable.
     PcmStreamFailed,
     TransportMalformed,
     RendererTerminal,
@@ -2167,12 +2151,17 @@ pub enum PreciseParticipantFailure {
 }
 
 impl PreciseParticipantFailure {
+    pub(crate) fn can_retry_binding(self) -> bool {
+        matches!(
+            self,
+            Self::TransportDisconnected | Self::PcmStreamFailed | Self::ClockInvalidated | Self::LivenessExpired
+        )
+    }
+
     pub(crate) fn recoverable(self) -> bool {
         use lianyin_share::structs::request::{PlaybackSourceCause as Cause, PlaybackSourceIo as Io};
         match self {
-            Self::TransportDisconnected | Self::PcmStreamFailed | Self::RouteInvalidated | Self::LivenessExpired => {
-                true
-            }
+            Self::RouteInvalidated => true,
             Self::Source(failure) => matches!(
                 failure.cause,
                 Cause::TransportTimeout
@@ -2189,17 +2178,21 @@ impl PreciseParticipantFailure {
                             | Io::NotConnected
                     )
             ),
-            _ => false,
+            other => other.can_retry_binding(),
         }
     }
 }
 
 impl From<lianyin_share::structs::request::PlaybackOutputFailure> for PreciseParticipantFailure {
     fn from(failure: lianyin_share::structs::request::PlaybackOutputFailure) -> Self {
+        use lianyin_share::structs::request::PlaybackOutputFailure;
         match failure {
-            lianyin_share::structs::request::PlaybackOutputFailure::Source(failure) => Self::Source(failure),
-            lianyin_share::structs::request::PlaybackOutputFailure::RouteInvalidated => Self::RouteInvalidated,
-            lianyin_share::structs::request::PlaybackOutputFailure::RendererTerminal => Self::RendererTerminal,
+            PlaybackOutputFailure::Source(failure) => Self::Source(failure),
+            PlaybackOutputFailure::RouteInvalidated => Self::RouteInvalidated,
+            PlaybackOutputFailure::RendererTerminal => Self::RendererTerminal,
+            PlaybackOutputFailure::ClockInvalidated => Self::ClockInvalidated,
+            PlaybackOutputFailure::StreamInterrupted => Self::PcmStreamFailed,
+            PlaybackOutputFailure::InvalidAudio => Self::TransportMalformed,
         }
     }
 }
@@ -2315,8 +2308,7 @@ pub(crate) struct PendingPreciseAttachAttempt {
     pub(crate) device_actor_instance_id: u64,
     pub(crate) runtime_binding_identity: RuntimeBindingIdentity,
     pub(crate) transport_metadata: TransportProfileMetadata,
-    pub(crate) device_delay: PreciseDeviceDelayUs,
-    pub(crate) target_queue_depth_ms: i64,
+    pub(crate) settings: PreciseOutputSettings,
     pub(crate) file: Option<lianyin_share::structs::request::FileSupplyDescriptor>,
 }
 
@@ -2533,6 +2525,8 @@ pub enum PreciseCommitError {
     LivenessExpired(Vec<DeviceId>),
     #[error("The default region uses the original file when available")]
     FixedDefaultTransport,
+    #[error("Input {input} is unavailable on output {device}")]
+    OutputPortUnavailable { device: DeviceId, input: u16 },
     #[error("Zone owner projection commit failed")]
     OwnerCommitFailed,
 }
@@ -2710,31 +2704,6 @@ pub enum SourceManagerMessage {
         action: super::audio_input::capture::CaptureAction,
         reply: RpcReplyPort<anyhow::Result<Option<std::sync::Arc<super::audio_input::live::LiveInput>>>>,
     },
-    /// 获取音轨信息（不加载到播放器）
-    GetTrackInfo {
-        file_path: String,
-        reply: RpcReplyPort<anyhow::Result<TrackInfo>>,
-    },
-    /// 获取音轨的音频格式信息
-    GetAudioFormat {
-        file_path: String,
-        reply: RpcReplyPort<anyhow::Result<AudioFormatInfo>>,
-    },
-}
-
-/// 音频格式信息
-///
-/// 描述音频文件的技术参数，用于设备配置和重采样决策。
-#[derive(Debug, Clone)]
-pub struct AudioFormatInfo {
-    /// 采样率 (Hz)
-    pub sample_rate: u32,
-    /// 声道数
-    pub channels: u8,
-    /// 位深度
-    pub bit_depth: BitDepth,
-    /// 时长 (毫秒)
-    pub duration_ms: u64,
 }
 
 // ============================================================================
@@ -2818,6 +2787,8 @@ pub(crate) struct CommittedLocalDeviceSnapshot {
     /// Visibility retains this fact while the default runtime is unavailable.
     pub(crate) default_occupancy: DeviceOccupancy,
     pub(crate) default_projection: DefaultDeviceProjectionSnapshot,
+    /// Preferred stream width for editing and validating the system default.
+    pub(crate) default_output_channels: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -3187,8 +3158,7 @@ pub enum DeviceManagerMessage {
     ResumeRemoteRelationOutputRoute {
         zone_id: ZoneId,
         device_id: DeviceId,
-        operation_id: uuid::Uuid,
-        observed_version: u64,
+        resume: RemoteRouteResume,
         reply: RpcReplyPort<bool>,
     },
     RemoteRelationOutputRouteResumed {
@@ -3245,7 +3215,7 @@ pub enum DeviceManagerMessage {
     DeviceDisabled {
         device_id: DeviceId,
     },
-    /// 标记设备进入运行时错误态（由 LocalDevice `RuntimeError` 转发）
+    /// 整台本机设备失效时清理设备占用。单个输出失败由原执行的续租回执交付。
     ///
     /// 不走 cpal diff（驱动错 ≠ 拔出）：直接构造单条
     /// `DevicesUpdated(removed=[(id, LocalRuntimeError(error))], added=[])`
@@ -3502,7 +3472,7 @@ pub enum LoadSource {
         resource: lianyin_share::structs::resource::ResourceReadConstraint,
         /// Present after first read confirmation; consumers reuse it without a second HEAD.
         file_size: Option<u64>,
-        /// 远端 detail.format hint（只用于本地 probe 结果差异诊断，不是 finalize 真源）
+        /// 读端选择解析器的提示。文件发布与解码仍以实际字节为准。
         format_hint: Option<String>,
         /// Optional facts from the selected owner's existing range probe.
         derivation: lianyin_share::structs::resource::FileDerivation,
@@ -3549,26 +3519,59 @@ impl LoadSource {
         })
     }
 
-    /// A receiver can open these bytes through the existing catalog or relay grant.
-    pub(crate) fn can_offer_file_to_peer(&self) -> bool {
-        match self {
-            Self::QueueAudio { .. } => false,
-            Self::LocalFile { music_id, resource, .. } => {
-                music_id.is_some()
-                    && resource
-                        .as_ref()
-                        .is_some_and(|r| r.transfer_constraint().version.is_some() || r.content_key.is_some())
-            }
-            Self::External { target, .. } => target.resource.version.is_some() || target.resource.content_key.is_some(),
-            Self::RemoteStream {
-                target: RemoteAudioTarget::Relay { .. },
+    /// Use the same catalog identity and transferable facts when deciding on
+    /// distributed playback and issuing the actual read grant. A relay cannot
+    /// be relayed again, and a local path alone is not a catalog identity.
+    pub(super) fn peer_file(&self) -> Option<PeerFile<'_>> {
+        Some(match self {
+            Self::LocalFile {
+                music_id: Some(id),
+                resource,
+                acquisition,
                 ..
-            } => false,
+            } => PeerFile {
+                endpoint: None,
+                music_id: id,
+                resource: resource
+                    .as_ref()
+                    .map(LocalResourceReadIdentity::transfer_constraint)
+                    .unwrap_or_default(),
+                acquisition,
+            },
+            Self::External { target, acquisition } => PeerFile {
+                endpoint: None,
+                music_id: &target.music_id,
+                resource: target.resource.clone(),
+                acquisition,
+            },
             Self::RemoteStream {
-                resource, file_size, ..
-            } => resource.version.is_some() || resource.content_key.is_some() || file_size.is_none(),
-        }
+                source_endpoint,
+                target: RemoteAudioTarget::Library { music_id },
+                resource,
+                acquisition,
+                ..
+            } => PeerFile {
+                endpoint: Some(source_endpoint),
+                music_id,
+                resource: resource.clone(),
+                acquisition,
+            },
+            _ => return None,
+        })
     }
+
+    pub(crate) fn can_offer_file_to_peer(&self) -> bool {
+        self.peer_file()
+            .is_some_and(|file| file.resource.version.is_some() || file.resource.content_key.is_some())
+    }
+}
+
+/// Borrow the active acquisition only while preparing the transfer.
+pub(super) struct PeerFile<'a> {
+    pub endpoint: Option<&'a str>,
+    pub music_id: &'a MusicId,
+    pub resource: lianyin_share::structs::resource::ResourceReadConstraint,
+    pub acquisition: &'a Option<Arc<super::file_range::PlaybackFileDownload>>,
 }
 
 impl std::fmt::Debug for LoadSource {
@@ -3595,7 +3598,7 @@ mod tests {
 
     use super::{
         CleanupGeneration, DeviceRuntimeCleanupRetrySender, ExecutionBindingIdentity, RemoteAudioTarget,
-        RuntimeBindingIdentity, SessionLifecycleReason,
+        RuntimeBindingIdentity,
     };
 
     #[test]
@@ -3713,41 +3716,19 @@ mod tests {
         assert!(!sender.try_enqueue(("closed".to_string(), generation)));
         assert!(!in_flight.contains("closed", generation));
     }
-
-    #[test]
-    fn session_lifecycle_reason_variants_count() {
-        let reasons = [
-            SessionLifecycleReason::UserRelease,
-            SessionLifecycleReason::Disconnected,
-            SessionLifecycleReason::DeviceRemoved,
-            SessionLifecycleReason::DeviceInstanceChanged,
-            SessionLifecycleReason::PermissionRevoked,
-            SessionLifecycleReason::IdleTimeout,
-            SessionLifecycleReason::SameEndpointReplaced,
-            SessionLifecycleReason::RuntimeError,
-            SessionLifecycleReason::Shutdown,
-        ];
-        assert_eq!(reasons.len(), 9);
-    }
 }
 
 /// 本地设备消息
 ///
-/// LocalDevice 是实际执行音频输出的 Actor，使用 rodio 进行解码和播放。
-/// 每个 LocalDevice 实例对应一个物理音频输出设备。
+/// 每个 LocalDevice 实例管理一个本机输出的各会话。远端代理复用设备消息协议。
 pub(crate) enum LocalDeviceMessage {
     #[cfg(test)]
     InspectTestOutputs {
         reply: RpcReplyPort<Vec<(SessionId, Option<Arc<AttachedPcmStreamRuntime>>, bool)>>,
     },
-    ResumeOutputRoute {
-        observed_version: u64,
-        reply: RpcReplyPort<
-            Result<
-                lianyin_share::structs::request::ResumeOutputRouteResponse,
-                crate::endpoint_client::DeviceControlError,
-            >,
-        >,
+    ResumeRemoteOutputRoute {
+        resume: RemoteRouteResume,
+        reply: RpcReplyPort<bool>,
     },
 
     #[cfg(test)]
@@ -3792,10 +3773,7 @@ pub(crate) enum LocalDeviceMessage {
         transport_role: PreciseTransportRole,
         reuse_output_from: Option<uuid::Uuid>,
         transport_metadata: TransportProfileMetadata,
-        device_delay: PreciseDeviceDelayUs,
-        /// 目标队列深度（毫秒），从 attach 请求携带的折叠值。
-        target_queue_depth_ms: i64,
-        /// Phase B: Zone 级 broadcast sender（per-device consumer 通过 subscribe 获取 chunk）
+        settings: PreciseOutputSettings,
         reply: RpcReplyPort<Result<PreciseAttachReceipt, PreciseAttachError>>,
     },
     /// Outbound attach progress for the proxy that owns this reservation.
@@ -3889,22 +3867,11 @@ pub(crate) enum LocalDeviceMessage {
     ListRemotePipelineSessions {
         reply: RpcReplyPort<Vec<SessionId>>,
     },
-    /// 设置 Zone 引用，用于资源错误及执行结果交接。
-    SetZoneRef {
-        session_id: SessionId,
+    /// The remote proxy reports connection and clock changes to its owning Zone.
+    SetRemoteZoneRef {
         zone_ref: ractor::ActorRef<ZoneMessage>,
     },
 
-    /// 运行时错误（rodio 回调 / cpal stream 错误时 LocalDevice 自身 cast）
-    ///
-    /// handle 中转发 `DeviceManagerMessage::MarkDeviceError`，由 DeviceManager
-    /// 构造 `DevicesUpdated(removed=[(id, LocalRuntimeError(msg))], added=[])`
-    /// 并 cast 到 ZoneManager。`RemoteDeviceProxy` 亦复用本消息类型，
-    /// 在其 handler 中按 no-op 处理（INF-5 前置）。
-    RuntimeError {
-        session_id: Option<SessionId>,
-        msg: String,
-    },
     /// 重置 generation tombstone（新 session 建立时由 RequestHandler 发送）
     ///
     /// 当远端 Desktop 通过 `device_request` 新建 session 时，该新的控制者
@@ -3915,6 +3882,8 @@ pub(crate) enum LocalDeviceMessage {
 #[derive(Clone, Debug)]
 pub struct FileSupplyInput {
     pub source: LoadSource,
+    /// Local decoder selection only. This is not part of a grant or reader identity.
+    pub(crate) format_hint: Option<&'static str>,
     pub track_id: uuid::Uuid,
     pub position_ms: u64,
 }
@@ -3955,7 +3924,7 @@ impl FileSupplyInput {
 }
 
 #[derive(Clone, Debug)]
-pub enum FileSupplyClock {
+pub enum OutputClock {
     Zone,
     Peer(Option<EndpointClockSessionCapability>),
 }
@@ -3968,7 +3937,7 @@ pub enum RemoteZoneStreamAttachUpdate {
 pub enum PreciseTransportRole {
     File {
         input: FileSupplyInput,
-        clock: FileSupplyClock,
+        clock: OutputClock,
         overlays: Option<crate::music_player::sync::file_overlay::FileOverlayBus>,
         prepared: Option<Box<crate::music_player::actors::local_device::OutputFile>>,
         admission_cancel: Option<tokio_util::sync::CancellationToken>,
@@ -5033,10 +5002,12 @@ pub(crate) enum ZoneMessage {
         device_id: DeviceId,
         actor_id: ractor::ActorId,
     },
-    /// Explicit device addition may release only this output while the Zone is playing.
-    ResumeAddedOutput {
+    /// Release only this output while playing. True means its protection
+    /// was lifted, not that playback admission has finished.
+    ResumeZoneOutput {
         device_id: DeviceId,
-        reply: RpcReplyPort<Result<(), PreciseCommitError>>,
+        observed_version: Option<u64>,
+        reply: RpcReplyPort<Result<bool, PreciseCommitError>>,
     },
     OutputRoutePlayResumed {
         had_restricted_outputs: bool,
@@ -5158,18 +5129,10 @@ pub(crate) enum ZoneMessage {
         authority_revision: u64,
     },
     PreciseExecutionLivenessRenewed {
-        request_id: uuid::Uuid,
-        execution_id: uuid::Uuid,
-        authority_revision: u64,
-        device_id: DeviceId,
+        request: ExecutionRenewalRequest,
         response: Option<lianyin_share::structs::request::RenewZoneExecutionLivenessResponse>,
     },
-    PreciseExecutionLivenessRenewTimedOut {
-        request_id: uuid::Uuid,
-        execution_id: uuid::Uuid,
-        authority_revision: u64,
-        device_id: DeviceId,
-    },
+    PreciseExecutionLivenessRenewTimedOut(ExecutionRenewalRequest),
     /// A successor accepted the exact formerly retained output.
     SeekOutputClaimed {
         device_id: DeviceId,
@@ -5201,8 +5164,6 @@ pub(crate) enum ZoneMessage {
     },
     PreciseExecutionEvent(PreciseExecutionEvent),
     PreciseRecoveryDeadlineExpired(PreciseRecoveryDeadline),
-    /// One scoped wake while file readers wait in the original recovery window.
-    CompletePreciseMemberRemoval,
     CompletePreciseFailureCleanup {
         execution_id: uuid::Uuid,
         authority_revision: u64,
@@ -5225,12 +5186,6 @@ pub(crate) enum ZoneMessage {
     /// 如果当前播放歌曲的唯一远端来源就是被撤销的端点，自动跳下一首。
     EndpointRevoked {
         endpoint_id: String,
-    },
-
-    // P2: Flapping 去抖 — 远端设备离线确认延迟到期
-    /// 远端设备 flapping 去抖窗口到期，确认标记为 Offline
-    FlappingDebounceExpired {
-        device_id: DeviceId,
     },
 }
 
@@ -5288,22 +5243,6 @@ pub enum SampleRateConverterMessage {
     Convert {
         input: AudioBuffer,
         target_rate: u32,
-        reply: RpcReplyPort<AudioBuffer>,
-    },
-}
-
-/// 音频路由器消息（预留）
-///
-/// TODO: 阶段2 - 多声道路由时实现
-/// 用于将音频声道映射到不同输出设备。
-#[allow(dead_code)]
-pub enum AudioRouterMessage {
-    /// 设置声道路由配置
-    SetChannelRouting { zone_id: ZoneId, routing: ChannelRouting },
-    /// 执行声道映射
-    MapChannels {
-        input: AudioBuffer,
-        mapping: ChannelMapping,
         reply: RpcReplyPort<AudioBuffer>,
     },
 }
@@ -5385,8 +5324,6 @@ pub struct PipelineData {
     pub cleanup_pending_execution: Option<StreamExecutionTuple>,
     pub backend_session_revision: u64,
     pub transport_metadata: Option<TransportProfileMetadata>,
-    pub device_delay: Option<PreciseDeviceDelayUs>,
-    pub target_queue_depth_ms: Option<i64>,
     pub attached_pcm_runtime: Option<Arc<AttachedPcmStreamRuntime>>,
     pub precise_output_open: bool,
     pub broadcast_sender: Option<tokio::sync::broadcast::Sender<SyncPcmChunk>>,
@@ -5394,9 +5331,7 @@ pub struct PipelineData {
     pub push_stop_flag: Arc<AtomicBool>,
 }
 
-/// Session 生命周期与 pipeline evict 的统一原因枚举。
-///
-/// 前 7 个变体用于 session release 路径，全部 9 个变体用于 pipeline evict 路径。
+/// 会话释放与输出管线退出共用的原因。单次播放故障保留在原执行上。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionLifecycleReason {
     /// 远端显式调用 device_release
@@ -5413,9 +5348,6 @@ pub enum SessionLifecycleReason {
     IdleTimeout,
     /// 同一端点已有 Active session，新 device_request 触发旧 session 替换
     SameEndpointReplaced,
-
-    /// 运行时错误（仅 pipeline evict 路径）
-    RuntimeError,
     /// Actor 关闭（仅 pipeline evict 路径）
     Shutdown,
 }
@@ -5431,10 +5363,16 @@ impl std::fmt::Display for SessionLifecycleReason {
             Self::IdleTimeout => f.write_str("空闲超时"),
             Self::SameEndpointReplaced => f.write_str("同端点替换"),
 
-            Self::RuntimeError => f.write_str("运行时错误"),
             Self::Shutdown => f.write_str("关闭"),
         }
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct RemoteRouteResume {
+    pub operation_id: uuid::Uuid,
+    pub observed_version: u64,
+    pub cancellation: tokio_util::sync::CancellationToken,
 }
 
 pub(crate) enum OutputRouteResumeTarget {
@@ -5444,12 +5382,6 @@ pub(crate) enum OutputRouteResumeTarget {
         remote: bool,
     },
     UnavailableRemoteDefault(DeviceId),
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct RemoteSourceRelayGrant {
-    pub(crate) relay_id: String,
-    pub(crate) relay_token: String,
 }
 
 #[cfg(test)]

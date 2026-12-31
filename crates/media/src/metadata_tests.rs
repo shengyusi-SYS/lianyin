@@ -112,11 +112,14 @@ fn minimal_aiff_pcm_bytes() -> Vec<u8> {
 
 #[test]
 fn is_audio_file_accepts_supported_and_rejects_unsupported_scan_extensions() {
-    for extension in ["mp3", "flac", "wav", "aac", "m4a", "ogg", "aiff", "aif"] {
+    for extension in [
+        "mp3", "flac", "wave", "aac", "m4a", "ogg", "aiff", "aif", "Opus", "oga", "aifc", "adts", "mp2", "ape", "wv",
+        "mka", "weba", "m4b", "dsf", "dff",
+    ] {
         assert!(is_audio_file(PathBuf::from(format!("track.{extension}")).as_path()));
     }
 
-    for extension in ["wma", "alac", "ape", "wv", "dsf", "dff", "opus"] {
+    for extension in ["wma", "alac", "mp4", "webm"] {
         assert!(!is_audio_file(PathBuf::from(format!("track.{extension}")).as_path()));
     }
 }
@@ -496,4 +499,24 @@ fn e10_auxiliary_metadata_survives_cover_failure_and_retries() {
         super::metadata::scrape_external_music_metadata(Box::new(file), "track.flac".into(), size, true).unwrap();
     assert_eq!(tags.embedded_cover.as_deref(), Some(png_fixture(1, 1).as_slice()));
     assert!(tags.music.meta.cover_hash.is_empty());
+}
+
+// FFmpeg anullsrc, 48 kHz stereo. MKV uses millisecond ticks and ADTS starts with ID3.
+#[test]
+fn original_container_and_track_clock_survive_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source.part");
+    fs::write(&path, include_bytes!("metadata/fixtures/opus.mka")).unwrap();
+    let music = scrape_local_move_metadata(&path).unwrap();
+    assert_eq!(music.detail.codec, "opus");
+    assert_eq!(music.detail.bits_per_sample, 0);
+    assert!(
+        (1200..=1210).contains(&music.meta.duration_ms),
+        "{}",
+        music.meta.duration_ms
+    );
+    assert_eq!(probe_preferred_audio_extension(&path).unwrap(), Some("mka"));
+
+    fs::write(&path, include_bytes!("metadata/fixtures/tagged.aac")).unwrap();
+    assert_eq!(probe_preferred_audio_extension(&path).unwrap(), Some("aac"));
 }

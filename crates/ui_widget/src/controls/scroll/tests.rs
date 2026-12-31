@@ -145,7 +145,6 @@ fn self_owned_growth_navigation_waits_for_layout() {
 
 // T2: public slider scene + native slider observers + raw touch Scroll input.
 // Layout/hit testing is supplied in memory; value and scroll consumers are real.
-#[cfg(feature = "design-system")]
 #[test]
 fn design_slider_captures_touch_without_scrolling_its_parent_and_releases_it() {
     use crate::design_system::{self as ds, DesignSystemPlugin};

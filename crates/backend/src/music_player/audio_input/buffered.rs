@@ -348,9 +348,9 @@ impl BufferedInput {
         }
         let input_samples = precise_producer_chunk_frames(input_format.rate_hz()).ok_or(InputFeedError::Format)?
             * usize::from(input_format.channels);
-        // A blocking CAF Range read needs a wakeup when the consumer stops.
-        let caf_finished = match &input.reader {
-            SampleReader::Caf(file) => file.reader_cancel().map(|reader_cancel| {
+        // A blocking decoder Range read needs a wakeup when the consumer stops.
+        let direct_finished = match &input.reader {
+            SampleReader::Direct(file) => file.reader_cancel().map(|reader_cancel| {
                 let finished = CancellationToken::new();
                 let guard = finished.clone().drop_guard();
                 let cancellation = feed.cancellation.clone();
@@ -416,7 +416,7 @@ impl BufferedInput {
                     }
                 }
             }));
-            drop(caf_finished);
+            drop(direct_finished);
             let outcome = result.unwrap_or_else(|_| unobserved_failure());
             if !feed.cancellation.is_cancelled() {
                 let _ = tokio::runtime::Handle::current().block_on(feed.finish(outcome));

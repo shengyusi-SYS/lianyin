@@ -47,6 +47,31 @@ pub fn is_displayed(world: &World, entity: Entity) -> bool {
         })
 }
 
+fn flex_display(visible: bool) -> Display {
+    if visible { Display::Flex } else { Display::None }
+}
+
+/// Initial layout and keyboard visibility for a retained group of controls.
+/// A hidden layout alone does not exclude descendants from Tab navigation.
+pub fn flex_node(mut node: Node, visible: bool) -> impl Bundle {
+    node.display = flex_display(visible);
+    (node, TabNavigationDisabled(!visible))
+}
+
+/// Update a retained flex group or control. Hiding hands focus to a surviving
+/// control, showing restores keyboard navigation without taking focus.
+pub fn set_flex(world: &mut World, root: Entity, visible: bool, destination: Entity) {
+    set_display(world, root, flex_display(visible), destination);
+}
+
+/// Query-based counterpart for roots initialized with `flex_node` or `set_flex`.
+/// Do not enqueue a world command when the group already has the requested state.
+pub fn sync_flex(commands: &mut Commands, root: Entity, node: &Node, visible: bool, destination: Entity) {
+    if node.display != flex_display(visible) {
+        commands.queue(move |world: &mut World| set_flex(world, root, visible, destination));
+    }
+}
+
 /// Set a locally owned display state and its matching sequential-navigation gate.
 /// Callers own both `Node.display` and `TabNavigationDisabled` on this root.
 /// Hiding also hands off focus; showing never steals it. This does not submit or

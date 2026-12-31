@@ -7,11 +7,11 @@ use crate::ui::{
 };
 use crate::{plugin::svg_icon::ResSvgIcons, ui::popup::PopupLayer};
 use bevy::ecs::relationship::RelatedSpawner;
+use bevy::ui_widgets::observe;
 use bevy::{
     input_focus::{AutoFocus, tab_navigation::TabNavigationDisabled},
     picking::Pickable,
 };
-use bevy::{ui::InteractionDisabled, ui_widgets::observe};
 use bevy_flair::prelude::ClassList;
 use bevy_resvg::prelude::UiSvg;
 use ui_widget::design_system as ds;
@@ -391,15 +391,7 @@ pub(super) fn resolve(world: &mut World, button: Entity, access: Access) {
     } else {
         world.entity_mut(button).insert(TabNavigationDisabled(true));
     }
-    set_disabled(world, button, busy || !ready);
-}
-
-fn set_disabled(world: &mut World, button: Entity, disabled: bool) {
-    if disabled {
-        world.entity_mut(button).insert(InteractionDisabled);
-    } else {
-        world.entity_mut(button).remove::<InteractionDisabled>();
-    }
+    ds::set_disabled(world, button, busy || !ready);
 }
 
 /// Keep the default close behavior during reads. Only an actual write is modal.
@@ -418,6 +410,6 @@ pub(super) fn submitting(world: &mut World, root: Entity, busy: bool) {
         })
         .collect();
     for button in controls {
-        set_disabled(world, button, busy);
+        ds::set_disabled(world, button, busy);
     }
 }

@@ -29,18 +29,16 @@ use bevy::{
         system::{Commands, Query},
     },
     picking::Pickable,
+    prelude::{Bundle, ChildSpawner, Children, SpawnRelated, SpawnWith},
     reflect::{Reflect, prelude::ReflectDefault},
-    text::{LineBreak, TextLayout},
-    ui::{
-        AlignItems, BorderRadius, Display, FlexDirection, GlobalZIndex, Node, Overflow, PositionType, UiRect, Val,
-        widget::Text,
-    },
+    ui::{AlignItems, BorderRadius, Display, FlexDirection, GlobalZIndex, Node, Overflow, PositionType, UiRect, Val},
+    ui_widgets::observe,
 };
 use std::time::Duration;
 
 use crate::{
     font_styles::InheritableFont,
-    theme::{Elevation, ThemeBackgroundColor, ThemeBorderColor, ThemeBoxShadow, ThemeFontColor, ThemedText},
+    theme::{Elevation, ThemeBackgroundColor, ThemeBoxShadow, ThemeFontColor},
     tokens,
 };
 
@@ -128,7 +126,7 @@ pub struct ToastStatusIcon {
 
 /// 单个 Toast 项
 #[derive(Component)]
-struct ToastItem {
+pub struct ToastItem {
     deadline: Option<Instant>,
 }
 
@@ -172,67 +170,79 @@ fn on_show_toast(ev: On<ShowToast>, q_container: Query<Entity, With<ToastContain
 
 // ─── Toast 项 Bundle 构建 ────────────────────────────────
 
-/// 构建单条 Toast 消息 Bundle
-///
-/// 包含背景色、文本色、计时器及文本子节点。
-/// `duration_ms == 0` 持续显示，由调用者提供关闭操作；可追加动作子节点。
-pub fn toast_item_bundle(message: &str, level: &ToastLevel, duration_ms: u64) -> impl bevy::ecs::bundle::Bundle {
+/// 关闭按钮的本地化名称和 SVG 由宿主提供。
+#[derive(Component)]
+pub struct ToastCloseButton;
+
+/// 仅关闭触发操作所属的提示。允许操作和到期同帧发生。
+pub fn dismiss_on_activate(toast: Entity) -> impl Bundle {
+    observe(move |_: On<crate::TapActivate>, mut commands: Commands| {
+        commands.entity(toast).try_despawn();
+    })
+}
+
+/// 零时长保持可见。多项操作可直接作为下一行追加到根节点。
+pub fn toast_item_bundle(message: &str, level: &ToastLevel, duration_ms: u64) -> impl Bundle {
+    toast_with_action(message, level, duration_ms, |_, _| {})
+}
+
+/// 短操作插在消息与关闭按钮之间，回调拿到该条提示的实体。
+pub fn toast_with_action(
+    message: &str,
+    level: &ToastLevel,
+    duration_ms: u64,
+    action: impl FnOnce(&mut ChildSpawner, Entity) + Send + Sync + 'static,
+) -> impl Bundle {
+    let level = level.clone();
+    let text = message.to_owned();
     (
         Node {
-            display: Display::Flex,
-            align_items: AlignItems::FlexStart,
-            width: Val::Px(360.0),
+            flex_direction: FlexDirection::Column,
             max_width: Val::Percent(100.0),
             max_height: Val::Vh(30.0),
             flex_shrink: 0.0,
-            column_gap: Val::Px(8.0),
-            padding: UiRect::axes(Val::Px(12.0), Val::Px(9.0)),
-            border: UiRect::all(Val::Px(1.0)),
-            border_radius: BorderRadius::all(Val::Px(10.0)),
+            row_gap: Val::Px(8.0),
+            padding: UiRect::new(Val::Px(16.0), Val::Px(8.0), Val::Px(8.0), Val::Px(8.0)),
+            border_radius: BorderRadius::all(Val::Px(12.0)),
             overflow: Overflow::scroll_y(),
             ..Default::default()
         },
         Name::new("ToastItem"),
+        bevy_flair::prelude::ClassList::new("ly-toast"),
         crate::EnhancedScroll,
         crate::OverscrollBehavior::Contain,
-        ThemeBackgroundColor(tokens::TOAST_SURFACE),
-        ThemeBorderColor(tokens::TOAST_BORDER),
+        ThemeBackgroundColor(tokens::BG_CARD),
         ThemeBoxShadow(Elevation::E2),
-        ThemeFontColor(tokens::TOAST_FOREGROUND),
-        InheritableFont::new(13.0),
+        ThemeFontColor(tokens::TEXT_PRIMARY),
+        InheritableFont::new(14.0),
         ToastItem {
             deadline: (duration_ms > 0).then(|| Instant::now() + Duration::from_millis(duration_ms)),
         },
-        bevy::ecs::children![
-            (
-                Node {
-                    width: Val::Px(24.0),
-                    height: Val::Px(24.0),
-                    flex_shrink: 0.0,
-                    align_items: AlignItems::Center,
-                    justify_content: bevy::ui::JustifyContent::Center,
-                    border_radius: BorderRadius::all(Val::Px(6.0)),
-                    ..Default::default()
-                },
-                ThemeBackgroundColor(tokens::TOAST_ICON_SURFACE),
-                ToastStatusIcon { level: level.clone() },
-            ),
-            (
-                Node {
-                    flex_grow: 1.0,
-                    flex_shrink: 1.0,
-                    min_width: Val::ZERO,
-                    padding: UiRect::top(Val::Px(2.0)),
-                    ..Default::default()
-                },
-                Text::new(message),
-                TextLayout {
-                    linebreak: LineBreak::WordOrCharacter,
-                    ..Default::default()
-                },
-                ThemedText,
-            ),
-        ],
+        Children::spawn(SpawnWith(move |item: &mut ChildSpawner| {
+            let owner = item.target_entity();
+            item.spawn(Node {
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(8.0),
+                min_width: Val::ZERO,
+                max_width: Val::Px(336.0),
+                flex_shrink: 0.0,
+                ..Default::default()
+            })
+            .with_children(|row| {
+                if level != ToastLevel::Info {
+                    row.spawn((
+                        Node {
+                            flex_shrink: 0.0,
+                            ..Default::default()
+                        },
+                        ToastStatusIcon { level },
+                    ));
+                }
+                row.spawn(crate::design_system::wrapping_label(text, "ly-toast-text"));
+                action(row, owner);
+                row.spawn((ToastCloseButton, dismiss_on_activate(owner)));
+            });
+        })),
     )
 }
 
@@ -247,7 +257,7 @@ fn toast_tick(
     for (entity, toast) in &q_toasts {
         let Some(deadline) = toast.deadline else { continue };
         if now >= deadline {
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
             redraw.write(bevy::window::RequestRedraw);
         } else {
             demand.wake_at(deadline);
@@ -304,29 +314,25 @@ mod tests {
     }
 
     #[test]
-    fn toast_item_uses_responsive_bounded_scroll_layout() {
+    fn closing_an_actionable_toast_keeps_the_other_message_and_deadline() {
         let mut world = World::new();
-        let entity = world
-            .spawn(toast_item_bundle("A long notification", &ToastLevel::Info, 3000))
+        let timed = world.spawn(toast_item_bundle("Saved", &ToastLevel::Success, 3000)).id();
+        let deadline = world.get::<ToastItem>(timed).unwrap().deadline;
+        let persistent = world
+            .spawn(toast_item_bundle("Update available", &ToastLevel::Info, 0))
             .id();
-        let node = world.get::<Node>(entity).expect("toast item node");
-
-        assert_eq!(node.width, Val::Px(360.0));
-        assert_eq!(node.max_width, Val::Percent(100.0));
-        assert_eq!(node.max_height, Val::Vh(30.0));
-        assert_eq!(node.overflow, bevy::ui::Overflow::scroll_y());
-        assert_eq!(node.border.left, Val::Px(1.0));
-        assert_eq!(node.border.right, Val::Px(1.0));
-        assert_eq!(node.align_items, AlignItems::FlexStart);
-
-        let children = world.get::<Children>(entity).expect("toast text child");
-        assert!(world.get::<ToastStatusIcon>(children[0]).is_some());
-        assert_eq!(
-            world.get::<Node>(children[1]).expect("toast text node").min_width,
-            Val::ZERO
-        );
-        let text_layout = world.get::<TextLayout>(children[1]).expect("toast text layout");
-        assert_eq!(text_layout.linebreak, LineBreak::WordOrCharacter);
+        let row = world.get::<Children>(persistent).unwrap()[0];
+        let close = world
+            .get::<Children>(row)
+            .unwrap()
+            .iter()
+            .copied()
+            .find(|entity| world.get::<ToastCloseButton>(*entity).is_some())
+            .unwrap();
+        world.trigger(crate::TapActivate { entity: close });
+        world.flush();
+        assert!(world.get_entity(persistent).is_err());
+        assert_eq!(world.get::<ToastItem>(timed).unwrap().deadline, deadline);
     }
 
     #[test]

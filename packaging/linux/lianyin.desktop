@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=涟音
+Name[zh_CN]=涟音
+Comment=Cross-platform music player
+Comment[zh_CN]=跨平台音乐播放器
+Exec=lianyin -- %F
+MimeType=audio/mpeg;audio/flac;audio/x-flac;audio/x-wav;audio/wav;audio/aac;audio/mp4;audio/x-m4a;audio/ogg;audio/x-vorbis+ogg;audio/x-aiff;audio/aiff;audio/mp2;audio/x-m4b;audio/x-aifc;audio/opus;audio/x-opus+ogg;audio/x-matroska;audio/webm;audio/x-ape;audio/x-wavpack;audio/x-dsf;audio/x-dff;audio/mpegurl;audio/x-mpegurl;application/vnd.apple.mpegurl;application/x-mpegurl;
+Icon=lianyin
+Categories=AudioVideo;Audio;Player;
+Terminal=false
+StartupNotify=true

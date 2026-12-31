@@ -18,7 +18,7 @@ use lianyin_share::structs::{
     player_state::{AudioDeviceInfoSerializable, DEFAULT_DEVICE_ID, DEFAULT_ZONE_ID, DeviceStatus, ZoneId, ZoneInfo},
     zone_control::ZoneTarget,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use ui_widget::{TapActivate, ThemeTextColor, tokens};
 
 #[derive(Event, Clone)]
@@ -55,13 +55,13 @@ pub(crate) fn on_open_zone_rename_dialog(
         popup_layer,
         title.as_str(),
         420.0,
-        icons.icons.x(),
+        (i18n.t("close"), icons.icons.x()),
         SpawnWith(move |body: &mut ChildSpawner| {
             body.spawn(ui_widget::dialog_field(
                 field_label.as_str(),
                 (
                     ZoneRenameInput,
-                    ui_widget::text_input_with_props(ui_widget::TextInputProps {
+                    ui_widget::dialog_input(ui_widget::TextInputProps {
                         placeholder,
                         initial_value: current_name,
                         ..crate::ui::widget::user_text_input::required_name()
@@ -89,7 +89,7 @@ pub(crate) fn on_open_zone_rename_dialog(
                 observe(
                     move |ev: On<Activate>,
                           mut commands: Commands,
-                          form: crate::ui::view::settings::dialog_form::DialogForm,
+                          form: ui_widget::DialogForm,
                           i18n: Res<crate::i18n::I18n>| {
                         let Some(text_input) = form.text(ev.entity) else {
                             return;
@@ -157,7 +157,7 @@ pub(crate) fn open_zone_output_picker(
     let target = event.0.clone();
     let subtitle = cache
         .as_ref()
-        .and_then(|cache| cache.zone_roster.get(&target.zone_id).cloned())
+        .and_then(|cache| cache.zone_display_name(&target).map(str::to_owned))
         .unwrap_or_else(|| i18n.t("zone-clients-details"));
     let icons = icons.icons.clone();
     let i18n = i18n.clone();
@@ -299,7 +299,7 @@ fn show_zone_output_picker_message(world: &mut World, content: Entity, key: &'st
     if unchanged {
         return;
     }
-    crate::ui::widget::zone_members::dialog_surface::prepare_subtree_removal(world, content);
+    ui_widget::design_system::leave_dialog_subtree(world, content);
     world.entity_mut(content).despawn_children();
     world.entity_mut(content).with_children(|rows| {
         rows.spawn((
@@ -351,17 +351,10 @@ fn update_zone_output_picker_rows(
         show_zone_output_picker_message(world, content, "settings-audio-zone-no-candidates", i18n);
         return;
     }
-    let previous = world
-        .get::<Children>(content)
-        .map(|children| children.iter().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let mut existing = previous
-        .iter()
-        .filter_map(|entity| {
-            let badge = world.get::<super::zone_add_device::AddDeviceBadgeView>(*entity)?;
-            Some(((badge.id.clone(), badge.instance.clone()), *entity))
-        })
-        .collect::<HashMap<_, _>>();
+    let mut existing =
+        ui_widget::retained::by_key(world, content, |badge: &super::zone_add_device::AddDeviceBadgeView| {
+            (badge.id.clone(), badge.instance.clone())
+        });
     let count = candidates.len();
     let viewer = target.host_endpoint_id;
     let mut ordered = Vec::with_capacity(count);
@@ -393,14 +386,7 @@ fn update_zone_output_picker_rows(
         }
         ordered.push(row);
     }
-    if previous != ordered {
-        let retained: HashSet<_> = ordered.iter().copied().collect();
-        for entity in previous.into_iter().filter(|entity| !retained.contains(entity)) {
-            crate::ui::widget::zone_members::dialog_surface::prepare_subtree_removal(world, entity);
-            world.despawn(entity);
-        }
-        world.entity_mut(content).replace_children(&ordered);
-    }
+    ui_widget::retained::sync_with(world, content, &ordered, ui_widget::design_system::leave_dialog_subtree);
 }
 
 pub(super) fn zone_add_device_warning_from_error_message(message: &str) -> Option<(String, HashMap<String, String>)> {
@@ -1133,7 +1119,7 @@ pub(crate) fn open_zone_delete_dialog(
         layer,
         &title,
         440.0,
-        icons.icons.x(),
+        (i18n.t("close"), icons.icons.x()),
         SpawnWith(move |parent: &mut ChildSpawner| {
             parent.spawn((
                 Text::new(body),

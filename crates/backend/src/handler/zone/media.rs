@@ -3,10 +3,10 @@ use super::*;
 use lianyin_share::structs::{
     emit::RemoteCoversDownloadedMsg,
     invoke::{
-        EnsureCoversInvoke, EnsureInputCoverInvoke, EnsureZoneEntryCoverInvoke, EnsureZoneEntryCoverReturn,
-        GetMusicLyricsInvoke, GetZoneEntryLyricsInvoke, GetZoneEntryLyricsReturn, GetZoneQueueWindowInvoke,
-        GetZoneQueueWindowReturn, GetZoneQueuesInvoke, GetZoneQueuesReturn, PlaylistTrackEntry,
-        SetZoneBrowseQueueInvoke, SetZoneBrowseQueueReturn,
+        CoverTemporarilyUnavailable, EnsureCoversInvoke, EnsureInputCoverInvoke, EnsureZoneEntryCoverInvoke,
+        EnsureZoneEntryCoverReturn, GetMusicLyricsInvoke, GetZoneEntryLyricsInvoke, GetZoneEntryLyricsReturn,
+        GetZoneQueueWindowInvoke, GetZoneQueueWindowReturn, GetZoneQueuesInvoke, GetZoneQueuesReturn,
+        PlaylistTrackEntry, SetZoneBrowseQueueInvoke, SetZoneBrowseQueueReturn,
     },
     lyrics::LyricsStatus,
     zone_control::*,
@@ -238,28 +238,32 @@ impl Handler {
         &self,
         params: EnsureZoneEntryCoverInvoke,
     ) -> Result<EnsureZoneEntryCoverReturn> {
-        let bytes = if self.media_is_local(&params.entry.target) {
-            self.read_zone_entry_cover(None, params.clone()).await?
+        if self.media_is_local(&params.entry.target) {
+            // The local owner already published and validated the file.
+            self.read_zone_entry_cover(None, params.clone()).await?;
         } else {
             let member = self.media_joined_member(&params.entry.target)?;
-            let bytes = match lianyin_share::load_cover_from_disk(&params.expected_cover_hash) {
-                Some(bytes) => bytes,
-                None => {
-                    anyhow::ensure!(
-                        self.db.get_backend_settings()?.automatic_auxiliary_fetch,
-                        ZoneMediaError::SourceUnavailable
-                    );
+            let missing = lianyin_share::load_cover_from_disk(&params.expected_cover_hash).is_none();
+            let downloaded = if missing {
+                anyhow::ensure!(
+                    self.db.get_backend_settings()?.automatic_auxiliary_fetch,
+                    ZoneMediaError::SourceUnavailable
+                );
+                Some(
                     self.endpoint_or_err()?
                         .request_api()
                         .zone_entry_cover(params.clone())
-                        .await?
-                }
+                        .await?,
+                )
+            } else {
+                None
             };
             self.db
                 .with_zone_playback_membership(&params.entry.target, member, || Ok(()))?;
-            bytes
-        };
-        lianyin_share::save_cover_to_disk(&params.expected_cover_hash, &bytes)?;
+            if let Some(bytes) = downloaded {
+                lianyin_share::save_cover_to_disk(&params.expected_cover_hash, &bytes)?;
+            }
+        }
         self.emit_sender
             .remote_covers_downloaded(RemoteCoversDownloadedMsg {
                 cover_hashes: vec![params.expected_cover_hash.clone()],
@@ -349,24 +353,22 @@ impl Handler {
         };
         anyhow::ensure!(matches_hash(&original), ZoneAccessError::StaleRevision);
         let mut bytes = lianyin_share::load_cover_from_disk(&params.expected_cover_hash);
+        let mut temporary = false;
         if bytes.is_none() && self.db.get_backend_settings()?.automatic_auxiliary_fetch {
             // This owner publishes adopted metadata. An empty-hash request never
             // succeeds with a newly discovered hash; the updated projection retries.
-            let _ = self
-                .ensure_covers(EnsureCoversInvoke {
-                    music_ids: vec![original.music_id.clone()],
-                    cover_hashes: if params.expected_cover_hash.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![params.expected_cover_hash.clone()]
-                    },
-                    ..Default::default()
-                })
-                .await;
+            let mut demand = EnsureCoversInvoke::default();
+            if params.expected_cover_hash.is_empty() {
+                demand.music_ids.push(original.music_id.clone());
+            } else {
+                demand.cover_hashes.push(params.expected_cover_hash.clone());
+            }
+            temporary = self.fill_covers(demand).await?;
             bytes = lianyin_share::load_cover_from_disk(&params.expected_cover_hash);
         }
         let current = self.recheck_media_entry(client, &params.entry, member, &original)?;
         anyhow::ensure!(matches_hash(&current), ZoneAccessError::StaleRevision);
+        anyhow::ensure!(bytes.is_some() || !temporary, CoverTemporarilyUnavailable);
         bytes.ok_or_else(|| ZoneMediaError::SourceUnavailable.into())
     }
 

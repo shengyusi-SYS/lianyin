@@ -27,6 +27,7 @@ pub(crate) struct TransferObservation {
     pub upstream_transfer_id: Option<String>,
     pub source: &'static str,
     pub connection: Option<ConnectionKey>,
+    pub handoff: Option<transport::OutputHandoff>,
     pub range: Option<(u64, u64)>,
     pub expected_bytes: Option<u64>,
     pub body_bytes: u64,

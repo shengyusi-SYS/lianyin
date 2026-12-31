@@ -1,13 +1,12 @@
 //! Non-pooled catalog slots consume the shared cover loader. Layout and
 //! placeholder styling belong to the card/page; only image binding lives here.
-use std::collections::{HashMap, HashSet};
 
+use super::missing_covers::{CoverRetry, CoverWindow, MissingCovers, retry_hash};
 use bevy::{
     prelude::*,
     ui::widget::{ImageNode, NodeImageMode},
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use lianyin_share::structs::invoke::{EnsureCoversInvoke, FetchRemoteCoversInvoke, InvokeSenderTrait};
 
 use super::cover_images::{CoverImages, CoverLoadResult};
 use crate::{ResourceClientCtx, ui::ui_event::RemoteCoversDownloaded};
@@ -19,6 +18,7 @@ pub(crate) struct CatalogCover {
     endpoint: Option<String>,
     pending: Option<u64>,
     settled: bool,
+    retry: CoverRetry,
 }
 
 impl CatalogCover {
@@ -28,6 +28,7 @@ impl CatalogCover {
             endpoint,
             pending: None,
             settled: false,
+            retry: default(),
         }
     }
 
@@ -78,15 +79,16 @@ impl Default for CatalogCoverLoads {
     }
 }
 
-pub(crate) fn request_covers(
+pub(super) fn request_covers(
     mut slots: Query<(Entity, &mut CatalogCover, &InheritedVisibility, &ComputedNode)>,
     channel: Res<CatalogCoverLoads>,
+    mut window: CoverWindow,
     mut images: ResMut<CoverImages>,
     ctx: Res<ResourceClientCtx>,
 ) {
     let mut requested = 0;
     for (entity, mut cover, visibility, node) in &mut slots {
-        if cover.settled
+        if (cover.settled && !window.due(&cover.retry, entity, visibility))
             || cover.pending.is_some()
             || cover.hash.is_empty()
             || !visibility.get()
@@ -96,6 +98,10 @@ pub(crate) fn request_covers(
         }
         if requested == 5 {
             break;
+        }
+        if cover.settled {
+            cover.retry.resume();
+            cover.settled = false;
         }
         let id = images.request(&cover.hash, entity, &channel.sender, &ctx.rt);
         cover.pending = Some(id);
@@ -115,7 +121,7 @@ pub(crate) fn apply_covers(
     ctx: Res<ResourceClientCtx>,
     mut redraw: MessageWriter<bevy::window::RequestRedraw>,
 ) {
-    let mut missing: HashMap<Option<String>, HashSet<String>> = HashMap::new();
+    let mut missing = MissingCovers::default();
     for result in channel.receiver.try_iter().take(10) {
         let Ok((mut cover, mut image, children, crop)) = slots.get_mut(result.entity) else {
             continue;
@@ -126,6 +132,7 @@ pub(crate) fn apply_covers(
         cover.pending = None;
         cover.settled = true;
         if let Some(loaded) = result.image {
+            cover.retry = default();
             image.image = loaded.image;
             image.rect = loaded.rect;
             if let Some(mut crop) = crop {
@@ -154,36 +161,13 @@ pub(crate) fn apply_covers(
                     visibility.set_if_neq(Visibility::Inherited);
                 }
             }
-            missing
-                .entry(cover.endpoint.clone())
-                .or_default()
-                .insert(cover.hash.clone());
+            missing.hash(result.cover_hash, cover.endpoint.as_deref());
         }
     }
     if !channel.receiver.is_empty() {
         redraw.write(bevy::window::RequestRedraw);
     }
-    for (endpoint, hashes) in missing {
-        let sender = ctx.invoke_sender.clone();
-        ctx.rt.spawn(async move {
-            let cover_hashes = hashes.into_iter().collect();
-            if let Some(endpoint_id) = endpoint {
-                let _ = sender
-                    .fetch_remote_covers(FetchRemoteCoversInvoke {
-                        endpoint_id,
-                        cover_hashes,
-                    })
-                    .await;
-            } else {
-                let _ = sender
-                    .ensure_covers(EnsureCoversInvoke {
-                        cover_hashes,
-                        ..Default::default()
-                    })
-                    .await;
-            }
-        });
-    }
+    missing.dispatch(&ctx);
 }
 
 pub(crate) fn crop_covers_to_layout(
@@ -205,17 +189,23 @@ pub(crate) fn crop_covers_to_layout(
 
 pub(crate) fn on_downloaded(
     event: On<RemoteCoversDownloaded>,
-    mut slots: Query<&mut CatalogCover>,
+    mut slots: Query<(&mut CatalogCover, &ImageNode)>,
     mut images: ResMut<CoverImages>,
     ctx: Res<ResourceClientCtx>,
 ) {
     for hash in &event.0.cover_hashes {
         images.invalidate_disk(hash, &ctx.rt);
     }
-    for mut cover in &mut slots {
+    for (mut cover, image) in &mut slots {
         if event.0.cover_hashes.contains(&cover.hash) {
             cover.pending = None;
             cover.settled = false;
+            cover.retry = default();
+        } else if cover.settled
+            && !image.image.is_strong()
+            && retry_hash(&event.0.retryable, &cover.hash, cover.endpoint.as_deref())
+        {
+            cover.retry.schedule();
         }
     }
 }
@@ -310,12 +300,33 @@ mod tests {
             .unwrap()
             .pending
             .expect("new cover requested");
+        // A publication supersedes even a same-hash miss already in the result queue.
         app.world()
             .resource::<CatalogCoverLoads>()
             .sender
             .send(CoverLoadResult {
                 entity,
                 request_id: next_request,
+                cover_hash: "new".into(),
+                image: None,
+            })
+            .unwrap();
+        app.world_mut().trigger(RemoteCoversDownloaded(
+            lianyin_share::structs::emit::RemoteCoversDownloadedMsg {
+                cover_hashes: vec!["new".into()],
+                ..default()
+            },
+        ));
+        app.update();
+        app.world_mut().run_system_cached(request_covers).unwrap();
+        let refreshed = app.world().get::<CatalogCover>(entity).unwrap().pending.unwrap();
+        assert_ne!(refreshed, next_request);
+        app.world()
+            .resource::<CatalogCoverLoads>()
+            .sender
+            .send(CoverLoadResult {
+                entity,
+                request_id: refreshed,
                 cover_hash: "new".into(),
                 image: Some(fresh.clone()),
             })

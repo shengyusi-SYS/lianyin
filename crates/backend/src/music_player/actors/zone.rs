@@ -28,6 +28,7 @@ mod precise_admission;
 pub(crate) use precise_admission::hold_output_preparation;
 mod precise_source;
 mod queue_edits;
+mod renewal;
 mod shared_snapshot;
 mod supply;
 #[cfg(test)]
@@ -97,11 +98,10 @@ use crate::music_player::types::{
     ParticipantEpoch, PlaybackLoopMode, PlaybackOrderMode, PlaybackPosition, PlaybackProjectionChanged, PlaybackState,
     PreciseCommitError, PreciseExecutionEvent, PreciseOperationKind, PreciseParticipantFailure,
     PreciseRecoveryDeadline, PreciseTeardownError, PreciseTeardownReason, RendererOutputScope, RuntimeBindingIdentity,
-    SessionId, SessionLifecycleReason, StreamExecutionTuple, TrackInfo, ZoneCurrentPlayerStatePublication,
-    ZoneDeliveryEpoch, ZoneExactPlaybackSeedPublication, ZoneId, ZoneManagerMessage, ZoneMessage,
-    ZoneOrderProjectionPublication, ZoneOutputRouteDeliveryEnvelope, ZoneOutputRouteDeliveryPayload,
-    ZoneStartupAbortFence, ZoneStartupClosedReason, ZoneStartupDisposition, ZoneStartupPlaybackSeed,
-    ZoneStartupReconcileOutcome, ZoneStartupRestoreInput,
+    SessionLifecycleReason, StreamExecutionTuple, TrackInfo, ZoneCurrentPlayerStatePublication, ZoneDeliveryEpoch,
+    ZoneExactPlaybackSeedPublication, ZoneId, ZoneManagerMessage, ZoneMessage, ZoneOrderProjectionPublication,
+    ZoneOutputRouteDeliveryEnvelope, ZoneOutputRouteDeliveryPayload, ZoneStartupAbortFence, ZoneStartupClosedReason,
+    ZoneStartupDisposition, ZoneStartupPlaybackSeed, ZoneStartupReconcileOutcome, ZoneStartupRestoreInput,
 };
 use crate::music_player::zone_audio_hub::ZoneAudioHub;
 
@@ -113,7 +113,7 @@ mod state;
 pub use state::PauseReason;
 pub use state::ZoneArguments;
 pub use state::ZoneState;
-use state::{ObservedOutputRouteDelivery, OutputRouteDeliveryStage, PreciseOutputBinding, RemoteDeviceRecoveryState};
+use state::{ObservedOutputRouteDelivery, OutputRouteDeliveryStage, PreciseOutputBinding};
 
 /// Zone Actor
 ///
@@ -337,7 +337,7 @@ fn reason_to_i18n(reason: &DeviceLostReason) -> (Option<&'static str>, Option<(&
         DeviceLostReason::LocalRemoved
         | DeviceLostReason::LocalRemovedProven { .. }
         | DeviceLostReason::LocalRuntimeError(_)
-        | DeviceLostReason::HeadphonesDisconnected => (None, None),
+        | DeviceLostReason::HeadphonesDisconnected { .. } => (None, None),
         DeviceLostReason::DefaultSwitched | DeviceLostReason::DefaultSwitchedProven { .. } => (None, None),
         DeviceLostReason::Disabled => (Some("device-lost-disabled"), None),
         DeviceLostReason::Preempted => (Some("device-lost-preempted"), None),
@@ -893,8 +893,10 @@ impl Zone {
             ZoneMessage::SeekAuthorized { reply, .. }
             | ZoneMessage::LoadMusicListAuthorized { reply, .. }
             | ZoneMessage::PlayAuthorized { reply, .. }
-            | ZoneMessage::ToggleAuthorized { reply, .. }
-            | ZoneMessage::ResumeAddedOutput { reply, .. } => {
+            | ZoneMessage::ToggleAuthorized { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            ZoneMessage::ResumeZoneOutput { reply, .. } => {
                 let _ = reply.send(Err(error));
             }
             ZoneMessage::Next(reply)
@@ -1186,30 +1188,36 @@ impl Zone {
         .map(|_| ())
     }
 
-    async fn commit_or_freeze_internal_precise_replacement(
-        state: &mut ZoneState,
-        operation: PreciseOperationKind,
-        trigger: &'static str,
-    ) -> bool {
-        let committed = match Self::commit_internal_precise_replacement(state, operation).await {
-            Ok(()) => true,
-            Err(error) if Self::settle_file_recovery_attempt(state, &error) => false,
-            Err(error) => {
-                tracing::error!(zone = %state.name, trigger, ?error, "internal Precise replacement failed closed");
-                Self::freeze_precise_execution(state);
-                state.playback_state = PlaybackState::Error;
-                false
-            }
-        };
-        // Membership replacement already published Pausing while retiring.
-        // Publish its terminal transport even if loading committed an identical
-        // sync/authority summary and the topology publisher has nothing to emit.
-        Self::emit_zone_sync_snapshot(state).await;
-        Self::emit_player_state_snapshot(state, None).await;
-        committed
+    async fn resume_after_output_update(state: &mut ZoneState) {
+        let refreshed = Self::try_refresh_sync_snapshot_from_device_manager(state).await;
+        if state.zone_audio_hub.recovery_deadline().is_some()
+            && (matches!(refreshed, RestoreStepOutcome::Failed | RestoreStepOutcome::Closed)
+                || !state
+                    .participants
+                    .iter()
+                    .any(|id| state.active_devices.contains_key(id)))
+        {
+            // Another loss or a failed query is not an opportunity to consume
+            // the continuation. Its owner still has the original deadline.
+            Self::emit_device_topology_snapshot(state).await;
+            return;
+        }
+        Self::resume_pending_output(state).await;
     }
 
-    async fn begin_precise_replacement(state: &mut ZoneState, message: ZoneMessage) -> bool {
+    async fn resume_pending_output(state: &mut ZoneState) {
+        if let Err(error) =
+            Self::commit_internal_precise_replacement(state, PreciseOperationKind::TrackReplacement).await
+            && !Self::settle_file_recovery_attempt(state, &error)
+        {
+            tracing::error!(zone = %state.name, ?error, "internal Precise replacement failed closed");
+            Self::freeze_precise_execution(state);
+            state.playback_state = PlaybackState::Error;
+        }
+        Self::emit_output_transition(state).await;
+    }
+
+    async fn begin_precise_replacement(state: &mut ZoneState, message: ZoneMessage) {
         // The replacement intercept precedes the ordinary command handler.
         // Validate its existing grant before source I/O or retiring audio;
         // the eventual winner still revalidates after the asynchronous wait.
@@ -1224,11 +1232,11 @@ impl Zone {
                 | ZoneMessage::Previous(_)
         ) {
             Self::reply_precise_replacement_failure(state, message, PreciseCommitError::StaleExecution);
-            return false;
+            return;
         }
         if let Err(error) = Self::validate_precise_replacement_message(state, &message) {
             Self::reply_precise_replacement_failure(state, message, error);
-            return false;
+            return;
         }
         if let Some((music_id, resume_position_ms)) = Self::precise_replacement_candidate_target(state, &message)
             && !state
@@ -1244,7 +1252,7 @@ impl Zone {
                 .map(|execution| execution.execution_id)
             else {
                 Self::reply_precise_replacement_failure(state, message, PreciseCommitError::StaleExecution);
-                return false;
+                return;
             };
             Self::start_source_preparation(state, message, None, music_id, resume_position_ms);
             state
@@ -1254,25 +1262,21 @@ impl Zone {
                 .expect("new source preparation")
                 .replacement_execution = Some(execution_id);
             Self::emit_player_state_snapshot(state, None).await;
-            return true;
+            return;
         }
-        Self::finish_precise_source_replacement(state, message).await
+        Self::finish_precise_source_replacement(state, message).await;
     }
 
-    async fn finish_precise_source_replacement(state: &mut ZoneState, message: ZoneMessage) -> bool {
+    async fn finish_precise_source_replacement(state: &mut ZoneState, message: ZoneMessage) {
         if let Err((error, message)) =
             Self::begin_precise_teardown_with_successor(state, PreciseTeardownReason::Replacement, message)
         {
             tracing::error!(zone = %state.name, ?error, "Precise replacement teardown could not start");
-            Self::discard_pending_precise_source_candidate(state);
-            Self::freeze_precise_execution(state);
-            Self::emit_player_state_snapshot(state, None).await;
-            Self::emit_zone_sync_snapshot(state).await;
+            Self::fail_precise_successor(state).await;
             Self::reply_precise_replacement_failure(state, message, PreciseCommitError::StaleExecution);
-            return false;
+            return;
         }
         Self::emit_player_state_snapshot(state, None).await;
-        true
     }
 
     fn is_precise_teardown_successor(message: &ZoneMessage) -> bool {
@@ -1640,10 +1644,10 @@ impl Actor for Zone {
         let mut zone_audio_hub = ZoneAudioHub::default();
         zone_audio_hub.set_lifecycle_clock(args.lifecycle_clock);
         let startup_reconcile_deferred = args.startup_reconcile_deferred;
-        let (saved_mixing, output_levels) = crate::db::AppDb::get()
+        let (saved_mixing, output_levels, output_channels) = crate::db::AppDb::get()
             .get_zone_config(args.zone_id.clone())
             .ok().flatten()
-            .map(|config| (config.mixing, config.output_levels))
+            .map(|config| (config.mixing, config.output_levels, config.output_channels))
             .unwrap_or_default();
         let mut state = ZoneState {
             control_requests: Default::default(),
@@ -1671,8 +1675,7 @@ impl Actor for Zone {
             precise_admission_cleanup: Vec::new(),
             precise_member_admissions: HashMap::new(),
             precise_playback_admission: None,
-            pending_output_route_play: None,
-            pending_output_route_add: HashMap::new(),
+            output_routes: Default::default(),
             consumed_output_route_failures: Vec::new(),
             consumed_output_route_delivery_epochs: std::collections::VecDeque::new(),
             music_list: None,
@@ -1705,6 +1708,7 @@ impl Actor for Zone {
             playback_order_mode: PlaybackOrderMode::Sequential,
             volume: 1.0,
             output_levels,
+            output_channels,
             playback_loop: Default::default(),
             is_transitioning: false,
             last_save_time: std::time::Instant::now(),
@@ -1737,8 +1741,6 @@ impl Actor for Zone {
             accepted_order_projection: None,
             producer_stop_flag: Arc::new(AtomicBool::new(false)),
             producer_push_gate: Arc::new(AtomicBool::new(false)),
-            device_recovery_state: HashMap::new(),
-            pending_offline_devices: HashSet::new(),
             producer_handle: None,
             audio_inputs: audio_inputs::AudioInputs::loaded(saved_mixing),
         };
@@ -1786,7 +1788,7 @@ impl Actor for Zone {
                 ))
                 .await
             }
-            message => Box::pin(self.handle_zone_message(myself, message, state)).await,
+            message => Box::pin(self.handle_zone_message(myself, message, state, Vec::new())).await,
         }
     }
 
@@ -1933,17 +1935,17 @@ impl Zone {
             if !Self::clear_covered_output_route_failures(state, &device_id, &covered_failure_epochs).await {
                 return Ok(());
             }
-            // Use the whole ordinary path, including its admission and
-            // retirement owners. An Ok may transfer the fact to their
-            // deferred topology; it does not promise resumed audio.
+            // A granted Ready proves a new route even when DeviceManager
+            // kept the same actor and device ID. Reassess only this output.
             Box::pin(self.handle_zone_message(
                 myself.clone(),
                 ZoneMessage::DevicesUpdated {
                     removed: Vec::new(),
-                    added: vec![device_id],
+                    added: vec![device_id.clone()],
                     control_authority_revision,
                 },
                 state,
+                vec![device_id],
             ))
             .await?;
             Self::record_output_route_delivery_stage(
@@ -1973,35 +1975,31 @@ impl Zone {
         myself: ActorRef<ZoneMessage>,
         message: ZoneMessage,
         state: &mut ZoneState,
+        reassessed_members: Vec<DeviceId>,
     ) -> Result<(), ActorProcessingErr> {
-        let mut message = message;
         if let ZoneMessage::DevicesUpdated { removed, .. } = &message {
             let local_noisy = removed.iter().any(|(id, reason)| {
                 !id.starts_with("remote:")
-                    && matches!(reason, DeviceLostReason::HeadphonesDisconnected)
+                    && matches!(reason, DeviceLostReason::HeadphonesDisconnected { .. })
                     && state.active_devices.contains_key(id)
             });
-            let healthy = state
-                .active_devices
-                .keys()
-                .any(|id| !removed.iter().any(|(removed, _)| removed == id));
-            if local_noisy && !healthy {
+            let remains = |id: &DeviceId| !removed.iter().any(|(removed, _)| removed == id);
+            let another_output = || {
+                if state.zone_audio_hub.committed_execution().is_some() {
+                    Self::participating_outputs(state).any(remains)
+                } else {
+                    state.active_devices.keys().any(remains)
+                }
+            };
+            if local_noisy && !another_output() {
                 // Consume the earlier NOISY intent in this turn. A self-cast
                 // Pause would run after newer Play/Stop already in the mailbox.
                 // Reuse the ordinary pause/cleanup path before this loss, while
                 // the next mailbox turn remains free to replace its intent.
-                Box::pin(self.handle_zone_message_body(myself.clone(), ZoneMessage::Pause, state)).await?;
-                let ZoneMessage::DevicesUpdated { removed, .. } = &mut message else {
-                    unreachable!()
-                };
-                for (_, reason) in removed {
-                    if matches!(reason, DeviceLostReason::HeadphonesDisconnected) {
-                        *reason = DeviceLostReason::LocalRuntimeError("headphones disconnected".into());
-                    }
-                }
+                Box::pin(self.handle_zone_message_body(myself.clone(), ZoneMessage::Pause, state, Vec::new())).await?;
             }
         }
-        Box::pin(self.handle_zone_message_body(myself, message, state)).await?;
+        Box::pin(self.handle_zone_message_body(myself, message, state, reassessed_members)).await?;
         if state.source_preparation.pending_seek_quiet.is_some() {
             Self::settle_seek_quiet(state).await;
         }
@@ -2013,6 +2011,7 @@ impl Zone {
         myself: ActorRef<ZoneMessage>,
         message: ZoneMessage,
         state: &mut ZoneState,
+        reassessed_members: Vec<DeviceId>,
     ) -> Result<(), ActorProcessingErr> {
         state.source_preparation.tasks.join(false).await;
         let message = match message {
@@ -2204,7 +2203,7 @@ impl Zone {
                     && state.zone_audio_hub.teardown_transaction().is_none()
                     && state.precise_playback_admission.is_none() =>
             {
-                let members = device_ids.iter().cloned().collect::<HashSet<_>>();
+                let members = device_ids.clone();
                 (
                     ZoneMessage::DevicesUpdated {
                         removed: Vec::new(),
@@ -2214,7 +2213,7 @@ impl Zone {
                     members,
                 )
             }
-            message => (message, HashSet::new()),
+            message => (message, reassessed_members),
         };
         let message = match message {
             ZoneMessage::ToggleAuthorized {
@@ -2272,9 +2271,7 @@ impl Zone {
             ZoneMessage::Pause | ZoneMessage::Stop | ZoneMessage::PrepareDelete { .. }
         ) {
             state.ready_renderer_reassessment.clear();
-            if let Some(deadline) = Self::file_recovery_window(state) {
-                state.zone_audio_hub.cancel_recovery_window(deadline.execution_id);
-            }
+            state.zone_audio_hub.cancel_source_continuation();
         }
         // Repeating Play while this entry is already being prepared does not
         // transfer ownership (and cancellation) to a different member.
@@ -2402,16 +2399,7 @@ impl Zone {
                                 return Ok(());
                             }
                             state.pending_precise_source_candidate = Some(candidate);
-                            let auto_next = matches!(&pending.message, ZoneMessage::AutoNext { .. });
-                            if !Self::finish_precise_source_replacement(state, pending.message).await && auto_next {
-                                state.is_transitioning = false;
-                                Self::reset_precise_producer(state);
-                                Self::freeze_precise_execution(state);
-                                state.playback_state = PlaybackState::Error;
-                                state.sync_state = ZoneSyncState::Frozen;
-                                Self::emit_zone_sync_snapshot(state).await;
-                                Self::emit_player_state_snapshot(state, None).await;
-                            }
+                            Self::finish_precise_source_replacement(state, pending.message).await;
                             return Ok(());
                         }
                         if let Err(error) = Self::filter_queue_message_membership(&mut pending.message) {
@@ -2483,13 +2471,7 @@ impl Zone {
                             return Ok(());
                         }
                         if matches!(&message, ZoneMessage::AutoNext { .. }) {
-                            state.is_transitioning = false;
-                            Self::reset_precise_producer(state);
-                            Self::freeze_precise_execution(state);
-                            state.playback_state = PlaybackState::Error;
-                            state.sync_state = ZoneSyncState::Frozen;
-                            Self::emit_zone_sync_snapshot(state).await;
-                            Self::emit_player_state_snapshot(state, None).await;
+                            Self::fail_precise_successor(state).await;
                         } else if state.zone_audio_hub.owned_execution().is_none() {
                             state.playback_state = PlaybackState::Error;
                             Self::emit_player_state_snapshot(state, None).await;
@@ -3123,6 +3105,7 @@ impl Zone {
                         | ZoneMessage::PreviousAuthorized { .. }
                 )
             {
+                state.zone_audio_hub.cancel_source_continuation();
                 Self::cancel_source_preparation(state);
                 if !matches!(&message, ZoneMessage::PlayAuthorized { .. })
                     || Self::precise_runtime_readiness(state) != PreciseRuntimeReadiness::Current
@@ -3257,48 +3240,23 @@ impl Zone {
             ZoneMessage::PreviousDirectControl(reply) => (ZoneMessage::Previous(reply), None, None, true),
             message => (message, None, None, false),
         };
+        let continuation = match &message {
+            ZoneMessage::Play => Some(PreciseOperationKind::Play),
+            ZoneMessage::AutoNext { .. } => Some(PreciseOperationKind::TrackReplacement),
+            _ => None,
+        };
         if authorized_precise_grant.is_none()
-            && matches!(&message, ZoneMessage::Play)
+            && let Some(operation) = continuation
             && state.zone_audio_hub.has_pending_continuation()
         {
             match state
                 .zone_audio_hub
-                .take_internal_replacement_grant(&state.zone_id, PreciseOperationKind::Play)
+                .take_internal_replacement_grant(&state.zone_id, operation)
             {
                 Ok(grant) => authorized_precise_grant = Some(grant),
                 Err(error) => {
-                    tracing::error!(zone = %state.name, ?error, "Precise recovery continuation proof rejected");
-                    state
-                        .producer_push_gate
-                        .store(false, std::sync::atomic::Ordering::Release);
-                    Self::reset_precise_producer(state);
-                    Self::freeze_precise_execution(state);
-                    state.playback_state = PlaybackState::Error;
-                    Self::emit_player_state_snapshot(state, None).await;
-                    Self::emit_zone_sync_snapshot(state).await;
-                    return Ok(());
-                }
-            }
-        }
-        if authorized_precise_grant.is_none()
-            && matches!(&message, ZoneMessage::AutoNext { .. })
-            && state.zone_audio_hub.has_pending_continuation()
-        {
-            match state
-                .zone_audio_hub
-                .take_internal_replacement_grant(&state.zone_id, PreciseOperationKind::TrackReplacement)
-            {
-                Ok(grant) => authorized_precise_grant = Some(grant),
-                Err(error) => {
-                    tracing::error!(zone = %state.name, ?error, "Precise AutoNext continuation proof rejected");
-                    state
-                        .producer_push_gate
-                        .store(false, std::sync::atomic::Ordering::Release);
-                    Self::reset_precise_producer(state);
-                    Self::freeze_precise_execution(state);
-                    state.playback_state = PlaybackState::Error;
-                    Self::emit_player_state_snapshot(state, None).await;
-                    Self::emit_zone_sync_snapshot(state).await;
+                    tracing::error!(zone = %state.name, ?operation, ?error, "Precise continuation proof rejected");
+                    Self::fail_precise_successor(state).await;
                     return Ok(());
                 }
             }
@@ -4083,6 +4041,7 @@ impl Zone {
                 }
                 if state.participants.is_empty() {
                     tracing::warn!(zone = %state.name, "AutoNext blocked: PreciseSync 无活跃参与者，冻结播放");
+                    Self::fail_precise_successor(state).await;
                     return Ok(());
                 }
                 // Only an accepted natural successor owns a new source policy.
@@ -4120,14 +4079,7 @@ impl Zone {
                                 Ok(load_outcome) => load_outcome,
                                 Err(error) => {
                                     tracing::warn!(zone = %state.name, error_kind = ?error, "AutoNext precise replacement failed closed");
-                                    state
-                                        .producer_push_gate
-                                        .store(false, std::sync::atomic::Ordering::Release);
-                                    Self::reset_precise_producer(state);
-                                    state.playback_state = PlaybackState::Error;
-                                    state.sync_state = ZoneSyncState::Frozen;
-                                    Self::emit_player_state_snapshot(state, None).await;
-                                    Self::emit_zone_sync_snapshot(state).await;
+                                    Self::fail_precise_successor(state).await;
                                     return Ok(());
                                 }
                             };
@@ -4213,25 +4165,21 @@ impl Zone {
                     false
                 };
 
-                Self::remember_precise_cleanup_reassessment(state, std::slice::from_ref(&device_id_for_log));
-
                 if state.zone_audio_hub.committed_execution().is_some()
                     && state.ready_precise_operation.is_none()
                     && !state.zone_audio_hub.has_pending_continuation()
                 {
+                    let previous = state.participant_binding_fingerprints.clone();
                     Self::refresh_added_active_devices(state, std::slice::from_ref(&device_id_for_log)).await;
                     Self::ensure_active_devices(state).await;
                     Self::refresh_sync_snapshot_from_device_manager(state).await;
-                    Self::reconcile_precise_member_admissions(
-                        state,
-                        std::slice::from_ref(&device_id_for_log),
-                        &HashSet::new(),
-                    );
+                    Self::reconcile_precise_member_admissions(state, &previous, inserted.then_some(device_id_for_log));
                     Self::emit_device_topology_snapshot(state).await;
                     let _ = reply.send(Ok(()));
                     return Ok(());
                 }
 
+                Self::remember_precise_cleanup_reassessment(state, std::slice::from_ref(&device_id_for_log));
                 if state.ready_precise_operation.is_some()
                     || matches!(
                         state.playback_state,
@@ -4257,19 +4205,10 @@ impl Zone {
                     Self::ensure_active_devices(state).await;
                 }
 
-                Self::refresh_sync_snapshot_from_device_manager(state).await;
-                {
-                    if state.zone_audio_hub.has_pending_continuation() {
-                        let _ = Self::commit_or_freeze_internal_precise_replacement(
-                            state,
-                            PreciseOperationKind::TrackReplacement,
-                            "add_device",
-                        )
-                        .await;
-                        Self::emit_device_topology_snapshot(state).await;
-                        let _ = reply.send(Ok(()));
-                        return Ok(());
-                    }
+                if state.zone_audio_hub.has_pending_continuation() {
+                    Self::resume_after_output_update(state).await;
+                } else {
+                    Self::refresh_sync_snapshot_from_device_manager(state).await;
                     state
                         .producer_push_gate
                         .store(false, std::sync::atomic::Ordering::Release);
@@ -4291,10 +4230,13 @@ impl Zone {
                     return Ok(());
                 }
 
-                // Remote session registration reports the same binding fact
-                // as DevicesUpdated. Let the existing lifecycle compare it
-                // with the acquired outputs before publishing participants.
-                // The reply acknowledges reconciliation, not audio admission.
+                // A post-attach notification may reach a skipped candidate
+                // while its Clear is in flight. Let that owner reassess it
+                // once released. A fenced member still needs a changed binding
+                // or a targeted recovery before another attempt.
+                if !state.zone_audio_hub.participant_is_fenced(&device_id) {
+                    Self::remember_precise_cleanup_reassessment(state, std::slice::from_ref(&device_id));
+                }
                 let result = myself
                     .cast(ZoneMessage::DevicesUpdated {
                         removed: Vec::new(),
@@ -4318,8 +4260,7 @@ impl Zone {
                 let reply = match Self::remove_precise_member(state, &device_id, reply) {
                     Some(reply) => reply,
                     None => {
-                        Self::emit_player_state_snapshot(state, None).await;
-                        Self::emit_device_topology_snapshot(state).await;
+                        Self::emit_output_transition(state).await;
                         return Ok(());
                     }
                 };
@@ -4336,27 +4277,15 @@ impl Zone {
                 // The successful reply send is the commit grant. Keep this
                 // membership/ActorRef segment synchronous: the caller cannot
                 // observe a timeout failure while a late core mutation proceeds.
-                state.device_ids.retain(|d| *d != device_id);
-                state.output_levels.remove(&device_id);
-                Self::cancel_pending_device_activation(state, &device_id);
-                state.precise_cleanup_reassessment.remove(&device_id);
-                state.ready_renderer_reassessment.remove(&device_id);
-                if let Some(registry) = &state.endpoint_clock_registry {
-                    Self::remove_endpoint_clock_bindings_for_zone_device_ids(
-                        std::slice::from_ref(&device_id),
-                        registry,
-                    );
-                }
-                if state.active_devices.remove(&device_id).is_some()
-                    && let Some(device_manager) = &state.device_manager
-                {
-                    let _ = device_manager.cast(DeviceManagerMessage::UnregisterDeviceUsage {
-                        device_id: device_id.clone(),
-                        user: DeviceUser::Zone(state.zone_id.clone()),
-                    });
-                }
+                Self::remove_output_configuration(state, &device_id);
+                Self::release_active_device(state, &device_id);
 
-                Self::pause_due_to_missing_active_devices(state).await;
+                Self::pause_due_to_missing_active_devices(
+                    state,
+                    PauseReason::User,
+                    Self::current_control_authority_revision(),
+                )
+                .await;
                 Self::refresh_sync_snapshot_from_device_manager(state).await;
                 Self::emit_device_topology_snapshot(state).await;
                 tracing::info!(
@@ -4388,26 +4317,19 @@ impl Zone {
                 }
 
                 state.participants.retain(|participant| participant != &device_id);
-                state.device_ids.retain(|configured| configured != &device_id);
-                state.output_levels.remove(&device_id);
-                Self::cancel_pending_device_activation(state, &device_id);
-                state.precise_cleanup_reassessment.remove(&device_id);
-                state.ready_renderer_reassessment.remove(&device_id);
-                state.device_recovery_state.remove(&device_id);
-                if state.active_devices.remove(&device_id).is_some()
-                    && let Some(device_manager) = &state.device_manager
-                {
-                    let _ = device_manager.cast(DeviceManagerMessage::UnregisterDeviceUsage {
-                        device_id: device_id.clone(),
-                        user: DeviceUser::Zone(state.zone_id.clone()),
-                    });
-                }
+                Self::remove_output_configuration(state, &device_id);
+                Self::release_active_device(state, &device_id);
 
                 // Membership and the acquired output are consumed before the first
                 // await can admit a later relation, using the terminal session proof.
                 Self::consume_precise_terminal_remote_proof(state, device_id.clone()).await;
 
-                Self::pause_due_to_missing_active_devices(state).await;
+                Self::pause_due_to_missing_active_devices(
+                    state,
+                    PauseReason::NoActiveOutputDevice,
+                    Self::current_control_authority_revision(),
+                )
+                .await;
                 Self::refresh_sync_snapshot_from_device_manager(state).await;
                 Self::emit_device_topology_snapshot(state).await;
 
@@ -4425,45 +4347,7 @@ impl Zone {
             }
 
             ZoneMessage::SetDeviceDelay { device_id, delay_ms } => {
-                Self::cancel_precise_member_admission(state, &device_id);
-                tracing::debug!(zone = %state.name, device_id, delay_ms, "SetDeviceDelay");
-                if state.ready_precise_operation.is_some()
-                    || matches!(
-                        state.playback_state,
-                        PlaybackState::Paused | PlaybackState::Stopped | PlaybackState::Pausing
-                    )
-                {
-                    // Handler has persisted the delay. A pending replacement
-                    // samples it during admission; there is no committed binding
-                    // to replace in this interval.
-                    return Ok(());
-                }
-                // Playing Precise updates replace only the affected output binding. The
-                // committed execution/timeline and every healthy peer remain current.
-                if state.current_track.is_some() && state.participants.iter().any(|p| p == &device_id) {
-                    let device_delay = match crate::music_player::types::PreciseDeviceDelayUs::from_config_ms(delay_ms)
-                    {
-                        Ok(delay) => delay,
-                        Err(_) => {
-                            Self::freeze_precise_execution(state);
-                            state.playback_state = PlaybackState::Error;
-                            Self::emit_player_state_snapshot(state, None).await;
-                            Self::emit_zone_sync_snapshot(state).await;
-                            return Ok(());
-                        }
-                    };
-                    if let Err(error) = Self::replace_precise_participant_delay(state, &device_id, device_delay).await {
-                        tracing::warn!(zone = %state.name, %device_id, ?error, "Precise participant delay replacement failed");
-                        if matches!(error, PreciseCommitError::CleanupUnproven(_)) {
-                            state.playback_state = PlaybackState::Error;
-                            state.sync_state = ZoneSyncState::Frozen;
-                        } else {
-                            Self::preserve_proven_fenced_delay_participant(state, &device_id);
-                        }
-                        Self::emit_player_state_snapshot(state, None).await;
-                        Self::emit_zone_sync_snapshot(state).await;
-                    }
-                }
+                Self::apply_device_delay(state, device_id, delay_ms).await;
             }
 
             ZoneMessage::DeviceActivationReady {
@@ -4549,12 +4433,18 @@ impl Zone {
                 // Keep pure removal on its existing bounded path: it does not
                 // need device activation or a fresh eligibility query.
                 if added.is_empty() && !route_failures.is_empty() {
-                    let preparable = removed
+                    let route_exclusions = removed
                         .iter()
-                        .filter(|(_, reason)| matches!(reason, DeviceLostReason::RemoteDefaultOutputUnavailable))
+                        .filter(|(_, reason)| {
+                            matches!(
+                                reason,
+                                DeviceLostReason::RemoteDefaultOutputUnavailable
+                                    | DeviceLostReason::HeadphonesDisconnected { .. }
+                            )
+                        })
                         .cloned()
                         .collect::<Vec<_>>();
-                    Self::update_excluded_devices_from_runtime(state, &preparable, &[], None);
+                    Self::update_excluded_devices_from_runtime(state, &route_exclusions, &[], None);
                     for event in route_failures {
                         let _ = myself.cast(ZoneMessage::PreciseExecutionEvent(event));
                     }
@@ -4602,7 +4492,6 @@ impl Zone {
                     "收到设备变更通知"
                 );
 
-                let was_playing = matches!(state.playback_state, PlaybackState::Playing | PlaybackState::Buffering);
                 if state.playback_state == PlaybackState::Playing {
                     Self::refresh_position_from_clock(state);
                 }
@@ -4635,23 +4524,6 @@ impl Zone {
                     Self::invalidate_preparing_output(state, device_id);
                     state.active_devices.remove(device_id);
                     Self::publish_shared_state(state);
-                }
-
-                // P1-1: 标记被移除的远端设备为 Offline（P2: 加入 flapping 去抖）
-                for (device_id, _reason) in &removed {
-                    if !is_local_device(device_id) {
-                        // P2 flapping 去抖：不立即标 Offline，先进入 pending 状态，
-                        // 若在 2s 窗口内收到同一设备的 added 则取消。
-                        state.pending_offline_devices.insert(device_id.clone());
-                        let myself_clone = myself.clone();
-                        let device_id_clone = device_id.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                            let _ = myself_clone.cast(ZoneMessage::FlappingDebounceExpired {
-                                device_id: device_id_clone,
-                            });
-                        });
-                    }
                 }
 
                 // 清除默认设备引用：
@@ -4689,15 +4561,10 @@ impl Zone {
                     default_runtime_route_holder_zone_id.as_deref(),
                 );
 
-                let activated_device_ids = Self::refresh_added_active_devices(state, &added).await;
-
-                // P2 flapping 去抖：若 added 设备在 pending_offline 中，取消其离线标记
-                for device_id in &activated_device_ids {
-                    state.pending_offline_devices.remove(device_id);
-                }
-
-                Self::ensure_active_devices(state).await;
-
+                // A route can return through the same actor and device ID.
+                // Only a fresh acquisition (not just an enumeration) is evidence.
+                let mut activated_device_ids = Self::refresh_added_active_devices(state, &added).await;
+                activated_device_ids.extend(Self::ensure_active_devices(state).await);
                 if let Some(pending) = &mut state.precise_playback_admission {
                     // The admission already revalidates its reservations. A
                     // topology refresh must not assign new epochs to its outputs.
@@ -4721,69 +4588,28 @@ impl Zone {
 
                 if state.zone_audio_hub.committed_execution().is_some() {
                     let _ = Self::try_refresh_sync_snapshot_from_device_manager(state).await;
-                    let changed_bindings: HashSet<_> = previous_participants
-                        .iter()
-                        .chain(state.participants.iter())
-                        .filter(|id| {
-                            previous_binding_fingerprints.get(*id) != state.participant_binding_fingerprints.get(*id)
-                        })
-                        .cloned()
-                        .collect();
-                    let mut targets = state
-                        .participants
-                        .iter()
-                        .filter(|id| !previous_participants.contains(id))
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    targets.extend(changed_bindings.iter().cloned());
-                    targets.extend(reassessed_members.iter().cloned());
-                    targets.sort();
-                    targets.dedup();
                     for event in route_failures {
                         let _ = myself.cast(ZoneMessage::PreciseExecutionEvent(event));
                     }
-                    Self::remember_precise_cleanup_reassessment(state, &targets);
-                    Self::reconcile_precise_member_admissions(state, &targets, &changed_bindings);
+                    Self::reconcile_precise_member_admissions(
+                        state,
+                        &previous_binding_fingerprints,
+                        reassessed_members.into_iter().chain(activated_device_ids),
+                    );
                     Self::emit_device_topology_snapshot(state).await;
                     return Ok(());
                 }
-
-                if state.active_devices.is_empty() {
-                    if was_playing {
-                        tracing::info!(zone = %state.name, "所有设备失效，暂停播放");
-                        Self::stop_position_clock(state);
-                        state.playback_state = PlaybackState::Paused;
-                        state.pause_reason = Some(PauseReason::NoActiveOutputDevice);
-                        state.playback_loop.stop();
-                        Self::publish_shared_state(state);
-                        if let Some(emit_sender) = &state.emit_sender {
-                            let player_state = Self::stamp_player_state_control_authority_revision_for_revision(
-                                PlayerState::new()
-                                    .with_zone_id(state.zone_id.clone())
-                                    .with_playback_state(PlaybackState::Paused)
-                                    .with_playback_control(Self::playback_control_projection(state))
-                                    .with_playback_position(state.position.clone()),
-                                control_authority_revision,
-                            );
-                            emit_sender.player_state_changed(player_state).await;
-                        }
-                    }
-                }
-
-                // Exact cleanup completion owns last-output settlement.
-                // A topology notification alone cannot end a pending admission.
 
                 if state.zone_audio_hub.has_pending_continuation() {
-                    Self::refresh_sync_snapshot_from_device_manager(state).await;
-                    let _ = Self::commit_or_freeze_internal_precise_replacement(
-                        state,
-                        PreciseOperationKind::TrackReplacement,
-                        "devices_updated",
-                    )
-                    .await;
-                    Self::emit_device_topology_snapshot(state).await;
+                    Self::resume_after_output_update(state).await;
                     return Ok(());
                 }
+                Self::pause_due_to_missing_active_devices(
+                    state,
+                    PauseReason::NoActiveOutputDevice,
+                    control_authority_revision,
+                )
+                .await;
 
                 if Self::refresh_sync_snapshot_from_device_manager(state).await {
                     let changed_bindings = Self::participants_with_binding_changed_on_same_actor(
@@ -5042,7 +4868,8 @@ impl Zone {
                         .filter_map(|(device, _, _)| {
                             state
                                 .zone_audio_hub
-                                .renew_request_id(device)
+                                .renewals
+                                .request_id(device)
                                 .map(|id| (device.clone(), id))
                         })
                         .collect(),
@@ -5096,15 +4923,12 @@ impl Zone {
                     return Ok(());
                 }
 
-                if Self::settle_failed_precise_source(state).await
-                    || (!Self::has_pending_precise_control(state)
-                        && Self::begin_finished_precise_track_cleanup(state).await)
-                {
+                if Self::settle_precise_track_end(state, None).await {
                     return Ok(());
                 }
 
                 // 使用 Zone 本地时钟推进播放位置，避免依赖远端设备轮询。
-                Self::refresh_position_from_clock(state);
+                let sample = Self::refresh_position_from_clock(state).for_display(state);
                 Self::prune_audio_input_timeline(state);
 
                 if state.playback_tick_count % 10 == 0 {
@@ -5121,7 +4945,9 @@ impl Zone {
                     .as_ref()
                     .is_some_and(|program| program.has_changed().unwrap_or(false));
                 let saved = Self::maybe_save_playback_state_on_tick(state, "playback_tick").await;
-                if program_changed {
+                if program_changed || sample.file_wait != state.audio_inputs.reported_file_wait {
+                    // Members receive this change even when another Zone owns the local controls.
+                    state.audio_inputs.reported_file_wait = sample.file_wait;
                     Self::emit_player_state_snapshot(state, None).await;
                 } else if saved {
                     Self::publish_shared_state(state);
@@ -5129,7 +4955,7 @@ impl Zone {
                     if let (Some(emit_sender), Some(control_authority_revision)) =
                         (&state.emit_sender, publication_revision)
                     {
-                        let (position, precise_progress) = Self::project_playback_position(state, state.playback_state);
+                        let position = sample.position;
                         if state.playback_tick_count % 10 == 0 {
                             tracing::trace!(
                                 zone_id = %state.zone_id,
@@ -5143,7 +4969,7 @@ impl Zone {
                         let mut player = PlayerState::new()
                             .with_zone_id(state.zone_id.clone())
                             .with_playback_position(position);
-                        player.precise_progress = precise_progress;
+                        player.precise_progress = sample.progress;
                         emit_sender
                             .player_state_changed(Self::stamp_player_state_control_authority_revision_for_revision(
                                 player,
@@ -5171,72 +4997,15 @@ impl Zone {
                     && state.source_preparation.current.is_none()
                     && !Self::has_pending_precise_control(state)
                 {
-                    Self::commit_or_freeze_internal_precise_replacement(
-                        state,
-                        PreciseOperationKind::TrackReplacement,
-                        "file_reader_recovery",
-                    )
-                    .await;
+                    Self::resume_pending_output(state).await;
                 }
             }
 
-            ZoneMessage::PreciseExecutionLivenessRenewed {
-                request_id,
-                execution_id,
-                authority_revision,
-                device_id,
-                response,
-            } => {
-                if state.zone_audio_hub.renew_request_id(&device_id) != Some(request_id) {
-                    return Ok(());
-                }
-                if !state.zone_audio_hub.owned_execution().is_some_and(|execution| {
-                    execution.execution_id == execution_id && execution.authority_revision == authority_revision
-                }) {
-                    return Ok(());
-                }
-                let was_muted = state.audio_inputs.latency.is_muted(&device_id);
-                Self::finish_precise_execution_liveness_renewal(
-                    state,
-                    execution_id,
-                    authority_revision,
-                    device_id.clone(),
-                    response,
-                );
-                if Self::confirm_presented_seek(state) {
-                    Self::emit_player_state_snapshot(state, None).await;
-                }
-                if was_muted != state.audio_inputs.latency.is_muted(&device_id) {
-                    Self::emit_audio_inputs(state).await;
-                }
-                if Self::settle_failed_precise_source(state).await {
-                    return Ok(());
-                }
-                if !Self::has_pending_precise_control(state)
-                    && Self::current_producer_id(state).is_some_and(|id| state.zone_audio_hub.take_ready_auto_next(id))
-                {
-                    if !Self::finish_presented_producer(state, authority_revision).await {
-                        state.is_transitioning = false;
-                        Self::reset_precise_producer(state);
-                        Self::freeze_precise_execution(state);
-                        state.playback_state = PlaybackState::Error;
-                        state.sync_state = ZoneSyncState::Frozen;
-                        Self::emit_player_state_snapshot(state, None).await;
-                        Self::emit_zone_sync_snapshot(state).await;
-                    }
-                }
+            ZoneMessage::PreciseExecutionLivenessRenewed { request, response } => {
+                Self::handle_renewal_reply(state, request, response).await;
             }
-
-            ZoneMessage::PreciseExecutionLivenessRenewTimedOut {
-                request_id,
-                execution_id,
-                authority_revision,
-                device_id,
-            } => {
-                if state.zone_audio_hub.renew_request_id(&device_id) != Some(request_id) {
-                    return Ok(());
-                }
-                Self::mark_precise_execution_liveness_renew_timeout(state, execution_id, authority_revision, device_id)
+            ZoneMessage::PreciseExecutionLivenessRenewTimedOut(request) => {
+                Self::handle_renewal_timeout(state, request);
             }
 
             ZoneMessage::DrivePreciseTeardown { teardown_id } => {
@@ -5277,41 +5046,34 @@ impl Zone {
                     match resolution {
                         Ok(resolved) => {
                             Self::consume_precise_remove_proofs(state);
-                            state.participants.retain(|participant| participant != &device_id);
-                            state.participant_epochs.remove(&device_id);
-                            let binding = state.precise_outputs.remove(&device_id);
-                            if state.zone_audio_hub.can_reuse_remote_session(&device_id)
-                                && let Some(binding) = binding.as_ref().filter(|binding| !binding.scope.is_local())
-                            {
-                                Self::reassess_proven_remote_member(state, &device_id, binding.actor.get_id());
-                            }
-                            if matches!(
-                                resolved.cause,
-                                crate::music_player::zone_audio_hub::PreciseMemberCleanupCause::Failure(
-                                    PreciseParticipantFailure::RouteInvalidated
-                                )
-                            ) && binding.as_ref().is_some_and(|binding| {
-                                state
-                                    .active_devices
-                                    .get(&device_id)
-                                    .is_some_and(|actor| actor.get_id() == binding.actor.get_id())
-                            }) {
-                                state.active_devices.remove(&device_id);
-                                if let Some(device_manager) = &state.device_manager {
-                                    let _ = device_manager.cast(DeviceManagerMessage::UnregisterDeviceUsage {
-                                        device_id: device_id.clone(),
-                                        user: DeviceUser::Zone(state.zone_id.clone()),
-                                    });
+                            Self::retire_participant_projection(state, &device_id);
+                            if let Some(binding) = state.precise_outputs.remove(&device_id) {
+                                let actor_id = binding.actor.get_id();
+                                let route_lost = matches!(
+                                    resolved.cause,
+                                    crate::music_player::zone_audio_hub::PreciseMemberCleanupCause::Failure(
+                                        PreciseParticipantFailure::RouteInvalidated
+                                    )
+                                );
+                                // A remote route snapshot can precede this ACK. Give it the same
+                                // recheck as a later snapshot. Only the receiver can clear protection.
+                                let recheck_route = route_lost
+                                    && !binding.scope.is_local()
+                                    && matches!(
+                                        state.output_routes.headphones_disconnected.get(&device_id),
+                                        Some(Some(_))
+                                    );
+                                if resolved.retry_now || recheck_route {
+                                    Self::reassess_released_member(state, &device_id, actor_id);
                                 }
-                            }
-                            Self::emit_player_state_snapshot(state, None).await;
-                            if matches!(
-                                resolved.cause,
-                                crate::music_player::zone_audio_hub::PreciseMemberCleanupCause::Remove
-                            ) {
-                                Self::emit_device_topology_snapshot(state).await;
-                            } else {
-                                Self::emit_zone_sync_snapshot(state).await;
+                                if route_lost
+                                    && state
+                                        .active_devices
+                                        .get(&device_id)
+                                        .is_some_and(|actor| actor.get_id() == actor_id)
+                                {
+                                    Self::release_active_device(state, &device_id);
+                                }
                             }
                         }
                         Err(()) => {
@@ -5325,12 +5087,10 @@ impl Zone {
                             } else {
                                 state.sync_state = ZoneSyncState::Degraded;
                             }
-                            Self::emit_player_state_snapshot(state, None).await;
-                            Self::emit_zone_sync_snapshot(state).await;
                         }
                     }
                     Self::wake_precise_cleanup_reassessment(state);
-                    Self::publish_shared_state(state);
+                    Self::emit_output_transition(state).await;
                     return Ok(());
                 }
                 let completion = Self::resolve_precise_teardown_participant(
@@ -5344,10 +5104,7 @@ impl Zone {
                 Self::publish_shared_state(state);
             }
 
-            ZoneMessage::CompletePreciseMemberRemoval => {}
-
             ZoneMessage::PreciseExecutionEvent(event) => {
-                let mut maybe_auto_next_revision = None;
                 match event {
                     PreciseExecutionEvent::SourceFailed {
                         execution_id,
@@ -5368,7 +5125,8 @@ impl Zone {
                                 .record_source_failure(scope, final_boundary_zone_us, failure)
                         {
                             Self::cancel_precise_member_admissions(state);
-                            if !Self::has_pending_precise_control(state) {
+                            if !Self::settle_precise_track_end(state, None).await {
+                                // The healthy tail is still audible. Show the failure before it drains.
                                 Self::record_source_failure(state, None, failure);
                                 Self::emit_player_state_snapshot(state, None).await;
                             }
@@ -5399,40 +5157,10 @@ impl Zone {
                             accepted = source_finish_accepted,
                             "Precise source completion received"
                         );
+                        state.zone_audio_hub.log_auto_next_status(current_track, true);
                         if source_finish_accepted {
                             Self::cancel_precise_member_admissions(state);
-                        }
-                        // Record the old execution's terminal truth even while
-                        // a manual command owns preparation. Only automatic
-                        // advancement yields to that accepted command.
-                        if source_finish_accepted
-                            && !Self::has_pending_precise_control(state)
-                            && state.zone_audio_hub.take_ready_auto_next(track_id)
-                        {
-                            maybe_auto_next_revision = Some(authority_revision);
-                        }
-                        state.zone_audio_hub.log_auto_next_status(current_track, true);
-                    }
-                    PreciseExecutionEvent::PresentationBoundary {
-                        execution_id,
-                        authority_revision,
-                        device_id,
-                        participant_epoch,
-                        boundary_zone_us,
-                    } => {
-                        if state.playback_state == PlaybackState::Playing
-                            && state.zone_audio_hub.update_presentation_boundary(
-                                execution_id,
-                                authority_revision,
-                                &device_id,
-                                participant_epoch,
-                                boundary_zone_us,
-                            )
-                            && !Self::has_pending_precise_control(state)
-                            && Self::current_producer_id(state)
-                                .is_some_and(|id| state.zone_audio_hub.take_ready_auto_next(id))
-                        {
-                            maybe_auto_next_revision = Some(authority_revision);
+                            Self::settle_precise_track_end(state, Some(authority_revision)).await;
                         }
                     }
                     PreciseExecutionEvent::ParticipantFailed {
@@ -5476,14 +5204,9 @@ impl Zone {
                         };
                         let retry_file =
                             failure_is_recoverable && matches!(failure, PreciseParticipantFailure::Source(_));
-                        if (retry_file
-                            || matches!(
-                                failure,
-                                PreciseParticipantFailure::TransportDisconnected
-                                    | PreciseParticipantFailure::PcmStreamFailed
-                                    | PreciseParticipantFailure::LivenessExpired
-                            ))
+                        if (retry_file || (failure.can_retry_binding() && !failed_fact.awaiting_progress))
                             && let Some(binding) = state.precise_outputs.get(&device_id)
+                            && !binding.scope.is_local()
                             && let Some(manager) = &state.device_manager
                         {
                             // Once per isolation, not once per failed cleanup: the
@@ -5510,10 +5233,15 @@ impl Zone {
                         }
                         // A file error owns the source result before retirement clears it.
                         // Teardown adopts all live member cleanups, including this one.
-                        let source_owns_result = Self::settle_failed_precise_source(state).await;
-                        if state.zone_audio_hub.teardown_transaction().is_none()
-                            && (source_owns_result || !Self::retire_failed_precise_execution(state, failed_fact.scope))
-                        {
+                        let source_failed = Self::current_producer_id(state)
+                            .is_some_and(|id| state.zone_audio_hub.source_failure(id).is_some());
+                        let retiring = if source_failed {
+                            Self::settle_precise_track_end(state, None).await;
+                            state.zone_audio_hub.teardown_transaction().is_some()
+                        } else {
+                            Self::retire_failed_precise_execution(state, failed_fact.scope)
+                        };
+                        if !retiring {
                             Self::dispatch_precise_member_cleanup(
                                 state,
                                 cleanup_id,
@@ -5521,26 +5249,10 @@ impl Zone {
                                 failed_fact.scope,
                             );
                         }
-                        Self::emit_player_state_snapshot(state, None).await;
-                        Self::emit_zone_sync_snapshot(state).await;
-                    }
-                }
-                if Self::settle_failed_precise_source(state).await
-                    || (!Self::has_pending_precise_control(state)
-                        && maybe_auto_next_revision.is_none()
-                        && Self::begin_finished_precise_track_cleanup(state).await)
-                {
-                    return Ok(());
-                }
-                if let Some(control_authority_revision) = maybe_auto_next_revision {
-                    if !Self::finish_presented_producer(state, control_authority_revision).await {
-                        state.is_transitioning = false;
-                        Self::reset_precise_producer(state);
-                        Self::freeze_precise_execution(state);
-                        state.playback_state = PlaybackState::Error;
-                        state.sync_state = ZoneSyncState::Frozen;
-                        Self::emit_player_state_snapshot(state, None).await;
-                        Self::emit_zone_sync_snapshot(state).await;
+                        Self::emit_output_transition(state).await;
+                        if !source_failed && !retiring {
+                            Self::settle_precise_track_end(state, None).await;
+                        }
                     }
                 }
             }
@@ -5609,26 +5321,6 @@ impl Zone {
                 }
             }
 
-            // P2: Flapping 去抖 — 离线确认延迟到期
-            ZoneMessage::FlappingDebounceExpired { device_id } => {
-                // 仅当设备仍在 pending_offline 中（未被后续 added 取消）时才标记 Offline
-                if state.pending_offline_devices.remove(&device_id) {
-                    let current_gen = state
-                        .device_recovery_state
-                        .get(&device_id)
-                        .map(|s| match s {
-                            RemoteDeviceRecoveryState::Offline { generation } => *generation,
-                            #[cfg(test)]
-                            RemoteDeviceRecoveryState::Recovering { generation }
-                            | RemoteDeviceRecoveryState::Failed { generation, .. } => *generation,
-                            #[cfg(test)]
-                            RemoteDeviceRecoveryState::Online => 0,
-                        })
-                        .unwrap_or(0);
-                    Self::mark_remote_offline(state, &device_id, current_gen);
-                }
-            }
-
             ZoneMessage::ReconcileStartup { input, reply } => {
                 let result = Self::reconcile_startup(state, input).await;
                 let _ = reply.send(result);
@@ -5664,7 +5356,7 @@ impl Zone {
             | ZoneMessage::SeekOutputClaimed { .. }
             | ZoneMessage::RemoteBindingRecovered { .. }
             | ZoneMessage::RemoteRendererClockReady { .. }
-            | ZoneMessage::ResumeAddedOutput { .. }
+            | ZoneMessage::ResumeZoneOutput { .. }
             | ZoneMessage::OutputRoutePlayResumed { .. }
             | ZoneMessage::PreciseMemberTeardownReturned { .. }
             | ZoneMessage::DrivePreciseAdmissionCleanup

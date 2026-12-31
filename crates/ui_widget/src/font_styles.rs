@@ -17,8 +17,6 @@ use bevy::{
 };
 use smol_str::SmolStr;
 
-use crate::theme::ThemedText;
-
 /// UI 语义字体源。
 ///
 /// 默认值使用 Bevy 默认 `Font` handle。
@@ -108,10 +106,10 @@ pub fn ui_text_font(font_size: impl Into<FontSize>) -> TextFont {
 
 /// 可继承字体组件。
 ///
-/// 插入到实体后，会加载指定字体并通过 Propagate 向下传播给带 ThemedText 标记的子文本实体。
+/// 插入到实体后，会加载指定字体并通过 Propagate 向下传播给子文本实体。
 #[derive(Component, Default, Clone, Debug, Reflect)]
 #[reflect(Component, Default)]
-#[require(ThemedText, PropagateOver::<TextFont>::default())]
+#[require(PropagateOver::<TextFont>::default())]
 pub struct InheritableFont {
     /// 字体源。
     pub font: UiFontSource,
@@ -176,7 +174,7 @@ pub(crate) fn on_changed_font(
     mut commands: Commands,
 ) {
     if let Ok(style) = font_style.get(insert.entity) {
-        commands.entity(insert.entity).insert(Propagate(TextFont {
+        commands.entity(insert.entity).insert_if_neq(Propagate(TextFont {
             font: style.font.to_font_source(&assets, wake.as_deref()),
             font_size: style.font_size,
             weight: style.weight,

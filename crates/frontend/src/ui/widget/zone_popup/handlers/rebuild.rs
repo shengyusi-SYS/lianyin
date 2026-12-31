@@ -167,18 +167,8 @@ pub(crate) fn rebuild_zone_list_entity(
     if world.get_entity(list_entity).is_err() {
         return;
     }
-    let previous = world
-        .get::<Children>(list_entity)
-        .map(|children| children.iter().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let mut existing = previous
-        .iter()
-        .filter_map(|entity| {
-            world
-                .get::<RenderedZoneCard>(*entity)
-                .map(|card| (card.data.zone_id.clone(), *entity))
-        })
-        .collect::<HashMap<_, _>>();
+    let mut existing =
+        ui_widget::retained::by_key(world, list_entity, |card: &RenderedZoneCard| card.data.zone_id.clone());
     let mut ordered = Vec::with_capacity(zones.len());
     let locale = i18n.t("settings-audio-source-local");
     for zone in zones {
@@ -246,10 +236,7 @@ pub(crate) fn rebuild_zone_list_entity(
                 }
                 entity
             }
-            previous => {
-                if let Some(entity) = previous {
-                    super::super::surface::retire_subtree(world, entity);
-                }
+            _ => {
                 match world.spawn_scene(super::super::native::local(
                     viewer,
                     item.clone(),
@@ -283,15 +270,12 @@ pub(crate) fn rebuild_zone_list_entity(
         patch_retained_zone_card(world, viewer, &item, i18n);
         ordered.push(entity);
     }
-    if previous != ordered {
-        let retained: std::collections::HashSet<_> = ordered.iter().copied().collect();
-        for entity in previous.into_iter().filter(|entity| !retained.contains(entity)) {
-            if world.get_entity(entity).is_ok() {
-                super::super::surface::retire_subtree(world, entity);
-            }
-        }
-        world.entity_mut(list_entity).replace_children(&ordered);
-    }
+    ui_widget::retained::sync_with(
+        world,
+        list_entity,
+        &ordered,
+        super::super::surface::prepare_subtree_removal,
+    );
 }
 
 /// Authority changes can select an already expanded card without another read.
@@ -418,7 +402,7 @@ pub(crate) fn rebuild_zone_popup_device_sections(
                 })
             });
         if let Some(label) = label {
-            let summary = zone_device_summary(&configured_device_ids, sync_snapshot.as_ref(), i18n);
+            let summary = OutputSummary::new(&zone_id, &configured_device_ids, sync_snapshot.as_ref()).label(i18n);
             if let Some(mut text) = world.get_mut::<Text>(label)
                 && text.0 != summary
             {

@@ -891,6 +891,7 @@ fn rebuild_authority_bundle_auto_activates_first_zone_without_committed_seed() {
     let zone_configs = vec![ZoneConfig {
         mixing: Default::default(),
         output_levels: Default::default(),
+        output_channels: Default::default(),
         output_device_names: Default::default(),
         id: zone_id.clone(),
         name: "Zone Bootstrap".to_string(),
@@ -938,6 +939,7 @@ fn rebuild_authority_bundle_keeps_active_seed_when_zone_in_roster_regardless_of_
     let zone_configs = vec![ZoneConfig {
         mixing: Default::default(),
         output_levels: Default::default(),
+        output_channels: Default::default(),
         output_device_names: Default::default(),
         id: zone_id.clone(),
         name: "Zone Bootstrap".to_string(),
@@ -1008,6 +1010,7 @@ fn rebuild_authority_bundle_keeps_revision_when_snapshot_fingerprint_is_unchange
     let zone_configs = vec![ZoneConfig {
         mixing: Default::default(),
         output_levels: Default::default(),
+        output_channels: Default::default(),
         output_device_names: Default::default(),
         id: zone_id.clone(),
         name: "Zone Revision Stable".to_string(),
@@ -2142,7 +2145,7 @@ impl Actor for BarrierRestoreDeviceManager {
                                 ..Default::default()
                             }),
                             device_id,
-                            exclusion_reason: None,
+                            ..Default::default()
                         })
                         .collect(),
                 );
@@ -2215,8 +2218,7 @@ impl Actor for RestoreTestDeviceManager {
                         .map(|device_id| DeviceEligibilityResult {
                             eligible: true,
                             device_id,
-                            exclusion_reason: None,
-                            runtime_binding_identity: None,
+                            ..Default::default()
                         })
                         .collect(),
                 );
@@ -2262,6 +2264,7 @@ fn test_zone_config(
     ZoneConfig {
         mixing: Default::default(),
         output_levels: Default::default(),
+        output_channels: Default::default(),
         output_device_names: Default::default(),
         id: zone_id.to_string(),
         name: format!("Zone {zone_id}"),
@@ -2620,6 +2623,7 @@ fn sample_track(title: &str) -> TrackInfo {
         sample_rate: 48_000,
         bit_depth: BitDepth::Bit16,
         channels: 2,
+        source_format: None,
     }
 }
 
@@ -2630,6 +2634,7 @@ fn restore_repairs_illegal_multiple_non_default_default_bindings() {
         ZoneConfig {
             mixing: Default::default(),
             output_levels: Default::default(),
+            output_channels: Default::default(),
             output_device_names: Default::default(),
             id: DEFAULT_ZONE_ID.to_string(),
             name: "Default".to_string(),
@@ -2650,6 +2655,7 @@ fn restore_repairs_illegal_multiple_non_default_default_bindings() {
         ZoneConfig {
             mixing: Default::default(),
             output_levels: Default::default(),
+            output_channels: Default::default(),
             output_device_names: Default::default(),
             id: "zone-a".to_string(),
             name: "Zone A".to_string(),
@@ -2670,6 +2676,7 @@ fn restore_repairs_illegal_multiple_non_default_default_bindings() {
         ZoneConfig {
             mixing: Default::default(),
             output_levels: Default::default(),
+            output_channels: Default::default(),
             output_device_names: Default::default(),
             id: "zone-b".to_string(),
             name: "Zone B".to_string(),
@@ -2706,6 +2713,7 @@ fn restore_keeps_default_zone_and_one_non_default_default_binding() {
         ZoneConfig {
             mixing: Default::default(),
             output_levels: Default::default(),
+            output_channels: Default::default(),
             output_device_names: Default::default(),
             id: DEFAULT_ZONE_ID.to_string(),
             name: "Default".to_string(),
@@ -2726,6 +2734,7 @@ fn restore_keeps_default_zone_and_one_non_default_default_binding() {
         ZoneConfig {
             mixing: Default::default(),
             output_levels: Default::default(),
+            output_channels: Default::default(),
             output_device_names: Default::default(),
             id: "zone-a".to_string(),
             name: "Zone A".to_string(),
@@ -2767,6 +2776,7 @@ async fn restore_emits_warning_when_invalid_default_bindings_are_repaired() {
         .save_zone_config(ZoneConfig {
             mixing: Default::default(),
             output_levels: Default::default(),
+            output_channels: Default::default(),
             output_device_names: Default::default(),
             id: zone_id.clone(),
             name: zone_name.clone(),
@@ -2789,6 +2799,7 @@ async fn restore_emits_warning_when_invalid_default_bindings_are_repaired() {
     let repaired = ZoneConfig {
         mixing: Default::default(),
         output_levels: Default::default(),
+        output_channels: Default::default(),
         output_device_names: Default::default(),
         id: zone_id.clone(),
         name: zone_name.clone(),
@@ -2854,6 +2865,7 @@ async fn restore_non_default_zone_keeps_original_binding_when_local_device_is_un
     db.save_zone_config(ZoneConfig {
         mixing: Default::default(),
         output_levels: Default::default(),
+        output_channels: Default::default(),
         output_device_names: Default::default(),
         id: zone_id.clone(),
         name: zone_name.clone(),
@@ -2877,6 +2889,7 @@ async fn restore_non_default_zone_keeps_original_binding_when_local_device_is_un
         name: "Mixed outputs".into(),
         device_ids: vec![DEFAULT_DEVICE_ID.to_owned(), unavailable_device_id.clone()],
         output_levels: HashMap::from([(unavailable_device_id.clone(), 60)]),
+        output_channels: Default::default(),
         ..db.get_zone_config(zone_id.clone()).unwrap().unwrap()
     })
     .expect("save a partially offline configured Zone");
@@ -3143,6 +3156,7 @@ async fn remove_device_from_zone_waits_for_zone_ack_before_returning() {
         .save_zone_config(ZoneConfig {
             mixing: Default::default(),
             output_levels: Default::default(),
+            output_channels: Default::default(),
             output_device_names: Default::default(),
             id: zone_id.clone(),
             name: "Zone zone-a".to_string(),

@@ -2,6 +2,8 @@
 //! Peer sessions, wire framing, and device configuration belong to the callers.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU16;
 
 pub const OPUS_SAMPLE_RATE: u32 = 48_000;
 const USEC_PER_SEC: i64 = 1_000_000;
@@ -88,6 +90,59 @@ pub enum Channel {
 impl Channel {
     pub fn index_in_layout(&self, layout: ChannelLayout) -> Option<usize> {
         layout.speakers().iter().position(|channel| channel == self)
+    }
+}
+
+/// One-based device inputs. Absence of a map means automatic output.
+/// In a custom map every unconnected input is silent.
+pub type OutputChannelMap = BTreeMap<NonZeroU16, BTreeSet<ChannelSource>>;
+
+/// L/R are the stereo mix. All other tokens address exact speaker positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ChannelSource {
+    L,
+    R,
+    Fl,
+    Fr,
+    Fc,
+    Lfe,
+    Sl,
+    Sr,
+    Bl,
+    Br,
+}
+
+impl ChannelSource {
+    /// Short labels shared by the patch panel and command-line output.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::L => "L",
+            Self::R => "R",
+            Self::Fl => "FL",
+            Self::Fr => "FR",
+            Self::Fc => "FC",
+            Self::Lfe => "LFE",
+            Self::Sl => "SL",
+            Self::Sr => "SR",
+            Self::Bl => "BL",
+            Self::Br => "BR",
+        }
+    }
+
+    pub fn speaker(self) -> Option<Channel> {
+        use Channel::*;
+        Some(match self {
+            Self::L | Self::R => return None,
+            Self::Fl => FrontLeft,
+            Self::Fr => FrontRight,
+            Self::Fc => FrontCenter,
+            Self::Lfe => LowFrequency,
+            Self::Sl => SideLeft,
+            Self::Sr => SideRight,
+            Self::Bl => BackLeft,
+            Self::Br => BackRight,
+        })
     }
 }
 

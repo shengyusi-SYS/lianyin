@@ -55,6 +55,9 @@ fn audio(entry: &Entry) -> String {
     } else {
         join(&[&b.format, &entry.quality])
     };
+    if let Some(dsd) = format_dsd(&b.codec, b.sample_rate, true) {
+        return join(&[&text, &dsd]);
+    }
     if b.bits_per_sample > 0 {
         text = join(&[&text, &format!("{} bit", b.bits_per_sample)]);
     }

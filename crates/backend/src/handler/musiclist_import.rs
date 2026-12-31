@@ -11,7 +11,7 @@ use lianyin_share::structs::{
 };
 use tracing::{debug, warn};
 
-use crate::playlist_import::{PlaylistImportError, draft};
+use crate::playlist_file::{PlaylistImportError, draft};
 
 use super::Handler;
 
@@ -33,7 +33,7 @@ impl Handler {
         params: ScanMusiclistImportDirectoryInvoke,
     ) -> Result<ScanMusiclistImportDirectoryReturn> {
         tokio::task::spawn_blocking(move || {
-            crate::playlist_import::directory::scan_directory(Path::new(&params.directory))
+            crate::playlist_file::directory::scan_directory(Path::new(&params.directory))
         })
         .await
         .map_err(|_| anyhow::anyhow!("playlist directory scan worker failed"))
@@ -166,7 +166,7 @@ mod tests {
         lifecycle::network::NetworkRuntimeCell,
         music_player::{MusicPlayerController, types::SupervisorMessage},
         pending_requests::PendingRequestStore,
-        playlist_import::PlaylistImportError,
+        playlist_file::PlaylistImportError,
         queue_working_order::QueueWorkingOrderRuntime,
     };
 

@@ -314,14 +314,26 @@ impl SqliteStore {
                 localization: None,
             });
         }
-        let queue: Option<(String, String, bool)> = tx
+        let queue = tx
             .query_row(
-                "SELECT name, kind, is_visible FROM music_list WHERE id = ?1",
+                "SELECT name, kind, is_visible, CASE WHEN source_type='explicit' THEN source_filter END \
+                 FROM music_list WHERE id = ?1",
                 [queue_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| {
+                    let source: Option<serde_json::Value> = row.get(3)?;
+                    let detach = source
+                        .as_ref()
+                        .is_some_and(|filter| crate::db::queue_source::detach_on_edit(filter, &request.edit));
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, bool>(2)?,
+                        detach,
+                    ))
+                },
             )
             .optional()?;
-        let Some((current_name, kind, visible)) = queue else {
+        let Some((current_name, kind, visible, detach)) = queue else {
             // A deleted Queue has no cursor/receipt lifetime; its FK has already
             // removed retained results. Workspace deletion recovery belongs to its owner.
             return Ok(QueueEditSubmission {
@@ -340,6 +352,9 @@ impl SqliteStore {
         } else {
             self.apply_zone_queue_edit_in_tx(&tx, &caller, request, &current_name, &mut localization)?
         };
+        if detach && result.as_ref().is_ok_and(|commit| commit.changed) {
+            tx.execute("UPDATE music_list SET source_filter=NULL WHERE id=?1", [queue_id])?;
+        }
         let receipt = receipt(result);
         if receipt.result.as_ref().is_ok_and(|commit| commit.version.is_none()) {
             // Queue FK cascades already removed its receipts/cursor. The

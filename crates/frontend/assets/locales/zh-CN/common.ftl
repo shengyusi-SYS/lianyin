@@ -4,6 +4,7 @@ startup-pending = 正在启动…
 cancel = 取消
 save = 保存
 close = 关闭
+toast-close = 关闭提示
 delete = 删除
 create = 创建
 input-validation-invalid = 输入无效，请检查内容后重试
@@ -13,6 +14,8 @@ play-all = 播放全部
 
 # === T06: 搜索与排序 ===
 search-no-results = 未找到匹配的音乐
+search-empty-local-hint = 在已收录中换个关键词试试。
+search-empty-source-hint = 当前范围为「{ $source }」，可切换上方来源。
 search-results-count = { $count } 个结果
 search-tab-local = 已收录
 search-exact-label = 精确搜索
@@ -38,7 +41,7 @@ playback-action-unconfirmed = 尚未确认操作结果。
 playback-source-connection-failed = 无法连接音源设备，请检查网络及设备是否在线。
 playback-source-access-denied = 当前无法访问此音源，请检查共享权限。
 playback-source-unavailable = 此音源已不可用。
-playback-source-service-unavailable = 音源服务暂时不可用，请稍后重试。
+playback-source-service-unavailable = 音源服务暂时不可用。
 playback-runtime-failed = 播放已中断，请重试
 sort-dialog-title = 排序
 sort-title-asc = 标题升序
@@ -97,7 +100,7 @@ generic-error-hint = 请重试；若问题持续，请检查网络设置。
 # === Sprint-1 设备变动告警（2026-04） ===
 device-lost-default-switched = 默认输出已切换为「{ $device }」
 device-lost-disabled = 设备「{ $device }」已被禁用
-device-lost-preempted = 设备「{ $device }」已被其他 Zone 独占
+device-lost-preempted = 设备「{ $device }」已被其他区域占用
 device-lost-permission-revoked = 远端设备「{ $device }」的授权已被撤销
 device-lost-remote-offline = 远端设备「{ $device }」已离线
 device-busy = 设备「{ $device }」被占用，当前使用者：{ $users }

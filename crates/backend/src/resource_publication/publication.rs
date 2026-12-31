@@ -3,10 +3,7 @@ use super::*;
 use crate::db::AcquiredFileFacts;
 use anyhow::{Context, Result, ensure};
 use lianyin_share::structs::resource::ResourceObservation;
-use lianyin_share::structs::{
-    invoke::ParentFilter,
-    resource::{MusicIdentityRedirect, ResourceFileVersion, ResourceInstanceId},
-};
+use lianyin_share::structs::resource::{MusicIdentityRedirect, ResourceFileVersion, ResourceInstanceId};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom};

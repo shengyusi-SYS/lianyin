@@ -1,6 +1,6 @@
 use super::*;
 use crate::plugin::svg_icon::Icons;
-use lianyin_share::structs::catalog_metadata::{CatalogGroupDifference, CatalogUpdateCounts};
+use lianyin_share::structs::catalog_metadata::{CatalogGroupDifference, CatalogUpdateCounts, CatalogUpdateFailedScope};
 
 #[derive(Resource, Default)]
 pub(super) struct Tasks(pub(super) Vec<AsyncTask>);
@@ -87,7 +87,8 @@ fn catalog_update_ui_collects_without_popup_and_keeps_other_targets_independent(
 }
 
 pub(super) fn show(app: &mut App, target: CatalogUpdateTarget) {
-    app.world_mut().trigger(ShowCatalogUpdate(target));
+    let opener = app.world_mut().spawn_empty().id();
+    app.world_mut().trigger(ShowCatalogUpdate(target, opener));
     app.world_mut().flush();
 }
 
@@ -444,8 +445,12 @@ async fn catalog_update_target_reopens_same_operation_decides_after_hide_and_sto
     app.world_mut().trigger(CatalogUpdateChanged(other.clone()));
     app.world_mut().flush();
     assert!(app.world().resource::<Tasks>().0.is_empty());
+    let opener = app.world_mut().spawn_empty().id();
     for _ in 0..2 {
-        app.world_mut().trigger(OpenCatalogUpdate(first.target.clone()));
+        app.world_mut().trigger(OpenCatalogUpdate {
+            target: first.target.clone(),
+            opener,
+        });
         app.world_mut().flush();
         let mut task = app.world_mut().resource_mut::<Tasks>().0.pop().unwrap();
         let (ivk_tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -586,7 +591,8 @@ fn catalog_update_deep_list_selection_shows_only_detail_and_resets_scroll_on_ret
         .find(|(_, text)| text.0 == "Review track 000")
         .unwrap()
         .0;
-    let footer = app.world().get::<presentation::WindowParts>(root).unwrap().footer;
+    let panel = app.world().get::<ChildOf>(root).unwrap().parent();
+    let footer = app.world().get::<ds::DialogShell>(panel).unwrap().footer;
     let ancestors = |app: &mut App, entity| {
         app.world_mut()
             .query::<&ChildOf>()

@@ -16,6 +16,24 @@ workspace = true
 [dependencies.symphonia]
 workspace = true
 
+[dependencies.symphonia-metadata]
+workspace = true
+
+[dependencies.dsd-file]
+workspace = true
+
+[dependencies.lofty]
+workspace = true
+
+[dependencies.cuna]
+workspace = true
+
+[dependencies.flac-codec]
+workspace = true
+
+[dependencies.encoding_rs]
+workspace = true
+
 [dependencies.uuid]
 workspace = true
 

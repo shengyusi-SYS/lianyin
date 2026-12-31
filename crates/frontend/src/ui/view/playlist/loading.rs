@@ -575,7 +575,7 @@ pub(super) fn sync_shared_workspace(
         // Receipt bookkeeping is not a directory edit. Playback-only host
         // publications must not invalidate the Native menu subtree.
         directory.bypass_change_detection().observed_publication = Some(publication);
-        if directory.revision == next.revision && directory.queues == next.queues {
+        if directory.revision == next.revision && directory.queues.as_ref() == next.queues {
             continue;
         }
         if current.is_some_and(|current| {
@@ -587,7 +587,7 @@ pub(super) fn sync_shared_workspace(
             }
         }
         directory.revision = next.revision;
-        directory.queues = next.queues.clone();
+        directory.queues = next.queues.as_slice().into();
         if let Some(name) = current
             .and_then(|current| directory.queues.iter().find(|queue| queue.id == current.playlist_id))
             .map(|queue| &queue.name)

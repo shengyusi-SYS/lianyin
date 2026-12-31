@@ -2,15 +2,15 @@
 use std::time::Duration;
 
 use configparser::ini::Ini;
-use lianyin_share::structs::request::{
-    PlaybackSourceCause, PlaybackSourceFailure, PlaybackSourceScope, PlaybackSourceStage,
-};
+use lianyin_share::structs::request::{PlaybackSourceCause, PlaybackSourceFailure};
 use url::Url;
+
+use super::{preparation_failure, read_failure};
 
 const MAX_PLAYLIST_BYTES: usize = 256 * 1024;
 
 pub(super) async fn resolve(url: &str) -> Result<Vec<Url>, PlaybackSourceFailure> {
-    let url = Url::parse(url).map_err(|_| failure(PlaybackSourceCause::Unsupported))?;
+    let url = Url::parse(url).map_err(|_| preparation_failure(PlaybackSourceCause::Unsupported))?;
     let extension = url.path().rsplit_once('.').map(|(_, extension)| extension);
     let pls = extension.is_some_and(|extension| extension.eq_ignore_ascii_case("pls"));
     let m3u = extension.is_some_and(|extension| extension.eq_ignore_ascii_case("m3u"));
@@ -31,7 +31,7 @@ pub(super) async fn resolve(url: &str) -> Result<Vec<Url>, PlaybackSourceFailure
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(http_failure)? {
         if body.len() + chunk.len() > MAX_PLAYLIST_BYTES {
-            return Err(failure(PlaybackSourceCause::LimitError));
+            return Err(preparation_failure(PlaybackSourceCause::LimitError));
         }
         body.extend_from_slice(&chunk);
     }
@@ -39,9 +39,9 @@ pub(super) async fn resolve(url: &str) -> Result<Vec<Url>, PlaybackSourceFailure
     let text = String::from_utf8_lossy(&body);
     let text = text.trim_start_matches('\u{feff}');
     if text.trim_start().starts_with('<') {
-        return Err(super::webpage_failure());
+        return Err(read_failure(PlaybackSourceCause::Unsupported));
     }
-    if m3u && text.lines().any(|line| line.starts_with("#EXT-X-")) {
+    if m3u && crate::playlist_file::parser::is_hls_manifest(text) {
         return Ok(vec![base]);
     }
     let urls = if pls {
@@ -50,7 +50,7 @@ pub(super) async fn resolve(url: &str) -> Result<Vec<Url>, PlaybackSourceFailure
         m3u_urls(&base, text)
     };
     if urls.is_empty() {
-        return Err(failure(PlaybackSourceCause::Unsupported));
+        return Err(preparation_failure(PlaybackSourceCause::Unsupported));
     }
     Ok(urls)
 }
@@ -100,13 +100,5 @@ fn http_failure(error: reqwest::Error) -> PlaybackSourceFailure {
     } else {
         PlaybackSourceCause::Transport
     };
-    failure(cause)
-}
-
-fn failure(cause: PlaybackSourceCause) -> PlaybackSourceFailure {
-    PlaybackSourceFailure {
-        stage: PlaybackSourceStage::Preparation,
-        scope: PlaybackSourceScope::InputStream,
-        cause,
-    }
+    preparation_failure(cause)
 }

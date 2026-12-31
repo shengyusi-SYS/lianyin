@@ -1,9 +1,16 @@
+mod file_opening;
+
 use crate::plugin::display_mode::DisplayPreferences;
 use bevy::{
-    ecs::{relationship::RelatedSpawner, spawn::SpawnWith, world::CommandQueue},
+    ecs::{
+        lifecycle::HookContext,
+        relationship::RelatedSpawner,
+        spawn::SpawnWith,
+        world::{CommandQueue, DeferredWorld},
+    },
     prelude::*,
-    ui::{Checked, InteractionDisabled},
-    ui_widgets::{ValueChange, observe},
+    ui::InteractionDisabled,
+    ui_widgets::observe,
 };
 use bevy_resvg::raster::component::UiSvg;
 use bevy_ui_router::prelude::RouteScroll;
@@ -25,13 +32,17 @@ use crate::plugin::svg_icon::{ResSvgIcons, SvgIconsArc};
 use crate::ui::popup::PopupLayer;
 use crate::ui::ui_event::WarningEvent;
 
-/// 标记：语言下拉（用于挂载后同步 selected 值）
-#[derive(Component)]
-pub struct LanguageSelect;
+use crate::ui::widget::setting_row::{
+    apply_select_snapshot, save_select_on_change, save_select_with_result, save_switch_with_result,
+};
+use ui_widget::design_system::{set_checked, set_disabled};
 
-/// 标记：关闭行为下拉（用于挂载后同步 selected 值）
-#[derive(Component)]
-pub struct CloseBehaviorSelect;
+#[derive(Component, Clone, Copy)]
+pub(super) enum GeneralSelect {
+    Language,
+    CloseBehavior,
+    RenderBackend,
+}
 
 #[derive(Component, Clone, Copy)]
 pub(super) enum DisplaySettingControl {
@@ -268,30 +279,9 @@ fn display_setting_row(i18n: &I18n, chevron: UiSvg, kind: DisplaySettingControl,
             chevron: Some(chevron.0),
             ..Default::default()
         },
-        (kind, observe(on_display_setting_changed)),
+        (kind, ui_widget::ControlledSelect, observe(on_display_setting_changed)),
         is_last,
     )
-}
-
-pub(super) fn general_controls<T: Component>(world: &mut World, owner: Option<Entity>) -> Vec<Entity> {
-    let mut query = world.query_filtered::<Entity, With<T>>();
-    query
-        .iter(world)
-        .filter(|&entity| {
-            owner.is_none_or(|owner| {
-                let mut current = entity;
-                loop {
-                    if current == owner {
-                        return true;
-                    }
-                    let Some(parent) = world.get::<ChildOf>(current) else {
-                        return false;
-                    };
-                    current = parent.parent();
-                }
-            })
-        })
-        .collect()
 }
 
 /// 标记：通用设置已挂载
@@ -299,7 +289,8 @@ pub(super) fn general_controls<T: Component>(world: &mut World, owner: Option<En
 pub(crate) struct GeneralSettingsMounted;
 
 #[derive(Component)]
-pub struct DesktopLoginAutostartSwitch;
+#[component(on_add = load_login_autostart)]
+struct DesktopLoginAutostartSwitch;
 
 #[derive(Component)]
 pub struct DesktopLoginAutostartSecondaryText;
@@ -345,26 +336,31 @@ pub(crate) fn general_tab_content(i18n: &I18n, icons: SvgIconsArc) -> impl Bundl
             ..Default::default()
         },
         (
-            LanguageSelect,
-            observe(|ev: On<SelectChanged>, mut commands: Commands| {
-                let val = ev.value.clone();
-                commands.trigger(AsyncTask::spawn(async move |ivk| {
-                    let settings = ivk.get_frontend_settings().await?;
-                    let new_locale = if val == LANGUAGE_FOLLOW_SYSTEM_VALUE {
-                        None
+            GeneralSelect::Language,
+            InteractionDisabled,
+            save_select_with_result(
+                "settings-general-display-save-failed",
+                |key| {
+                    if key == LANGUAGE_FOLLOW_SYSTEM_VALUE {
+                        Some(LANGUAGE_FOLLOW_SYSTEM_VALUE)
                     } else {
-                        Some(val.clone())
-                    };
-                    if settings.locale == new_locale {
-                        return Ok(CommandQueue::default());
+                        crate::i18n::LOCALES
+                            .iter()
+                            .find(|entry| entry.code == key)
+                            .map(|entry| entry.code)
                     }
-                    ivk.set_frontend_settings(SetFrontendSettingsInvoke::Locale(new_locale))
+                },
+                |ivk, key| async move {
+                    let locale = (key != LANGUAGE_FOLLOW_SYSTEM_VALUE).then(|| key.to_string());
+                    ivk.set_frontend_settings(SetFrontendSettingsInvoke::Locale(locale))
                         .await?;
-                    let mut cq = CommandQueue::default();
-                    cq.push(|world: &mut World| show_language_changed_dialog(world));
-                    Ok(cq)
-                }));
-            }),
+                    Ok(key)
+                },
+                |world, entity, key| {
+                    apply_select_snapshot(world, entity, key);
+                    show_language_changed_dialog(world);
+                },
+            ),
         ),
         true,
     );
@@ -388,23 +384,21 @@ pub(crate) fn general_tab_content(i18n: &I18n, icons: SvgIconsArc) -> impl Bundl
             ..Default::default()
         },
         (
-            CloseBehaviorSelect,
-            observe(|ev: On<SelectChanged>, mut commands: Commands| {
-                let value = ev.value.clone();
-                let Some(close_behavior) = parse_close_behavior_select_value(value.as_str()) else {
-                    warn!(%value, "Unknown close behavior selected");
-                    return;
-                };
-                commands.trigger(AsyncTask::spawn(async move |ivk| {
-                    ivk.set_frontend_settings(SetFrontendSettingsInvoke::CloseBehavior(close_behavior))
+            GeneralSelect::CloseBehavior,
+            InteractionDisabled,
+            save_select_on_change(
+                "settings-general-display-save-failed",
+                parse_close_behavior_select_value,
+                |ivk, behavior| async move {
+                    ivk.set_frontend_settings(SetFrontendSettingsInvoke::CloseBehavior(behavior))
                         .await?;
-                    Ok(CommandQueue::default())
-                }));
-            }),
+                    Ok(close_behavior_select_value(behavior))
+                },
+            ),
         ),
         false,
     );
-    let cli_row = super::cli_path::row(i18n);
+    let cli_row = super::desktop_integration::cli_row(i18n);
     let autostart_row = desktop_login_autostart_row(i18n);
     let render_backend_row = cfg!(target_os = "windows").then(|| super::renderer::row(i18n, icons.chevron_down()));
     let display_mode_row = display_setting_row(i18n, icons.chevron_down(), DisplaySettingControl::Mode, false);
@@ -417,8 +411,7 @@ pub(crate) fn general_tab_content(i18n: &I18n, icons: SvgIconsArc) -> impl Bundl
     let language_title = i18n.t("settings-general-section-language");
     let display_title = i18n.t("settings-general-section-display");
     let window_title = i18n.t("settings-general-section-window");
-    let playback_title = i18n.t("settings-general-section-playback");
-    let file_behavior = super::audio::file_behavior::row(i18n, true);
+    let playback = file_opening::section(i18n, desktop_visible, &icons);
 
     (
         GeneralSettingsMounted,
@@ -438,7 +431,7 @@ pub(crate) fn general_tab_content(i18n: &I18n, icons: SvgIconsArc) -> impl Bundl
                     }
                 })),
             ));
-            sections.spawn(preference_section(playback_title, children![file_behavior]));
+            sections.spawn(playback);
             if desktop_visible {
                 sections.spawn(preference_section(
                     window_title,
@@ -469,31 +462,21 @@ fn desktop_login_autostart_row(i18n: &I18n) -> impl Bundle {
             label,
             (
                 DesktopLoginAutostartSwitch,
-                observe(|ev: On<ValueChange<bool>>, mut commands: Commands| {
-                    let enabled = ev.value;
-                    commands.trigger(AsyncTask::spawn(async move |ivk| {
-                        let result = ivk
-                            .set_desktop_login_autostart(SetDesktopLoginAutostartInvoke { enabled })
-                            .await;
-                        let mut cq = CommandQueue::default();
-                        cq.push(move |world: &mut World| match result {
-                            Ok(status) => apply_desktop_login_autostart_status(world, status),
-                            Err(error) => {
-                                warn!(error = %error, enabled, "Failed to update desktop login autostart");
-                                let key = if enabled {
-                                    "settings-general-login-autostart-enable-failed"
-                                } else {
-                                    "settings-general-login-autostart-disable-failed"
-                                };
-                                world.commands().trigger(WarningEvent {
-                                    i18n_key: key.to_string(),
-                                    args: std::collections::HashMap::new(),
-                                });
-                            }
-                        });
-                        Ok(cq)
-                    }));
-                }),
+                InteractionDisabled,
+                save_switch_with_result(
+                    |enabled| {
+                        if enabled {
+                            "settings-general-login-autostart-enable-failed"
+                        } else {
+                            "settings-general-login-autostart-disable-failed"
+                        }
+                    },
+                    |ivk, enabled| async move {
+                        ivk.set_desktop_login_autostart(SetDesktopLoginAutostartInvoke { enabled })
+                            .await
+                    },
+                    apply_login_autostart,
+                ),
             ),
         ),
         true,
@@ -504,58 +487,67 @@ fn desktop_login_autostart_row(i18n: &I18n) -> impl Bundle {
 pub(crate) fn on_general_mounted(event: On<Insert<GeneralSettingsMounted>>, mut commands: Commands) {
     let owner = event.entity;
     commands.trigger(AsyncTask::spawn(async move |ivk| {
-        let settings = ivk.get_frontend_settings().await?;
-        let autostart_status = if desktop_only_setting_visible(cfg!(any(target_os = "android", target_os = "ios"))) {
-            Some(ivk.get_desktop_login_autostart_status().await?)
-        } else {
-            None
-        };
+        let result = ivk.get_frontend_settings().await;
         let mut cq = CommandQueue::default();
         cq.push(move |world: &mut World| {
             if world.get::<GeneralSettingsMounted>(owner).is_none() {
                 return;
             }
-            super::renderer::sync(world, owner, settings.render_backend);
-            // 同步语言下拉当前选中值
-            let language_entities = general_controls::<LanguageSelect>(world, Some(owner));
-            let selected_value = settings
-                .locale
-                .clone()
-                .unwrap_or_else(|| LANGUAGE_FOLLOW_SYSTEM_VALUE.to_string());
-            for e in language_entities {
-                if let Ok(mut entity_mut) = world.get_entity_mut(e)
-                    && let Some(mut sel) = entity_mut.get_mut::<Select>()
-                {
-                    sel.selected = Some(selected_value.clone());
+            let settings = match result {
+                Ok(settings) => settings,
+                Err(error) => {
+                    warn!(%error, "Failed to load general preferences");
+                    world.trigger(WarningEvent {
+                        i18n_key: "settings-preferences-load-failed".into(),
+                        args: default(),
+                    });
+                    return;
                 }
-            }
-            // 同步关闭行为下拉当前选中值
-            let close_behavior_entities = general_controls::<CloseBehaviorSelect>(world, Some(owner));
-            let selected_value = close_behavior_select_value(settings.close_behavior).to_string();
-            for e in close_behavior_entities {
-                if let Ok(mut entity_mut) = world.get_entity_mut(e)
-                    && let Some(mut sel) = entity_mut.get_mut::<Select>()
-                {
-                    sel.selected = Some(selected_value.clone());
-                }
-            }
-            if let Some(autostart_status) = autostart_status {
-                apply_scoped_desktop_login_autostart_status(world, autostart_status, Some(owner));
+            };
+            for (entity, control) in super::settings_controls::<GeneralSelect>(world, owner) {
+                let value = match control {
+                    GeneralSelect::Language => settings.locale.as_deref().unwrap_or(LANGUAGE_FOLLOW_SYSTEM_VALUE),
+                    GeneralSelect::CloseBehavior => close_behavior_select_value(settings.close_behavior),
+                    GeneralSelect::RenderBackend => crate::render_backend::value(
+                        crate::render_backend::supported_preference(settings.render_backend),
+                    ),
+                };
+                apply_select_snapshot(world, entity, value);
+                set_disabled(world, entity, false);
             }
         });
         Ok(cq)
     }));
 }
 
-fn apply_desktop_login_autostart_status(world: &mut World, status: DesktopLoginAutostartStatus) {
-    apply_scoped_desktop_login_autostart_status(world, status, None);
+// 跟随桌面控件单独读取。系统集成较慢或失败时，其他设置仍然可用。
+fn load_login_autostart(mut world: DeferredWorld, context: HookContext) {
+    let switch = context.entity;
+    world.commands().trigger(AsyncTask::spawn(async move |ivk| {
+        let result = ivk.get_desktop_login_autostart_status().await;
+        let mut queue = CommandQueue::default();
+        queue.push(move |world: &mut World| {
+            if world.get::<DesktopLoginAutostartSwitch>(switch).is_none() {
+                return;
+            }
+            match result {
+                Ok(status) => apply_login_autostart(world, switch, status),
+                Err(error) => {
+                    warn!(%error, "Failed to read desktop login autostart");
+                    autostart_description(
+                        world,
+                        switch,
+                        "settings-general-login-autostart-unknown",
+                        tokens::COLOR_DANGER,
+                    );
+                }
+            }
+        });
+        Ok(queue)
+    }));
 }
 
-fn apply_scoped_desktop_login_autostart_status(
-    world: &mut World,
-    status: DesktopLoginAutostartStatus,
-    owner: Option<Entity>,
-) {
+fn apply_login_autostart(world: &mut World, switch: Entity, status: DesktopLoginAutostartStatus) {
     let checked = matches!(status.actual_state, DesktopLoginAutostartActualState::Enabled);
     let enabled = status.can_modify
         && matches!(
@@ -586,35 +578,26 @@ fn apply_scoped_desktop_login_autostart_status(
         (_, _) => ("settings-general-login-autostart-unknown", tokens::COLOR_DANGER),
     };
 
-    let secondary_text = world.resource::<I18n>().t(secondary_key);
+    set_checked(world, switch, checked);
+    set_disabled(world, switch, !enabled);
+    autostart_description(world, switch, secondary_key, secondary_color);
+}
 
-    let secondary_text_entities = general_controls::<DesktopLoginAutostartSecondaryText>(world, owner);
-    for e in secondary_text_entities {
-        let Ok(mut entity_mut) = world.get_entity_mut(e) else {
-            continue;
-        };
-        if let Some(mut text) = entity_mut.get_mut::<Text>() {
-            text.0 = secondary_text.clone();
-        }
-        entity_mut.insert(ThemeTextColor(secondary_color.clone()));
+fn autostart_description(world: &mut World, switch: Entity, key: &str, color: ThemeToken) {
+    let mut parents = world.query::<&ChildOf>();
+    let Some(description) = parents
+        .query(world)
+        .iter_ancestors(switch)
+        .find(|&id| world.get::<GeneralSettingsMounted>(id).is_some())
+        .and_then(|owner| super::settings_scene_descendant::<DesktopLoginAutostartSecondaryText>(world, owner))
+    else {
+        return;
+    };
+    let label = world.resource::<I18n>().t(key);
+    if let Some(mut text) = world.get_mut::<Text>(description) {
+        text.set_if_neq(Text::new(label));
     }
-
-    let autostart_entities = general_controls::<DesktopLoginAutostartSwitch>(world, owner);
-    for e in autostart_entities {
-        let Ok(mut entity_mut) = world.get_entity_mut(e) else {
-            continue;
-        };
-        if checked {
-            entity_mut.insert(Checked);
-        } else {
-            entity_mut.remove::<Checked>();
-        }
-        if enabled {
-            entity_mut.remove::<InteractionDisabled>();
-        } else {
-            entity_mut.insert(InteractionDisabled);
-        }
-    }
+    world.entity_mut(description).insert(ThemeTextColor(color));
 }
 
 #[cfg(test)]
@@ -717,7 +700,7 @@ mod tests {
 
 /// 语言变更后弹出"重启后生效"提示
 fn show_language_changed_dialog(world: &mut World) {
-    let (popup_layer, title, body, close_icon) = {
+    let (popup_layer, title, body, close_button) = {
         let mut q = world.query_filtered::<Entity, With<PopupLayer>>();
         let Ok(popup) = q.single(world) else {
             warn!("PopupLayer not found; skip language-changed dialog");
@@ -727,7 +710,7 @@ fn show_language_changed_dialog(world: &mut World) {
         let title = i18n.t("settings-language-changed-title");
         let body_text = i18n.t("settings-language-changed-body");
         let icons = world.resource::<ResSvgIcons>();
-        (popup, title, body_text, icons.icons.x())
+        (popup, title, body_text, (i18n.t("close"), icons.icons.x()))
     };
 
     let mut commands = world.commands();
@@ -736,7 +719,7 @@ fn show_language_changed_dialog(world: &mut World) {
         popup_layer,
         &title,
         360.0,
-        close_icon,
+        close_button,
         bevy::ecs::spawn::SpawnWith(move |b: &mut ChildSpawner| {
             b.spawn((
                 Text::new(body),

@@ -220,13 +220,7 @@ fn musiclist_card_body_bundle(
                 ThemeTextColor(tokens::TEXT_MUTED),
             )],
         ));
-        let entity = cover.id();
-        cover.insert(PooledCardCover {
-            loaded: data.resolved_cover_hash.is_empty(),
-            cover_hash: data.resolved_cover_hash,
-            entity,
-            remote_context: data.remote_context,
-        });
+        cover.insert(PooledCardCover::new(data.resolved_cover_hash, data.remote_context));
 
         parent.spawn((
             Node {
@@ -361,13 +355,7 @@ pub(crate) fn home_local_musiclist_card_bundle(
                     ThemeTextColor(tokens::TEXT_MUTED)
                 )],
             ));
-            let entity = cover.id();
-            cover.insert(PooledCardCover {
-                cover_hash: data.resolved_cover_hash.clone(),
-                entity,
-                loaded: data.resolved_cover_hash.is_empty(),
-                remote_context: None,
-            });
+            cover.insert(PooledCardCover::new(data.resolved_cover_hash.clone(), None));
             row.spawn((ui_widget::flex_text_clip_node(), Pickable::IGNORE))
                 .with_child((MusiclistCardName, preview::title(data.name)));
             row.spawn((MusiclistCardStatistics, preview::count(data.count_label)));
@@ -407,19 +395,12 @@ pub(super) fn patch_musiclist_card(world: &mut World, entity: Entity, data: &Mus
                 continue;
             }
         }
-        if let Some(mut cover) = world.get_mut::<PooledCardCover>(child) {
-            if cover.remote_context != data.remote_context {
-                cover.remote_context.clone_from(&data.remote_context);
-            }
-        }
-        let cover_changed = world
-            .get::<PooledCardCover>(child)
-            .is_some_and(|cover| cover.cover_hash != data.resolved_cover_hash);
-        if cover_changed {
-            if let Some(mut cover) = world.get_mut::<PooledCardCover>(child) {
-                cover.cover_hash.clone_from(&data.resolved_cover_hash);
-                cover.loaded = cover.cover_hash.is_empty();
-            }
+        let installed = world
+            .get::<ImageNode>(child)
+            .is_some_and(|image| image.image.is_strong());
+        if let Some(mut cover) = world.get_mut::<PooledCardCover>(child)
+            && cover.rebind(&data.resolved_cover_hash, data.remote_context.as_ref(), installed)
+        {
             if let Some(mut image) = world.get_mut::<ImageNode>(child) {
                 if image.image != Handle::default() {
                     image.image = Handle::default();

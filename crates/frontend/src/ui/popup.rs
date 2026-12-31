@@ -7,7 +7,7 @@ use bevy::prelude::*;
 use bevy_flair::prelude::ClassList;
 use ui_widget::{TapActivate, TaskDialogPanel, TaskDialogSurface, ThemeBackgroundColor, design_system as ds, tokens};
 
-use crate::plugin::safe_area::{KeyboardOcclusion, SafeAreaInsets, SafeAreaObservationState, effective_insets};
+use crate::plugin::safe_area::KeyboardOcclusion;
 
 /// 标记弹出层容器 Entity
 #[derive(Component, Default, Clone)]
@@ -27,12 +27,54 @@ impl OrdinaryModal {
         world.spawn((
             ChildOf(self.slots.header),
             Node::default(),
-            ds::icon_button_root(label, ds::ButtonKind::Ghost),
-            children![ds::button_icon(icon)],
+            ds::icon_button_bundle(label, icon, ds::ButtonKind::Ghost),
             bevy::ui_widgets::observe(move |_: On<TapActivate>, mut commands: Commands| {
                 commands.trigger(ds::RequestClose { source: root });
             }),
         ));
+    }
+}
+
+/// The standard panel owns its skin and accessible name. The caller supplies
+/// title content, focus policy and actions. Covering a parent is opt-in below.
+pub(crate) fn mount_standard_dialog(
+    world: &mut World,
+    host: Entity,
+    opener: Entity,
+    name: &str,
+    label: String,
+    class: &'static str,
+    header: impl SceneList,
+) -> Option<ds::MountedDialog> {
+    let dialog = ds::mount_dialog(world, name, opener, label, header)?;
+    world.entity_mut(dialog.root).insert((
+        ChildOf(host),
+        crate::ui::layout::OrdinarySkinScope,
+        ClassList::new_with_classes(["barrier", "ly-standard-dialog-overlay"]),
+    ));
+    world
+        .entity_mut(dialog.panel)
+        .insert(ClassList::new_with_classes(["dialog", "ly-standard-dialog", class]));
+    style_standard_page(world, dialog.slots);
+    Some(dialog)
+}
+
+/// Extend the mounted slot without replacing the structure or skin classes.
+pub(crate) fn dialog_slot<'w>(world: &'w mut World, slot: Entity, class: &'static str) -> EntityWorldMut<'w> {
+    let mut slot = world.entity_mut(slot);
+    slot.get_mut::<ClassList>()
+        .expect("dialog slot has a class list")
+        .add(class);
+    slot
+}
+
+pub(crate) fn style_standard_page(world: &mut World, slots: ds::DialogShell) {
+    for (slot, class) in [
+        (slots.header, "ly-standard-dialog-header"),
+        (slots.body, "ly-standard-dialog-body"),
+        (slots.footer, "ly-standard-dialog-footer"),
+    ] {
+        dialog_slot(world, slot, class);
     }
 }
 
@@ -44,91 +86,43 @@ pub(crate) fn ordinary_modal(
     title: String,
     description: Option<String>,
 ) -> Option<OrdinaryModal> {
-    // Keep the parent scrim visible behind an explicitly nested modal.
-    // The top barrier still owns pointer dismissal and keyboard scope.
-    let covered = world.get::<ds::ModalParts>(parent).map(|parts| parts.dialog);
     let layer = world
         .query_filtered::<Entity, With<PopupLayer>>()
         .single(world)
         .unwrap_or(parent);
-    let root = match world.spawn_scene(ds::modal(
-        name.into(),
-        opener,
-        bsn_list! {
-            @ds::dialog_shell((), (), ())
-        },
-    )) {
-        Ok(entity) => entity.id(),
-        Err(error) => {
-            error!(?error, name, "could not mount ordinary dialog");
-            return None;
-        }
-    };
-    let panel = world.get::<ds::ModalParts>(root)?.dialog;
-    let slots = world
-        .get::<Children>(panel)?
-        .iter()
-        .find_map(|child| world.get::<ds::DialogShell>(child))?
-        .clone();
-    world.entity_mut(root).insert((
-        ChildOf(layer),
-        crate::ui::layout::OrdinarySkinScope,
-        ClassList::new(if covered.is_some() {
-            "barrier ly-standard-dialog-overlay ordinary-nested-dialog-overlay"
-        } else {
-            "barrier ly-standard-dialog-overlay"
-        }),
-    ));
-    if let Some(mut accessibility) = world.get_mut::<bevy::a11y::AccessibilityNode>(panel) {
-        accessibility.set_label(title.clone());
-    }
-    world
-        .entity_mut(panel)
-        .insert(ClassList::new("dialog ly-standard-dialog ordinary-action-dialog"));
-    style_dialog_page(world, &slots, title, description);
-    // Keep the parent's scroll and form state, but draw only one panel under
-    // the shared scrim. Closing by Back and programmatic dismissal both restore it.
-    if let Some(covered) = covered {
-        world.entity_mut(covered).insert(Visibility::Hidden);
-        world.entity_mut(root).observe(
-            move |_: On<Remove<ds::DismissibleModal>>,
-                  mut panels: Query<&mut Visibility>,
-                  overlays: Res<ds::OpenOverlays>,
-                  mut focus: ResMut<bevy::input_focus::InputFocus>| {
-                if let Ok(mut visibility) = panels.get_mut(covered) {
-                    *visibility = Visibility::Inherited;
-                    // Native close returns focus one frame before despawn. The
-                    // hidden opener can only receive it once its panel is back.
-                    if overlays.top() == Some(parent) && focus.get().is_none() && panels.contains(opener) {
-                        focus.set(opener, bevy::input_focus::FocusCause::Navigated);
-                    }
-                }
-            },
-        );
-    }
-    Some(OrdinaryModal { root, slots })
-}
-
-/// Alternate pages of a modal share its focus scope, barrier and dismissal policy.
-pub(crate) fn style_dialog_page(
-    world: &mut World,
-    slots: &ds::DialogShell,
-    title: String,
-    description: Option<String>,
-) {
-    world
-        .entity_mut(slots.header)
-        .insert(ClassList::new("ly-dialog-header ly-standard-dialog-header"));
-    world
-        .entity_mut(slots.body)
-        .insert(ClassList::new("ly-dialog-body ly-standard-dialog-body"));
-    world
-        .entity_mut(slots.footer)
-        .insert(ClassList::new("ly-dialog-footer ly-standard-dialog-footer"));
+    let ds::MountedDialog { root, slots, .. } =
+        mount_standard_dialog(world, layer, opener, name, title.clone(), "ordinary-action-dialog", ())?;
     world.spawn((
         ChildOf(slots.header),
         ui_widget::dialog_heading_copy(title, description),
     ));
+    cover_parent_dialog(world, root, parent, opener);
+    Some(OrdinaryModal { root, slots })
+}
+
+/// A child dialog owns focus and dismissal. Keep the parent's scrim, scroll
+/// position and form state. Both native dialog builders register ModalParts.
+pub(crate) fn cover_parent_dialog(world: &mut World, root: Entity, parent: Entity, opener: Entity) {
+    let Some(covered) = world.get::<ds::ModalParts>(parent).map(|parts| parts.dialog) else {
+        return;
+    };
+    dialog_slot(world, root, "ordinary-nested-dialog-overlay");
+    world.entity_mut(covered).insert(Visibility::Hidden);
+    world.entity_mut(root).observe(
+        move |_: On<Remove<ds::ModalParts>>,
+              mut panels: Query<&mut Visibility>,
+              overlays: Res<ds::OpenOverlays>,
+              mut focus: ResMut<bevy::input_focus::InputFocus>| {
+            if let Ok(mut visibility) = panels.get_mut(covered) {
+                *visibility = Visibility::Inherited;
+                // Native close returns focus one frame before despawn. The
+                // hidden opener can only receive it once its panel is back.
+                if overlays.top() == Some(parent) && focus.get().is_none() && panels.contains(opener) {
+                    focus.set(opener, bevy::input_focus::FocusCause::Navigated);
+                }
+            }
+        },
+    );
 }
 
 pub(crate) fn submit_form_on_enter(
@@ -160,14 +154,12 @@ pub(crate) fn submit_form_on_enter(
 #[derive(Component)]
 pub(crate) struct DialogViewport;
 
-fn dialog_padding(safe: SafeAreaInsets, margin: f32, keyboard: f32) -> UiRect {
+fn dialog_padding(edges: ds::OverlayViewportInsets, margin: f32, keyboard: f32) -> UiRect {
     UiRect {
-        top: px(margin.max(safe.structural_top).max(safe.navigation_top)),
-        bottom: px((margin + keyboard)
-            .max(safe.structural_bottom)
-            .max(safe.navigation_bottom)),
-        left: px(margin.max(safe.structural_left).max(safe.navigation_left)),
-        right: px(margin.max(safe.structural_right).max(safe.navigation_right)),
+        top: px(margin.max(edges.top)),
+        bottom: px((margin + keyboard).max(edges.bottom)),
+        left: px(margin.max(edges.left)),
+        right: px(margin.max(edges.right)),
     }
 }
 
@@ -185,9 +177,7 @@ impl Plugin for PopupPlugin {
 /// Presentation only: resizing never remounts the task or touches business state.
 fn layout_task_dialogs(
     breakpoint: Option<Res<ViewportSize>>,
-    insets: Option<Res<SafeAreaInsets>>,
-    observation: Option<Res<SafeAreaObservationState>>,
-    keyboard: Option<Res<KeyboardOcclusion>>,
+    insets: Option<Res<ds::OverlayViewportInsets>>,
     new_tasks: Query<(), Or<(Added<TaskDialogPanel>, Added<TaskDialogSurface>)>>,
     mut panels: Query<(&TaskDialogPanel, &mut Node)>,
     mut surfaces: Query<
@@ -196,41 +186,36 @@ fn layout_task_dialogs(
     >,
     mut commands: Commands,
 ) {
-    let inputs_changed = breakpoint.as_ref().is_some_and(|v| v.is_changed())
-        || insets.as_ref().is_some_and(|v| v.is_changed())
-        || observation.as_ref().is_some_and(|v| v.is_changed());
-    let inputs_changed = inputs_changed || keyboard.as_ref().is_some_and(|v| v.is_changed());
-    if !inputs_changed && new_tasks.is_empty() {
+    let resized = breakpoint.as_ref().is_some_and(|v| v.is_changed()) || !new_tasks.is_empty();
+    if !resized && !insets.as_ref().is_some_and(|v| v.is_changed()) {
         return;
     }
     let mobile = breakpoint.is_some_and(|bp| *bp < ViewportSize::Medium);
-    let safe = insets
-        .zip(observation)
-        .map(|(i, o)| effective_insets(&i, &o))
-        .unwrap_or_default();
-    for (config, mut node) in &mut panels {
-        let mut desired = node.clone();
-        desired.width = if mobile {
-            Val::Percent(100.0)
-        } else {
-            Val::Px(config.desktop_width)
-        };
-        desired.height = if mobile {
-            Val::Percent(100.0)
-        } else {
-            Val::Px(config.desktop_height)
-        };
-        desired.max_width = Val::Percent(if mobile { 100.0 } else { 92.0 });
-        desired.max_height = Val::Percent(if mobile { 100.0 } else { 80.0 });
-        desired.min_height = Val::Px(0.0);
-        desired.border_radius = BorderRadius::all(Val::Px(if mobile { 0.0 } else { 16.0 }));
-        desired.border = UiRect::all(Val::Px(if mobile { 0.0 } else { 1.0 }));
-        if *node != desired {
-            *node = desired;
+    if resized {
+        for (config, mut node) in &mut panels {
+            let mut desired = node.clone();
+            desired.width = if mobile {
+                Val::Percent(100.0)
+            } else {
+                Val::Px(config.desktop_width)
+            };
+            desired.height = if mobile {
+                Val::Percent(100.0)
+            } else {
+                Val::Px(config.desktop_height)
+            };
+            desired.max_width = Val::Percent(if mobile { 100.0 } else { 92.0 });
+            desired.max_height = Val::Percent(if mobile { 100.0 } else { 80.0 });
+            desired.min_height = Val::Px(0.0);
+            desired.border_radius = BorderRadius::all(Val::Px(if mobile { 0.0 } else { 16.0 }));
+            desired.border = UiRect::all(Val::Px(if mobile { 0.0 } else { 1.0 }));
+            if *node != desired {
+                *node = desired;
+            }
         }
     }
+    let padding = dialog_padding(insets.as_deref().copied().unwrap_or_default(), 0.0, 0.0);
     for (entity, mut node, background) in &mut surfaces {
-        let padding = dialog_padding(safe, 0.0, keyboard.as_ref().map_or(0.0, |k| k.0));
         if node.padding != padding {
             node.padding = padding;
         }
@@ -248,8 +233,7 @@ fn layout_task_dialogs(
 fn layout_dialog_viewports(
     breakpoint: Option<Res<ViewportSize>>,
     keyboard: Option<Res<KeyboardOcclusion>>,
-    insets: Option<Res<SafeAreaInsets>>,
-    observation: Option<Res<SafeAreaObservationState>>,
+    insets: Option<Res<ds::OverlayViewportInsets>>,
     mut surfaces: Query<
         (&mut Node, Has<crate::ui::layout::OrdinarySkinScope>, Option<&ClassList>),
         (
@@ -263,10 +247,7 @@ fn layout_dialog_viewports(
     >,
 ) {
     let keyboard = keyboard.as_ref().map_or(0.0, |k| k.0);
-    let safe = insets
-        .zip(observation)
-        .map(|(insets, observation)| effective_insets(&insets, &observation))
-        .unwrap_or_default();
+    let safe = insets.as_deref().copied().unwrap_or_default();
     let narrow = breakpoint.as_deref().copied().unwrap_or_default() < ViewportSize::Medium;
     for (mut node, ordinary_skin, classes) in &mut surfaces {
         let has = |name: &'static str| classes.is_some_and(|classes| classes.contains(name));
@@ -291,23 +272,16 @@ fn layout_dialog_viewports(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugin::safe_area::SafeAreaObservationStatus;
 
     #[test]
     fn standard_modal_keeps_system_insets_and_avoids_keyboard() {
         let mut app = App::new();
-        app.add_plugins(PopupPlugin)
-            .insert_resource(SafeAreaInsets {
-                structural_top: 30.0,
-                structural_left: 25.0,
-                navigation_bottom: 24.0,
-                initialized: true,
-                ..default()
-            })
-            .insert_resource(SafeAreaObservationState {
-                status: SafeAreaObservationStatus::Current,
-                ..default()
-            });
+        app.add_plugins(PopupPlugin).insert_resource(ds::OverlayViewportInsets {
+            top: 30.0,
+            left: 25.0,
+            bottom: 24.0,
+            ..default()
+        });
         let surface = app
             .world_mut()
             .spawn((
@@ -334,17 +308,11 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(PopupPlugin)
             .insert_resource(ViewportSize::Small)
-            .insert_resource(SafeAreaInsets {
-                structural_top: 30.0,
-                structural_left: 40.0,
-                navigation_right: 22.0,
-                navigation_bottom: 24.0,
-                initialized: true,
-                ..default()
-            })
-            .insert_resource(SafeAreaObservationState {
-                status: SafeAreaObservationStatus::Current,
-                ..default()
+            .insert_resource(ds::OverlayViewportInsets {
+                top: 30.0,
+                left: 40.0,
+                right: 22.0,
+                bottom: 24.0,
             });
         let zone = app
             .world_mut()
@@ -385,14 +353,9 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(PopupPlugin)
             .insert_resource(ViewportSize::Large)
-            .insert_resource(SafeAreaInsets {
-                structural_top: 24.0,
-                navigation_bottom: 20.0,
-                initialized: true,
-                ..default()
-            })
-            .insert_resource(SafeAreaObservationState {
-                status: SafeAreaObservationStatus::Current,
+            .insert_resource(ds::OverlayViewportInsets {
+                top: 24.0,
+                bottom: 20.0,
                 ..default()
             });
         let overlay = app

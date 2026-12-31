@@ -5,11 +5,7 @@ pub(super) fn eligible(db: &AppDb, receipt: &Receipt) -> Result<bool> {
     let Some(id) = &receipt.library_id else {
         return Ok(false);
     };
-    Ok(db
-        .get_list_library(Some(vec![id.clone()]), &ParentFilter::Any)?
-        .into_iter()
-        .filter_map(super::super::retention::MainLibrary::active)
-        .any(|root| root.path == receipt.library_dir && root.path.is_dir()))
+    MainLibrary::accepts(db, id, &receipt.library_dir)
 }
 
 pub(super) fn downgrade(

@@ -28,14 +28,13 @@ pub(super) async fn storage(client: &InvokeClient, command: StorageCommand) -> R
     match command {
         StorageCommand::Status => {
             let stats = client.get_db_stats().await.map_err(backend_error)?;
-            let settings = client.get_backend_settings().await.map_err(backend_error)?;
             // Exclude cleanup_libraries; that unbounded list belongs to library list.
             Ok(json!({
                 "music_count":stats.music_count, "library_count":stats.library_count, "playlist_count":stats.music_list_count,
                 "audio_cache":stats.audio_cache,"main_library_audio":stats.main_library_audio,
                 "cover_cache_size_bytes":stats.cover_cache_size_bytes,"solidify":stats.audio_retention == AudioRetention::Save,
                 "audio_retention":stats.audio_retention, "main_shared":stats.main_shared,
-                "automatic_fetch":settings.automatic_auxiliary_fetch, "retain_covers":settings.retain_referenced_covers,
+                "automatic_fetch":stats.automatic_auxiliary_fetch, "retain_covers":stats.retain_referenced_covers,
             }))
         }
         StorageCommand::Set {

@@ -83,6 +83,7 @@ impl Handler {
                     cover_hashes: if obtained { vec![hash.clone()] } else { vec![] },
                     settled_hashes: vec![hash],
                     settled_music_ids: ids.into_iter().collect(),
+                    ..Default::default()
                 })
                 .await;
             Ok::<_, anyhow::Error>(!obtained && !cancelled.is_some_and(CancellationToken::is_cancelled))

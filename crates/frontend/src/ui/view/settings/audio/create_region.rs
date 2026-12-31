@@ -2,7 +2,6 @@ use bevy::{
     ecs::world::CommandQueue,
     input_focus::AutoFocus,
     prelude::*,
-    text::{EditableText, TextEditChange},
     ui::{Checked, InteractionDisabled},
     ui_widgets::{Activate, ValueChange, observe},
 };
@@ -38,8 +37,8 @@ struct CreateRegion {
     error: Entity,
     confirm: Entity,
     cancel: Entity,
-    preferred: Option<DeviceId>,
-    assignment: Option<Entity>,
+    preferred_available: bool,
+    assignment: Option<(Entity, DeviceId)>,
     viewer: Option<EndpointId>,
     guided: bool,
     busy: bool,
@@ -86,16 +85,8 @@ pub(in crate::ui::view) fn open(
     let field = world
         .spawn((
             ChildOf(modal.slots.body),
-            Node {
-                flex_direction: FlexDirection::Column,
-                row_gap: px(8),
-                ..default()
-            },
-            ClassList::new("ly-dialog-field"),
-            children![(
-                Text::new(i18n.t("connection-region-name")),
-                ClassList::new("ly-dialog-field-label")
-            )],
+            ui_widget::dialog_field_group(8.0),
+            children![ui_widget::dialog_field_label(i18n.t("connection-region-name"))],
         ))
         .id();
     let input = world
@@ -103,12 +94,11 @@ pub(in crate::ui::view) fn open(
             ChildOf(field),
             ui_widget::dialog_input(TextInputProps {
                 placeholder: i18n.t("connection-region-placeholder"),
-                max_characters: Some(64),
-                ..default()
+                ..crate::ui::widget::user_text_input::required_name()
             }),
             AutoFocus,
-            observe(move |_: On<TextEditChange>, mut commands: Commands| {
-                commands.queue(move |world: &mut World| update_form(world, root));
+            observe(move |_: On<ui_widget::TextInputEdited>, mut commands: Commands| {
+                commands.queue(move |world: &mut World| update_confirm(world, root));
             }),
         ))
         .id();
@@ -188,8 +178,8 @@ pub(in crate::ui::view) fn open(
         error,
         confirm,
         cancel,
-        preferred: preferred.clone(),
-        assignment: preferred.as_ref().map(|_| parent),
+        preferred_available: preferred.is_none(),
+        assignment: preferred.clone().map(|id| (parent, id)),
         viewer: None,
         guided,
         busy: false,
@@ -238,6 +228,7 @@ fn show_choices(
     world.entity_mut(options).despawn_children();
     let mut viewer = None;
     let mut choices = Vec::new();
+    let mut preferred_available = preferred.is_none();
     let status = match result {
         Ok((endpoint, zones, mut outputs)) => {
             viewer = endpoint;
@@ -269,12 +260,8 @@ fn show_choices(
                                         let checked = event.value;
                                         commands.queue(move |world: &mut World| {
                                             if world.get::<CreateRegion>(root).is_some_and(|form| !form.busy) {
-                                                if checked {
-                                                    world.entity_mut(entity).insert(Checked);
-                                                } else {
-                                                    world.entity_mut(entity).remove::<Checked>();
-                                                }
-                                                update_form(world, root);
+                                                ds::set_checked(world, entity, checked);
+                                                update_output_summary(world, root);
                                             }
                                         });
                                     }),
@@ -300,6 +287,7 @@ fn show_choices(
                         ))
                         .id();
                     if is_preferred {
+                        preferred_available = true;
                         world.entity_mut(row).insert(Checked);
                     }
                     choices.push(OutputChoice { row, device });
@@ -312,10 +300,7 @@ fn show_choices(
             "connection-create-outputs-unavailable"
         }
     };
-    if preferred
-        .as_ref()
-        .is_some_and(|id| !choices.iter().any(|choice| &choice.device.id == id))
-    {
+    if !preferred_available {
         let error = world.get::<CreateRegion>(root).unwrap().error;
         set_error(world, error, Some("settings-audio-output-unavailable"));
     }
@@ -329,10 +314,24 @@ fn show_choices(
     let mut form = world.get_mut::<CreateRegion>(root).unwrap();
     form.viewer = viewer;
     form.choices = choices;
-    update_form(world, root);
+    form.preferred_available = preferred_available;
+    update_output_summary(world, root);
+    update_confirm(world, root);
 }
 
-fn update_form(world: &mut World, root: Entity) {
+fn update_confirm(world: &mut World, root: Entity) {
+    let Some(form) = world.get::<CreateRegion>(root).filter(|form| !form.attaching) else {
+        return;
+    };
+    let enabled = !form.busy
+        && form.preferred_available
+        && world
+            .get::<ui_widget::TextInputValue>(form.input)
+            .is_some_and(|input| !input.0.trim().is_empty());
+    ds::set_disabled(world, form.confirm, !enabled);
+}
+
+fn update_output_summary(world: &mut World, root: Entity) {
     let Some(form) = world.get::<CreateRegion>(root).filter(|form| !form.attaching) else {
         return;
     };
@@ -341,15 +340,6 @@ fn update_form(world: &mut World, root: Entity) {
         .iter()
         .filter(|choice| world.get::<Checked>(choice.row).is_some())
         .count();
-    let preferred_available = form
-        .preferred
-        .as_ref()
-        .is_none_or(|id| form.choices.iter().any(|choice| &choice.device.id == id));
-    let enabled = !form.busy
-        && preferred_available
-        && world
-            .get::<EditableText>(form.input)
-            .is_some_and(|input| !input.value().trim().is_empty());
     let summary = form.summary;
     let confirm = form.confirm;
     let i18n = world.resource::<I18n>();
@@ -365,24 +355,8 @@ fn update_form(world: &mut World, root: Entity) {
     } else {
         "connection-create-submit-with-outputs"
     });
-    *world.get_mut::<Text>(summary).unwrap() = Text::new(count);
-    set_button_label(world, confirm, label);
-    if enabled {
-        world.entity_mut(confirm).remove::<InteractionDisabled>();
-    } else {
-        world.entity_mut(confirm).insert(InteractionDisabled);
-    }
-}
-
-fn set_button_label(world: &mut World, button: Entity, label: String) {
-    if let Some(child) = world
-        .get::<Children>(button)
-        .and_then(|children| children.first())
-        .copied()
-        && let Some(mut text) = world.get_mut::<Text>(child)
-    {
-        *text = Text::new(label);
-    }
+    world.get_mut::<Text>(summary).unwrap().set_if_neq(Text::new(count));
+    ds::set_button_caption(world, confirm, label);
 }
 
 fn set_error(world: &mut World, entity: Entity, error: Option<&str>) {
@@ -406,8 +380,8 @@ fn submit(world: &mut World, root: Entity) {
         return;
     }
     let Some(name) = world
-        .get::<EditableText>(form.input)
-        .map(|text| text.value().trim().to_owned())
+        .get::<ui_widget::TextInputValue>(form.input)
+        .map(|text| text.0.trim().to_owned())
         .filter(|name| !name.is_empty())
     else {
         return;
@@ -426,7 +400,7 @@ fn submit(world: &mut World, root: Entity) {
         .map(|choice| choice.device.clone())
         .collect::<Vec<_>>();
     world.get_mut::<CreateRegion>(root).unwrap().busy = true;
-    update_form(world, root);
+    update_confirm(world, root);
     set_error(world, error, None);
 
     world.commands().trigger(AsyncTask::spawn(async move |sender| {
@@ -483,7 +457,7 @@ fn failed(world: &mut World, root: Entity, zone: Option<ZoneId>, key: &'static s
         let input = form.input;
         world.entity_mut(input).insert(InteractionDisabled);
     }
-    update_form(world, root);
+    update_confirm(world, root);
     set_error(world, error, Some(key));
 }
 
@@ -535,7 +509,7 @@ fn finish_creation(
         .collect();
     ui_widget::focus::leave_subtree(world, confirm, cancel);
     world.entity_mut(confirm).despawn();
-    set_button_label(world, cancel, i18n.t("connection-create-continue-later"));
+    ds::set_button_caption(world, cancel, i18n.t("connection-create-continue-later"));
     *world.get_mut::<Text>(summary).unwrap() = Text::new(i18n.t("connection-create-outputs-progress"));
     let mut form = world.get_mut::<CreateRegion>(root).unwrap();
     form.attaching = true;
@@ -582,13 +556,10 @@ fn close_after_all_outputs(
             .all(|choice| attached.contains(choice.row) || requests.confirmed(zone, &choice.device.id))
     {
         commands.trigger(ds::RequestClose { source: root });
-        if let Some(assignment) = form.assignment
-            && form
-                .choices
-                .iter()
-                .any(|choice| form.preferred.as_ref() == Some(&choice.device.id))
+        if let Some((assignment, preferred)) = &form.assignment
+            && form.choices.iter().any(|choice| &choice.device.id == preferred)
         {
-            commands.trigger(ds::RequestClose { source: assignment });
+            commands.trigger(ds::RequestClose { source: *assignment });
         }
     }
 }
@@ -617,7 +588,7 @@ mod tests {
                 submitted.0 = Some(AsyncTask(task.0.take()));
             });
         let world = app.world_mut();
-        let input = world.spawn(EditableText::new("Living room")).id();
+        let input = world.spawn(ui_widget::TextInputValue("Living room".into())).id();
         let options = world.spawn_empty().id();
         let summary = world.spawn(Text::default()).id();
         let error = world.spawn((Text::default(), Node::default())).id();
@@ -631,7 +602,7 @@ mod tests {
                 error,
                 confirm,
                 cancel,
-                preferred: None,
+                preferred_available: true,
                 assignment: None,
                 viewer: None,
                 guided: true,

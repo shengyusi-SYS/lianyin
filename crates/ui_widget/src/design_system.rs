@@ -1,4 +1,4 @@
-//! Opt-in components for the shared design package. No business or glass dependency.
+//! Shared native components. No application or glass-renderer dependency.
 //! Install this plugin once; it owns Flair for these components, not the legacy Theme* markers.
 use bevy::ecs::template::template;
 use bevy::{
@@ -8,7 +8,7 @@ use bevy::{
     picking::hover::Hovered,
     prelude::*,
     text::TextCursorStyle,
-    ui_widgets::{Button, SliderRange, SliderThumb, TrackClick},
+    ui_widgets::Button,
 };
 use bevy_flair::prelude::*;
 
@@ -16,28 +16,53 @@ mod anchored_placement;
 mod choice;
 mod overlay;
 mod selection;
-pub use crate::controls::slider::{SliderFill, SliderInteractionEnd, SliderPixelSnap, cancel_slider_interaction};
-use crate::controls::slider::{SliderPresentation, install_presentation, slider_root};
+mod slider;
 pub use anchored_placement::{AnchoredPlacement, OverlayViewportInsets, translate_ui_subtree};
 pub use bevy::ui_widgets::RequestClose;
 pub use choice::{
-    ChoiceItem, choice_button, choice_copy, choice_group, choice_icon, choice_navigation, choice_search_keys,
+    ChoiceItem, choice_button, choice_copy, choice_group, choice_icon, choice_navigation, choice_option,
+    choice_search_keys,
 };
 pub(crate) use overlay::modal_accessibility;
 pub use overlay::{
     DialogShell, DismissibleModal, DismissiblePopover, ForeignOverlay, ModalFocusScope, ModalInitialFocus, ModalParts,
-    OpenOverlays, OverlayPlugin, PopoverOnClose, PopoverParts, Popup, RetainedPopover, action_menu,
-    compact_action_menu, dialog_close_button, dialog_heading, dialog_shell, labelled_menu_item, menu_item,
-    menu_panel_root, modal, modal_surface, popover, popup, popup_panel, popup_panel_base, reopen_popover,
-    request_top_overlay_close,
+    MountedDialog, OpenOverlays, OverlayPlugin, PopoverOnClose, PopoverParts, Popup, RetainedPopover, action_menu,
+    compact_action_menu, containing_dialog, dialog_close_button, dialog_heading, dialog_shell, labelled_menu_item,
+    leave_dialog_subtree, menu_item, menu_panel_root, modal, modal_close_button, modal_surface, mount_dialog,
+    mount_dialog_page, popover, popup, popup_panel, popup_panel_base, reopen_popover, request_top_overlay_close,
 };
-pub use selection::{segmented, segmented_item, switch, switch_control, tab, tabs};
+pub use selection::{segmented, segmented_item, set_checked, set_disabled, switch, switch_control, tab, tabs};
+pub use slider::{
+    DesignSlider, SliderInteractionEnd, SliderOptions, SliderPixelSnap, cancel_slider_interaction, slider,
+    slider_with_options,
+};
+
+/// Toggle layout-only content such as a label or decoration. For controls and
+/// groups containing controls, use [`crate::focus::set_flex`] instead.
+pub fn set_flex_visible(world: &mut World, entity: Entity, visible: bool) -> bool {
+    let next = if visible { Display::Flex } else { Display::None };
+    if let Some(mut node) = world.get_mut::<Node>(entity)
+        && node.display != next
+    {
+        node.display = next;
+        return true;
+    }
+    false
+}
+
+/// Only touch Flair's class list when membership changes. Taking Mut by
+/// reference keeps an unchanged projection invisible to Bevy change detection.
+pub fn set_class(classes: &mut Mut<ClassList>, name: &'static str, enabled: bool) {
+    if classes.contains(name) != enabled {
+        classes.toggle(name);
+    }
+}
 
 pub struct DesignSystemPlugin;
 impl Plugin for DesignSystemPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(OverlayPlugin);
-        install_presentation(app);
+        slider::install(app);
         app.add_plugins(FlairPlugin)
             .add_systems(Update, surface_class)
             .add_systems(
@@ -51,12 +76,6 @@ impl Plugin for DesignSystemPlugin {
         }
     }
 }
-
-#[derive(Component, Default, Clone)]
-#[require(SliderPresentation)]
-pub struct DesignSlider;
-#[derive(Component, Default, Clone)]
-pub(crate) struct DesignTextInput;
 
 /// Shared buttons are styled UI nodes, including when mounted by an async result.
 #[derive(Component, Default, Clone, Copy)]
@@ -127,6 +146,13 @@ pub fn button_root(kind: ButtonKind) -> (DesignButton, Hovered, TabIndex, ClassL
     )
 }
 
+/// Standard text action. Custom rows and icon-only controls own their geometry.
+pub fn labelled_button_root(kind: ButtonKind) -> (DesignButton, Hovered, TabIndex, ClassList) {
+    let (button, hovered, tab, mut classes) = button_root(kind);
+    classes.add("ly-action");
+    (button, hovered, tab, classes)
+}
+
 pub fn button_label(caption: String) -> (Text, ClassList, Pickable) {
     (Text(caption), ClassList::new("button-label"), Pickable::IGNORE)
 }
@@ -148,6 +174,11 @@ pub fn icon_button_root(
     let (button, hovered, tab, mut classes) = button_root(kind);
     classes.add("icon-button");
     (button, hovered, tab, classes, button_accessibility(label))
+}
+
+/// A standard icon control for ECS callers. Use the root directly for dynamic contents.
+pub fn icon_button_bundle(label: String, icon: bevy_resvg::prelude::UiSvg, kind: ButtonKind) -> impl Bundle {
+    (icon_button_root(label, kind), children![button_icon(icon)])
 }
 
 fn button_accessibility(label: String) -> AccessibilityNode {
@@ -232,24 +263,41 @@ pub fn wrapping_label(caption: String, class: &'static str) -> impl Bundle {
     )
 }
 
-/// Keep preferred-width measurement and the visible text in sync.
-pub fn set_wrapping_label(world: &mut World, cell: Entity, caption: &str) {
+/// Keep both labels in sync and report whether the caption changed.
+pub fn set_wrapping_label(world: &mut World, cell: Entity, caption: &str) -> bool {
     let Some([measure, label]) = world
         .get::<Children>(cell)
         .and_then(|children| <[Entity; 2]>::try_from(&**children).ok())
     else {
+        return false;
+    };
+    let Some(mut text) = world.get_mut::<Text>(label) else {
+        return false;
+    };
+    if text.0 == caption {
+        return false;
+    }
+    caption.clone_into(&mut text.0);
+    if let Some(mut text) = world.get_mut::<Text>(measure) {
+        caption.clone_into(&mut text.0);
+    }
+    true
+}
+
+/// A plain caption is the last child of both the scene and bundle buttons,
+/// including buttons with a leading icon. Keep its accessible name in sync.
+pub fn set_button_caption(world: &mut World, button: Entity, caption: String) {
+    let Some(&label) = world.get::<Children>(button).and_then(|children| children.last()) else {
         return;
     };
-    if world.get::<Text>(label).is_some_and(|text| text.0 == caption) {
+    let Some(mut text) = world.get_mut::<Text>(label) else {
         return;
-    }
-    if let Some(mut text) = world.get_mut::<Text>(measure) {
-        text.0.clear();
-        text.0.push_str(caption);
-    }
-    if let Some(mut text) = world.get_mut::<Text>(label) {
-        text.0.clear();
-        text.0.push_str(caption);
+    };
+    if text.0 != caption {
+        text.0.clone_from(&caption);
+        if let Some(mut accessibility) = world.get_mut::<AccessibilityNode>(button) {
+            accessibility.set_label(caption);
+        }
     }
 }
 
@@ -258,8 +306,9 @@ pub fn set_wrapping_button_caption(world: &mut World, button: Entity, caption: S
     let Some(&cell) = world.get::<Children>(button).and_then(|children| children.first()) else {
         return;
     };
-    set_wrapping_label(world, cell, &caption);
-    if let Some(mut accessibility) = world.get_mut::<AccessibilityNode>(button) {
+    if set_wrapping_label(world, cell, &caption)
+        && let Some(mut accessibility) = world.get_mut::<AccessibilityNode>(button)
+    {
         accessibility.set_label(caption);
     }
 }
@@ -270,7 +319,7 @@ fn labelled_button_bundle(
     icon: Option<bevy_resvg::prelude::UiSvg>,
     touch_target: bool,
 ) -> impl Bundle {
-    let (button, hovered, tab, mut classes) = button_root(kind);
+    let (button, hovered, tab, mut classes) = labelled_button_root(kind);
     if touch_target {
         classes.add("touch-target");
     }
@@ -291,12 +340,13 @@ pub fn search_field(props: crate::TextInputProps, icon: bevy_resvg::prelude::UiS
     crate::controls::text_input::search_field(props, icon)
 }
 pub fn button(caption: String, kind: ButtonKind) -> impl Scene {
-    button_with_content(
-        bsn_list! {Text(caption) ClassList::new("button-label") Pickable::IGNORE},
-        kind,
-    )
+    let (button, hovered, tabindex, classes) = labelled_button_root(kind);
+    bsn! {
+        button hovered Node::default() tabindex classes
+        Children [Text(caption) ClassList::new("button-label") Pickable::IGNORE]
+    }
 }
-/// A standard text-bearing button with consumer-owned content. Icon-only
+/// A custom button with consumer-owned content and geometry. Icon-only
 /// actions use `icon_button` to supply an explicit accessible label.
 pub fn button_with_content(content: impl SceneList, kind: ButtonKind) -> impl Scene {
     let (button, hovered, tabindex, classes) = button_root(kind);
@@ -307,9 +357,7 @@ pub fn button_with_content(content: impl SceneList, kind: ButtonKind) -> impl Sc
 }
 /// Caller supplies a registered SVG/image scene. The accessible label is required.
 pub fn icon_button(label: String, icon: impl SceneList, kind: ButtonKind) -> impl Scene {
-    let (button, hovered, tabindex, mut classes) = button_root(kind);
-    classes.add("icon-button");
-    let accessibility = button_accessibility(label);
+    let (button, hovered, tabindex, classes, accessibility) = icon_button_root(label, kind);
     bsn! {
         button hovered Node::default() tabindex classes accessibility
         Children [{icon}]
@@ -322,7 +370,10 @@ pub fn search_input(label: String, props: crate::TextInputProps) -> impl Scene {
 fn input_cursor(
     mut inputs: Query<
         (&TextColor, &mut TextCursorStyle),
-        (With<DesignTextInput>, Or<(Changed<TextColor>, Added<TextCursorStyle>)>),
+        (
+            With<crate::TextInputContainer>,
+            Or<(Changed<TextColor>, Added<TextCursorStyle>)>,
+        ),
     >,
 ) {
     for (text, mut cursor) in &mut inputs {
@@ -337,51 +388,6 @@ fn input_cursor(
         }
     }
 }
-/// Subpixel layout keeps a moving thumb's physical diameter stable at fractional sizes.
-pub fn slider(value: f32, start: f32, end: f32) -> impl Scene {
-    let (slider, value, range, layout, tab, hover) = slider_root(value, SliderRange::new(start, end), TrackClick::Snap);
-    bsn! {
-        DesignSlider slider value range hover tab layout Node::default()
-        ClassList::new("ly-slider")
-        Children [
-            Node::default() ClassList::new("ly-slider-track") Pickable::IGNORE
-            Children [SliderFill Node::default() ClassList::new("slider-fill") Pickable::IGNORE]
-            --
-            SliderThumb Node::default() ClassList::new("ly-slider-thumb") Pickable::IGNORE
-        ]
-    }
-}
-
-/// Creation-time slider configuration. Runtime value, range, step, precision and
-/// disabled state remain native components, so callers can update them in place.
-#[derive(Clone, Debug)]
-pub struct SliderOptions {
-    pub label: String,
-    pub step: f32,
-    pub precision: i32,
-}
-
-/// A labelled slider with a keyboard step, decimal precision and a 44px hit area.
-/// Patch `InteractionDisabled` to disable it. Observe native `ValueChange<f32>`;
-/// its `is_final` distinguishes drag previews from release/keyboard commits.
-/// `SliderValue` updates locally; business commands and acknowledgements belong
-/// to the consumer. The `ly-slider-control` skin centers its track and thumb.
-pub fn slider_with_options(value: f32, start: f32, end: f32, options: SliderOptions) -> impl Scene {
-    use bevy::ui_widgets::{SliderPrecision, SliderStep};
-
-    let mut accessibility = accesskit::Node::new(accesskit::Role::Slider);
-    accessibility.set_label(options.label);
-    let step = options.step;
-    let precision = options.precision;
-    bsn! {
-        @slider(value, start, end)
-        SliderStep(step) SliderPrecision(precision)
-        AccessibilityNode(accessibility)
-        Node { min_height: px(44) }
-        ClassList::new("ly-slider ly-slider-control")
-    }
-}
-
 pub fn panel(content: impl SceneList, kind: SurfaceKind) -> impl Scene {
     let class = if kind == SurfaceKind::Glass {
         "ly-panel ly-glass"
@@ -412,13 +418,22 @@ pub fn transport(captions: [String; 3]) -> impl Scene {
 
 fn surface_class(mut surfaces: Query<(&DesignSurface, &mut ClassList), Changed<DesignSurface>>) {
     for (surface, mut classes) in &mut surfaces {
-        let glass = surface.0 == SurfaceKind::Glass;
-        if glass != classes.contains("ly-glass") {
-            if glass {
-                classes.add("ly-glass");
-            } else {
-                classes.remove("ly-glass");
-            }
-        }
+        set_class(&mut classes, "ly-glass", surface.0 == SurfaceKind::Glass);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stable_classes_do_not_invalidate_reused_rows() {
+    let mut world = World::new();
+    let row = world.spawn(ClassList::new("track")).id();
+    set_class(&mut world.get_mut::<ClassList>(row).unwrap(), "is-playing", true);
+    world.clear_trackers();
+
+    let mut classes = world.get_mut::<ClassList>(row).unwrap();
+    set_class(&mut classes, "is-playing", true);
+    set_class(&mut classes, "is-placeholder", false);
+    assert!(!classes.is_changed());
+    set_class(&mut classes, "is-playing", false);
+    assert!(classes.is_changed() && classes.contains("track") && !classes.contains("is-playing"));
 }

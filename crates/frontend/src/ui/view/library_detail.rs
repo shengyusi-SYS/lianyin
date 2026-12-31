@@ -10,13 +10,17 @@
 //! └── MusicList (pooled_list — 当前目录音乐)
 //! ```
 
+use super::{
+    catalog_sort,
+    catalog_tracks::{self, RefreshRequest},
+};
 use crate::router_setup::*;
 use anyhow::Result;
 use bevy::ecs::relationship::RelatedSpawner;
 use bevy::ecs::world::CommandQueue;
 use bevy::prelude::*;
 use lianyin_share::structs::emit::{RemoteLibraryReadProgressMsg, RemoteLibraryReadStage};
-use lianyin_share::structs::invoke::{InvokeSenderTrait, RemoteLibraryReadScope};
+use lianyin_share::structs::invoke::RemoteLibraryReadScope;
 use lianyin_share::structs::library::LibraryScanScope;
 use lianyin_share::structs::music_list::{SortField, SortOrder};
 use ui_widget::design_system as ds;
@@ -47,29 +51,12 @@ use read_session::{
     trigger_remote_read_invalidation,
 };
 use sections::{
-    LibraryDetailBackTarget, LibraryDetailLoadingStatusText, LibraryDetailPart, build_library_detail_sort_options,
-    empty_state_section, folder_card_items, folder_section, header_section, loading_section,
-    music_section as build_music_section,
+    LibraryDetailBackTarget, LibraryDetailLoadingStatusText, LibraryDetailPart, folder_card_items, folder_section,
+    header_section, loading_section, music_section as build_music_section,
 };
 use uuid::Uuid;
 
 const PAGE_TAG: &str = "library_detail";
-
-/// 复用歌曲排序选项（与 songs 页一致）
-const LIBRARY_DETAIL_SORT_OPTIONS: &[(SortField, SortOrder, &str)] = &[
-    (SortField::Title, SortOrder::Asc, "sort-title-asc"),
-    (SortField::Title, SortOrder::Desc, "sort-title-desc"),
-    (SortField::Artist, SortOrder::Asc, "sort-artist-asc"),
-    (SortField::Artist, SortOrder::Desc, "sort-artist-desc"),
-    (SortField::Album, SortOrder::Asc, "sort-album-asc"),
-    (SortField::Album, SortOrder::Desc, "sort-album-desc"),
-    (SortField::Duration, SortOrder::Asc, "sort-duration-asc"),
-    (SortField::Duration, SortOrder::Desc, "sort-duration-desc"),
-    (SortField::DateAdded, SortOrder::Asc, "sort-date-added-asc"),
-    (SortField::DateAdded, SortOrder::Desc, "sort-date-added-desc"),
-    (SortField::FileModified, SortOrder::Asc, "sort-file-modified-asc"),
-    (SortField::FileModified, SortOrder::Desc, "sort-file-modified-desc"),
-];
 
 #[derive(Component)]
 pub(crate) struct LibraryDetailCurrentSort {
@@ -84,16 +71,16 @@ fn library_detail_music_data_source(
     endpoint_id: Option<&str>,
     library_id: &str,
 ) -> MusicListDataSource {
-    let mut data_source = MusicListDataSource::from_search_metas(music_metas, endpoint_id.map(str::to_string));
-    data_source.layout_loaded_only = endpoint_id.is_none();
+    let Some(endpoint_id) = endpoint_id else {
+        return MusicListDataSource::from_catalog(music_metas, total_count, !fully_loaded);
+    };
+    let mut data_source = MusicListDataSource::from_search_metas(music_metas, Some(endpoint_id.to_owned()));
     data_source.total_count = total_count;
     data_source.fully_loaded = fully_loaded;
-    if let Some(endpoint_id) = endpoint_id {
-        data_source.remote_context = Some(crate::ui::widget::pooled_music_list::RemoteContext {
-            endpoint_id: endpoint_id.to_string(),
-            library_id: library_id.to_string(),
-        });
-    }
+    data_source.remote_context = Some(crate::ui::widget::pooled_music_list::RemoteContext {
+        endpoint_id: endpoint_id.to_string(),
+        library_id: library_id.to_string(),
+    });
     data_source
 }
 
@@ -184,7 +171,6 @@ pub fn build(world: &mut World, parent: Entity, _params: &PageArgs) -> Entity {
                 sort_field: SortField::Title,
                 sort_order: SortOrder::Asc,
             },
-            LibraryDetailWindow::default(),
             catalog_refresh::CatalogBrowserRecovery,
             LibraryDetailActiveRemoteReadScope::default(),
             RemoteLibraryReadProgressState::default(),
@@ -227,7 +213,7 @@ pub fn build(world: &mut World, parent: Entity, _params: &PageArgs) -> Entity {
         })
         .observe(refresh_library_detail)
         .observe(retry_window)
-        .observe(append_catalog);
+        .observe(catalog_tracks::append_catalog);
     request_library_detail(world, container_id);
     container_id
 }
@@ -285,18 +271,10 @@ fn request_library_detail(world: &mut World, entity: Entity) {
         return;
     };
     let (field, order) = (sort.sort_field, sort.sort_order);
-    let window = LibraryDetailWindow::default();
-    request_library_window(world, entity, field, order, window, false);
+    request_library_window(world, entity, field, order, false);
 }
 
-fn request_library_window(
-    world: &mut World,
-    entity: Entity,
-    field: SortField,
-    order: SortOrder,
-    window: LibraryDetailWindow,
-    reset_scroll: bool,
-) {
+fn request_library_window(world: &mut World, entity: Entity, field: SortField, order: SortOrder, reset_scroll: bool) {
     let Some(query) = world.get::<LibraryDetailQuery>(entity).cloned() else {
         return;
     };
@@ -308,23 +286,17 @@ fn request_library_window(
         .get::<LibraryDetailActiveRemoteReadScope>(entity)
         .and_then(|scope| scope.0.clone());
     let initial = !catalog_refresh::has_results(world, entity);
-    let load_count = if window.cursor.is_none() && !reset_scroll && !initial {
-        world
-            .get::<MusicListDataSource>(entity)
-            .map_or(200, |source| source.len().max(200))
-    } else {
-        200
+    let request = RefreshRequest {
+        field,
+        order,
+        reset_scroll,
     };
+    let load_count = request.load_count(world, entity, initial);
     let Some(token) = catalog_refresh::begin(world, entity) else {
         return;
     };
 
-    world.entity_mut(entity).insert(LibraryDetailRequestTarget {
-        field,
-        order,
-        window: window.clone(),
-        reset_scroll,
-    });
+    world.entity_mut(entity).insert(request);
     let remote_scope = query.endpoint_id.as_ref().map(|endpoint| {
         build_remote_read_scope(
             page_id,
@@ -370,10 +342,7 @@ fn request_library_window(
                 query.endpoint_id,
                 remote_scope.clone(),
                 i18n.clone(),
-                field,
-                order,
-                window,
-                reset_scroll,
+                request,
                 load_count,
             )
             .await
@@ -388,10 +357,7 @@ async fn builder(
     endpoint_id: Option<String>,
     remote_scope: Option<RemoteLibraryReadScope>,
     i18n: crate::i18n::I18n,
-    sort_by: SortField,
-    sort_order: SortOrder,
-    mut window: LibraryDetailWindow,
-    reset_scroll: bool,
+    request: RefreshRequest,
     load_count: usize,
 ) -> Result<CommandQueue> {
     let mut cq = CommandQueue::default();
@@ -400,61 +366,22 @@ async fn builder(
 
     let start_time = std::time::Instant::now();
 
-    let mut loaded = load_library_detail_data(
+    let loaded = load_library_detail_data(
         &ivk,
         &lib_id,
         endpoint_id.as_deref(),
         remote_scope.as_ref(),
-        sort_by,
-        sort_order,
-        window.cursor.clone(),
+        request,
+        load_count,
     )
     .await?;
-    anyhow::ensure!(
-        loaded.next_cursor.is_none() || (!loaded.music_metas.is_empty() && loaded.next_cursor != window.cursor),
-        "catalog batch made no progress"
-    );
-    while endpoint_id.is_none()
-        && window.cursor.is_none()
-        && loaded.next_cursor.is_some()
-        && loaded.music_metas.len() < load_count
-    {
-        let cursor = loaded.next_cursor.clone();
-        let next = ivk
-            .get_library_musics(
-                lianyin_share::structs::query::GetLibraryMusicsQuery {
-                    personal: false,
-                    library_id: lib_id.clone(),
-                    cursor: cursor.clone(),
-                    limit: (load_count - loaded.music_metas.len()).min(200) as u32,
-                    sort_by,
-                    sort_order,
-                    has_file: false,
-                    include_total: true,
-                }
-                .into(),
-            )
-            .await?;
-        anyhow::ensure!(
-            !next.has_more || (!next.items.is_empty() && next.next_cursor != cursor),
-            "catalog batch made no progress"
-        );
-        loaded.next_cursor = next.next_cursor.filter(|_| next.has_more);
-        loaded.fully_loaded = !next.has_more;
-        loaded.total_count = next.total as usize;
-        loaded.music_metas.extend(next.items);
-    }
     let current_lib_opt = loaded.current_lib_opt;
     let back_parent_meta_opt = loaded.back_parent_meta_opt;
     let children_libs = loaded.children_libs;
     let music_metas = loaded.music_metas;
     let total_count = loaded.total_count;
-    let fully_loaded = if endpoint_id.is_none() {
-        loaded.next_cursor.is_none()
-    } else {
-        loaded.fully_loaded
-    };
-    window.next_cursor = loaded.next_cursor;
+    let fully_loaded = loaded.fully_loaded;
+    let next = loaded.next;
 
     if let Some(current_lib) = current_lib_opt {
         let music_count = music_metas.len();
@@ -474,51 +401,68 @@ async fn builder(
                 info!("library_detail: stale remote result ignored before UI apply");
                 return;
             }
-            let mut music_metas = music_metas;
-            if endpoint_id.is_none() && window.cursor.is_some() {
-                let mut previous: Vec<_> = std::mem::take(&mut world.get_mut::<MusicListDataSource>(container_id).expect("mounted catalog owns source").items).into_iter().map(|item| item.music).collect();
-                previous.append(&mut music_metas);
-                music_metas = previous;
-            }
             if endpoint_id.is_none() {
-                world.entity_mut(container_id).insert(catalog_refresh::CatalogBrowse { loaded: music_metas.len(), has_more: window.next_cursor.is_some() });
+                world.entity_mut(container_id).insert((
+                    catalog_refresh::CatalogBrowse {
+                        loaded: music_count,
+                        has_more: next.has_more(),
+                    },
+                    next,
+                ));
             }
-            world.entity_mut(container_id).remove::<LibraryDetailRequestTarget>();
-            world.entity_mut(container_id).insert((LibraryDetailCurrentSort { sort_field: sort_by, sort_order }, window));
-            if reset_scroll { catalog_refresh::reset_scroll(world, container_id); }
+            world
+                .entity_mut(container_id)
+                .remove::<RefreshRequest>()
+                .insert(LibraryDetailCurrentSort {
+                    sort_field: request.field,
+                    sort_order: request.order,
+                });
 
             let res_icons = world.resource::<ResSvgIcons>();
             let icons_arc = res_icons.icons.clone();
 
             let lib_count = libs.len();
             let data_source = library_detail_music_data_source(
-                music_metas, total_count, fully_loaded, endpoint_id.as_deref(), &lib_id,
+                music_metas,
+                total_count,
+                fully_loaded,
+                endpoint_id.as_deref(),
+                &lib_id,
             );
             let effective_count = data_source.effective_count();
             let empty = lib_count == 0 && effective_count == 0;
             if !initial {
-                let children = catalog_refresh::descendants(world, container_id);
-                let find = |part| children.iter().copied().find(|entity| world.get::<LibraryDetailPart>(*entity) == Some(&part));
+                let children = catalog_refresh::layout_nodes(world, container_id);
+                if request.reset_scroll {
+                    catalog_refresh::reset_scroll(world, &children);
+                }
+                let find = |part| {
+                    children
+                        .iter()
+                        .copied()
+                        .find(|entity| world.get::<LibraryDetailPart>(*entity) == Some(&part))
+                };
                 let (Some(panel), Some(grid), Some(music)) = (
                     find(LibraryDetailPart::FolderPanel),
-                    find(LibraryDetailPart::FolderGrid), find(LibraryDetailPart::Music),
-                ) else { return; };
-                let Some(list) = children.into_iter().find(|entity| world.get::<ui_widget::PooledList>(*entity).is_some()) else { return; };
+                    find(LibraryDetailPart::FolderGrid),
+                    find(LibraryDetailPart::Music),
+                ) else {
+                    return;
+                };
+                let Some(&list) = children
+                    .iter()
+                    .find(|&&entity| entity != grid && world.get::<ui_widget::PooledList>(entity).is_some())
+                else {
+                    return;
+                };
                 crate::ui::widget::pooled_music_list::replace_music_list_source(world, list, data_source);
                 let folders = folder_card_items(&i18n, libs, endpoint_id.as_deref());
-                let previous = world.get::<crate::ui::widget::pooled_card_grid::LocalCardItems>(grid);
-                let same_folders = previous.is_some_and(|old| old.0.len() == folders.len() && old.0.iter().zip(&folders).all(|(old, new)| {
-                    matches!((old, new), (crate::ui::widget::pooled_card_grid::CardItem::LibraryFolder(a), crate::ui::widget::pooled_card_grid::CardItem::LibraryFolder(b)) if a == b)
-                }));
-                if !same_folders { replace_card_items(world, grid, folders); }
+                replace_card_items(world, grid, folders);
                 for (entity, show) in [(panel, lib_count > 0), (music, effective_count > 0)] {
-                    let display = if show { Display::Flex } else { Display::None };
-                    if let Some(mut node) = world.get_mut::<Node>(entity) && node.display != display {
-                        node.display = display;
-                    }
+                    ui_widget::focus::set_flex(world, entity, show, container_id);
                 }
-                super::music::update_category_count(world, container_id, current_lib.stats.music_count as usize, "music-index-track-count");
-                catalog_refresh::show_empty_state(world, container_id, empty);
+                super::music::update_category_count(world, &children, current_lib.stats.music_count as usize);
+                catalog_refresh::show_empty_state(world, &children, empty);
                 return;
             }
             let back_target = match back_parent_meta_opt.clone() {
@@ -547,14 +491,14 @@ async fn builder(
                 let item_height = CATALOG_MUSIC_ITEM_HEIGHT;
                 let gap = CATALOG_MUSIC_ITEM_GAP;
 
-        world.entity_mut(container_id).insert(data_source);
+                world.entity_mut(container_id).insert(data_source);
 
                 let inner_content = (
                     Name::new("library_detail_list_inner"),
                     crate::ui::widget::pooled_music_list::PooledMusicListContent {
-                            catalog: Some(crate::ui::widget::pooled_music_list::CatalogMusicList { hide_album: false }),
-                            ..default()
-                        },
+                        catalog: Some(crate::ui::widget::pooled_music_list::CatalogMusicList { hide_album: false }),
+                        ..default()
+                    },
                     Node {
                         position_type: PositionType::Relative,
                         width: Val::Percent(100.0),
@@ -562,7 +506,6 @@ async fn builder(
                         flex_shrink: 0.0,
                         ..default()
                     },
-
                 );
 
                 (
@@ -576,7 +519,10 @@ async fn builder(
                 )
             };
 
-            let empty_state = empty_state_section(i18n.clone(), icons_arc.clone());
+            let empty_state = (
+                catalog_refresh::CatalogEmptyState,
+                crate::ui::widget::empty_state::catalog_empty(i18n.t("library-detail-empty-folder"), None),
+            );
 
             let content_spawner = SpawnWith(move |parent: &mut RelatedSpawner<ChildOf>| {
                 parent.spawn(header);
@@ -590,15 +536,15 @@ async fn builder(
                         ..default()
                     },
                     Children::spawn(SpawnWith(move |parent: &mut RelatedSpawner<ChildOf>| {
-                let mut scroll_content = parent.spawn((
-                    Name::new("library_detail_content"),
-                catalog_refresh::catalog_scroll(container_id),
-                    super::music::catalog_scroll_style(),
-                    ui_widget::SmoothScroll,
-                    ScrollPosition(Vec2::ZERO),
-                ));
-                let scroll_entity = scroll_content.id();
-                scroll_content.with_children(|builder| {
+                        let mut scroll_content = parent.spawn((
+                            Name::new("library_detail_content"),
+                            catalog_refresh::catalog_scroll(container_id),
+                            super::music::catalog_scroll_style(),
+                            ui_widget::SmoothScroll,
+                            ScrollPosition(Vec2::ZERO),
+                        ));
+                        let scroll_entity = scroll_content.id();
+                        scroll_content.with_children(|builder| {
                         builder.spawn(folder_section(
                             folder_i18n,
                             folder_libs,
@@ -631,7 +577,7 @@ async fn builder(
                         }
                         builder.spawn(empty_state);
                     });
-                parent.spawn(ui_widget::scrollbar(scroll_entity));
+                        parent.spawn(ui_widget::scrollbar(scroll_entity));
                     })),
                 ));
             });
@@ -644,7 +590,8 @@ async fn builder(
                 },
                 Children::spawn(content_spawner),
             ));
-            catalog_refresh::show_empty_state(world, container_id, empty);
+            let parts = catalog_refresh::layout_nodes(world, container_id);
+            catalog_refresh::show_empty_state(world, &parts, empty);
             debug!("Library detail UI updated");
         });
 
@@ -661,8 +608,8 @@ async fn builder(
         container.remove::<(
             MusicListDataSource,
             catalog_refresh::CatalogBrowse,
-            LibraryDetailWindow,
-            LibraryDetailRequestTarget,
+            catalog_tracks::NextPage,
+            RefreshRequest,
         )>();
         container.despawn_children();
         container.insert(Children::spawn(Spawn((
@@ -717,14 +664,10 @@ pub(crate) fn on_library_detail_sort_selected(
     let Ok((entity, query)) = pages.single() else {
         return;
     };
-    let options = build_library_detail_sort_options(query.endpoint_id.is_some());
-    let Some(option) = options.get(ev.index) else {
+    let Some((field, order, _)) = catalog_sort::library(query.endpoint_id.is_some()).nth(ev.index) else {
         return;
     };
-    let (field, order) = (option.field, option.order);
-    commands.queue(move |world: &mut World| {
-        request_library_window(world, entity, field, order, LibraryDetailWindow::default(), true)
-    });
+    commands.queue(move |world: &mut World| request_library_window(world, entity, field, order, true));
 }
 
 fn on_library_detail_leave(mut world: bevy::ecs::world::DeferredWorld, context: bevy::ecs::lifecycle::HookContext) {
@@ -809,9 +752,12 @@ mod tests {
                 "remote-library",
                 Some("peer"),
                 None,
-                SortField::Title,
-                SortOrder::Asc,
-                None,
+                RefreshRequest {
+                    field: SortField::Title,
+                    order: SortOrder::Asc,
+                    reset_scroll: false,
+                },
+                200,
             )
             .await
         });
@@ -871,9 +817,12 @@ mod tests {
                 "remote-library",
                 Some("endpoint-a"),
                 Some(&scope_for_task),
-                SortField::Title,
-                SortOrder::Asc,
-                None,
+                RefreshRequest {
+                    field: SortField::Title,
+                    order: SortOrder::Asc,
+                    reset_scroll: false,
+                },
+                200,
             )
             .await
         });
@@ -922,52 +871,13 @@ mod tests {
     }
 }
 
-#[derive(Component, Clone, Default)]
-struct LibraryDetailWindow {
-    cursor: Option<lianyin_share::structs::query::MusicCursor>,
-    next_cursor: Option<lianyin_share::structs::query::MusicCursor>,
-}
-
-fn append_catalog(ev: On<catalog_refresh::AppendCatalog>, mut commands: Commands) {
-    let entity = ev.entity;
-    commands.queue(move |world: &mut World| {
-        let Some(mut window) = world.get::<LibraryDetailWindow>(entity).cloned() else {
-            return;
-        };
-        let Some(cursor) = window.next_cursor.take() else {
-            return;
-        };
-        window.cursor = Some(cursor);
-        let Some(sort) = world.get::<LibraryDetailCurrentSort>(entity) else {
-            return;
-        };
-        let (field, order) = (sort.sort_field, sort.sort_order);
-        request_library_window(world, entity, field, order, window, false);
-    });
-}
-
-#[derive(Component, Clone)]
-struct LibraryDetailRequestTarget {
-    field: SortField,
-    order: SortOrder,
-    window: LibraryDetailWindow,
-    reset_scroll: bool,
-}
-
 fn retry_window(ev: On<catalog_refresh::RetryCatalogWindow>, mut commands: Commands) {
     let entity = ev.entity;
     commands.queue(move |world: &mut World| {
-        let Some(target) = world.get::<LibraryDetailRequestTarget>(entity).cloned() else {
-            return;
-        };
-
-        request_library_window(
-            world,
-            entity,
-            target.field,
-            target.order,
-            target.window,
-            target.reset_scroll,
-        );
+        if let Some(&target) = world.get::<RefreshRequest>(entity) {
+            request_library_window(world, entity, target.field, target.order, target.reset_scroll);
+        } else {
+            catalog_tracks::request_next(world, entity);
+        }
     });
 }

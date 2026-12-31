@@ -2,7 +2,8 @@
 //!
 //! 包含音轨加载、播放列表管理、状态持久化等辅助功能。
 
-use lianyin_share::structs::player_state::{DEFAULT_DEVICE_ID, ExclusionReason};
+use lianyin_share::structs::audio_format::OutputChannelMap;
+use lianyin_share::structs::player_state::{DEFAULT_DEVICE_ID, ExclusionReason, ZoneChannelChanges};
 use lianyin_share::structs::zone_control::ZoneAccessError;
 use lianyin_share::volume::{gain_to_percent, percent_to_gain};
 use ractor::{ActorRef, call};
@@ -10,12 +11,11 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use super::state::RemoteDeviceRecoveryState;
 use super::{Zone, ZoneState};
 use crate::music_player::actors::device_manager::REMOTE_DEVICE_PREFIX;
 use crate::music_player::types::{
     DeviceBusy, DeviceId, DeviceLostReason, DeviceManagerMessage, DeviceUser, LocalDeviceMessage, PlaybackState,
-    SessionId, ZoneId, ZoneLifetimeId, ZoneMessage,
+    PreciseCommitError, ZoneId, ZoneLifetimeId, ZoneMessage,
 };
 
 /// Resource ownership survives cancellation of the track that requested it.
@@ -96,6 +96,17 @@ impl Zone {
             } else {
                 Self::cancel_pending_device_activation(state, &device_id);
             }
+        }
+    }
+
+    pub(super) fn release_active_device(state: &mut ZoneState, device_id: &DeviceId) {
+        if state.active_devices.remove(device_id).is_some()
+            && let Some(manager) = &state.device_manager
+        {
+            let _ = manager.cast(DeviceManagerMessage::UnregisterDeviceUsage {
+                device_id: device_id.clone(),
+                user: DeviceUser::Zone(state.zone_id.clone()),
+            });
         }
     }
 
@@ -245,8 +256,7 @@ impl Zone {
             .as_ref()
             .is_none_or(|existing| existing.get_id() != actor.get_id());
         if !is_local_device(device_id) {
-            let _ = actor.cast(LocalDeviceMessage::SetZoneRef {
-                session_id: SessionId::remote_proxy_ignored(),
+            let _ = actor.cast(LocalDeviceMessage::SetRemoteZoneRef {
                 zone_ref: state.myself.clone(),
             });
         }
@@ -321,13 +331,61 @@ impl Zone {
         })
     }
 
-    fn unactivated_device_ids(state: &ZoneState) -> Vec<DeviceId> {
-        state
-            .device_ids
-            .iter()
-            .filter(|device_id| !state.active_devices.contains_key(*device_id))
-            .cloned()
-            .collect()
+    /// Validate only newly connected wires against cached device projections.
+    /// An absent port may keep its wiring or lose wires, even when offline.
+    pub(super) async fn check_channel_ports(
+        state: &ZoneState,
+        changes: &ZoneChannelChanges,
+    ) -> Result<(), PreciseCommitError> {
+        let mut local = None;
+        let mut remote = None;
+        for (device, map) in changes {
+            let Some(input) = new_port_requirement(state.output_channels.get(device), map.as_ref()) else {
+                continue;
+            };
+            let manager = state
+                .device_manager
+                .as_ref()
+                .ok_or(PreciseCommitError::NoReadyParticipants)?;
+            let width = if is_local_device(device) {
+                let snapshot = match &local {
+                    Some(snapshot) => snapshot,
+                    None => local.insert(
+                        call!(manager, DeviceManagerMessage::GetCommittedLocalDeviceSnapshot)
+                            .ok()
+                            .and_then(Result::ok)
+                            .ok_or(PreciseCommitError::NoReadyParticipants)?,
+                    ),
+                };
+                if device == DEFAULT_DEVICE_ID {
+                    snapshot.default_output_channels
+                } else {
+                    snapshot
+                        .devices
+                        .iter()
+                        .find(|d| &d.id == device)
+                        .and_then(|d| d.default_output_config.as_ref())
+                        .map(|cfg| cfg.channels())
+                }
+            } else {
+                // ListAllDevices reads the local proxy catalogue, without contacting providers.
+                let devices = match &remote {
+                    Some(devices) => devices,
+                    None => remote.insert(
+                        call!(manager, DeviceManagerMessage::ListAllDevices)
+                            .map_err(|_| PreciseCommitError::NoReadyParticipants)?,
+                    ),
+                };
+                devices.iter().find(|d| &d.id == device).and_then(|d| d.channels)
+            };
+            if input > width.unwrap_or_default() {
+                return Err(PreciseCommitError::OutputPortUnavailable {
+                    device: device.clone(),
+                    input,
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn persist_output_level(
@@ -414,12 +472,8 @@ impl Zone {
                 }
             }) {
                 Ok(Some(current_device)) if current_device.get_id() != existing_device.get_id() => {
-                    // LocalDevice receives its exact scoped Zone reference during attachment.
-                    // RemoteDeviceProxy still owns one established DeviceSession and ignores this
-                    // backend-only placeholder while retaining the Zone terminal callback owner.
                     if !is_local_device(device_id) {
-                        let _ = current_device.cast(LocalDeviceMessage::SetZoneRef {
-                            session_id: SessionId::remote_proxy_ignored(),
+                        let _ = current_device.cast(LocalDeviceMessage::SetRemoteZoneRef {
                             zone_ref: state.myself.clone(),
                         });
                     }
@@ -438,49 +492,11 @@ impl Zone {
         refreshed_device_ids
     }
 
-    /// 确保所有设备列表中的设备都已激活（含重试）
+    /// Consume ready actors once per topology update. The next binding,
+    /// route-ready or user command retries missing devices. Sleeping here
+    /// would also stall renewal and cleanup for healthy outputs.
     pub(super) async fn ensure_active_devices(state: &mut ZoneState) -> Vec<DeviceId> {
-        let previously_active: std::collections::HashSet<_> = state.active_devices.keys().cloned().collect();
-        Self::activate_devices_once(state).await;
-
-        let missing_device_ids: Vec<_> = Self::unactivated_device_ids(state)
-            .into_iter()
-            .filter(|id| !state.pending_device_activations.contains_key(id))
-            .collect();
-        if !missing_device_ids.is_empty() {
-            let active_device_ids: Vec<_> = state.active_devices.keys().cloned().collect();
-            tracing::info!(
-                zone = %state.name,
-                ?missing_device_ids,
-                ?active_device_ids,
-                "部分设备激活失败，500ms 后重试"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            Self::activate_devices_once(state).await;
-
-            let remaining_device_ids = Self::unactivated_device_ids(state);
-            if !remaining_device_ids.is_empty() {
-                let active_device_ids: Vec<_> = state.active_devices.keys().cloned().collect();
-                tracing::warn!(
-                    zone = %state.name,
-                    ?remaining_device_ids,
-                    ?active_device_ids,
-                    "重试后仍有设备未激活"
-                );
-            }
-        }
-
-        state
-            .active_devices
-            .keys()
-            .filter(|device_id| !previously_active.contains(*device_id))
-            .cloned()
-            .collect()
-    }
-
-    /// 尝试激活所有未激活的设备（单次）
-    async fn activate_devices_once(state: &mut ZoneState) {
-        Self::take_ready_device_activations(state);
+        let mut activated = Self::take_ready_device_activations(state);
         if let Some(device_manager) = &state.device_manager {
             for device_id in state.device_ids.clone() {
                 if state.active_devices.contains_key(&device_id)
@@ -541,13 +557,13 @@ impl Zone {
                         // atomically with the subsequent load; the remote proxy keeps its existing
                         // DeviceSession and only records the Zone callback owner here.
                         if !is_local_device(&device_id) {
-                            let _ = device.cast(LocalDeviceMessage::SetZoneRef {
-                                session_id: SessionId::remote_proxy_ignored(),
+                            let _ = device.cast(LocalDeviceMessage::SetRemoteZoneRef {
                                 zone_ref: state.myself.clone(),
                             });
                         }
                         state.active_devices.insert(device_id.clone(), device);
                         tracing::info!(zone = %state.name, device_id, "已激活设备");
+                        activated.push(device_id);
                     }
                     Ok(None) => {
                         // 远端设备在 Zone 启动时可能尚未被 endpoint recovery Apply 注册
@@ -573,93 +589,7 @@ impl Zone {
                 }
             }
         }
-    }
-
-    // ==================== 远端设备恢复状态机（P1-1） ====================
-
-    /// 标记远端设备为离线
-    pub(crate) fn mark_remote_offline(state: &mut ZoneState, device_id: &DeviceId, generation: u64) {
-        let prev = state
-            .device_recovery_state
-            .insert(device_id.clone(), RemoteDeviceRecoveryState::Offline { generation });
-        tracing::info!(
-            zone = %state.name,
-            device_id,
-            generation,
-            prev = ?prev,
-            "远端设备标记为离线"
-        );
-    }
-
-    #[cfg(test)]
-    /// 标记远端设备正在恢复（递增 generation）
-    pub(crate) fn mark_remote_recovering(state: &mut ZoneState, device_id: &DeviceId) -> u64 {
-        let next_gen = state
-            .device_recovery_state
-            .get(device_id)
-            .map(|s| match s {
-                RemoteDeviceRecoveryState::Recovering { generation }
-                | RemoteDeviceRecoveryState::Offline { generation }
-                | RemoteDeviceRecoveryState::Failed { generation, .. } => generation + 1,
-                RemoteDeviceRecoveryState::Online => 1,
-            })
-            .unwrap_or(1);
-        let prev = state.device_recovery_state.insert(
-            device_id.clone(),
-            RemoteDeviceRecoveryState::Recovering { generation: next_gen },
-        );
-        tracing::info!(
-            zone = %state.name,
-            device_id,
-            generation = next_gen,
-            prev = ?prev,
-            "远端设备标记为恢复中"
-        );
-        next_gen
-    }
-
-    #[cfg(test)]
-    /// 标记远端设备恢复成功（在线）
-    pub(crate) fn mark_remote_online(state: &mut ZoneState, device_id: &DeviceId) {
-        let prev = state
-            .device_recovery_state
-            .insert(device_id.clone(), RemoteDeviceRecoveryState::Online);
-        tracing::info!(
-            zone = %state.name,
-            device_id,
-            prev = ?prev,
-            "远端设备标记为在线"
-        );
-    }
-
-    #[cfg(test)]
-    /// 标记远端设备恢复失败
-    pub(crate) fn mark_remote_failed(state: &mut ZoneState, device_id: &DeviceId, reason: String) {
-        let current_gen = state
-            .device_recovery_state
-            .get(device_id)
-            .map(|s| match s {
-                RemoteDeviceRecoveryState::Recovering { generation }
-                | RemoteDeviceRecoveryState::Offline { generation }
-                | RemoteDeviceRecoveryState::Failed { generation, .. } => *generation,
-                RemoteDeviceRecoveryState::Online => 0,
-            })
-            .unwrap_or(0);
-        let prev = state.device_recovery_state.insert(
-            device_id.clone(),
-            RemoteDeviceRecoveryState::Failed {
-                generation: current_gen,
-                reason: reason.clone(),
-            },
-        );
-        tracing::warn!(
-            zone = %state.name,
-            device_id,
-            generation = current_gen,
-            reason,
-            prev = ?prev,
-            "远端设备标记为恢复失败"
-        );
+        activated
     }
 }
 
@@ -670,61 +600,25 @@ impl ZoneState {
     }
 }
 
-#[cfg(test)]
-/// 校验恢复结果 fence：旧恢复结果不能覆盖新用户操作。
-///
-/// 返回 `true` 表示恢复结果仍然有效，可以应用；`false` 表示结果已过期，应丢弃。
-///
-/// 校验条件：
-/// 1. 设备仍在 `active_devices` 中
-/// 2. 设备恢复状态仍为 `Recovering` 且 generation 未变（未发起新恢复）
-/// 3. `control_authority_revision` 未变（无用户操作介入）
-pub(super) fn validate_recovery_fence(
-    state: &ZoneState,
-    device_id: &DeviceId,
-    captured_recovery_generation: u64,
-    captured_control_authority_revision: u64,
-) -> bool {
-    // 条件 1：设备仍在活动设备中
-    if !state.active_devices.contains_key(device_id) {
-        tracing::info!(
-            zone = %state.name,
-            device_id,
-            captured_generation = captured_recovery_generation,
-            "恢复结果 fence 失败：设备已不在 active_devices 中"
-        );
-        return false;
-    }
+/// Port numbers are contiguous from one, so only the highest new connection matters.
+fn new_port_requirement(previous: Option<&OutputChannelMap>, next: Option<&OutputChannelMap>) -> Option<u16> {
+    next?.iter().rev().find_map(|(port, sources)| {
+        let unchanged = previous
+            .and_then(|map| map.get(port))
+            .is_some_and(|old| sources.is_subset(old));
+        (!unchanged && !sources.is_empty()).then_some(port.get())
+    })
+}
 
-    // 条件 2：设备恢复状态仍为 Recovering 且 generation 未变
-    match state.device_recovery_state.get(device_id) {
-        Some(RemoteDeviceRecoveryState::Recovering { generation }) if *generation == captured_recovery_generation => {}
-        other => {
-            tracing::info!(
-                zone = %state.name,
-                device_id,
-                captured_generation = captured_recovery_generation,
-                current_state = ?other,
-                "恢复结果 fence 失败：设备恢复状态已变更"
-            );
-            return false;
-        }
-    }
-
-    // 条件 3：control_authority_revision 未变
-    let current_revision = Zone::current_control_authority_revision();
-    if current_revision != captured_control_authority_revision {
-        tracing::info!(
-            zone = %state.name,
-            device_id,
-            captured_revision = captured_control_authority_revision,
-            current_revision,
-            "恢复结果 fence 失败：control_authority_revision 已变更（用户操作介入）"
-        );
-        return false;
-    }
-
-    true
+#[test]
+fn zone_channels_can_disconnect_or_restore_auto_without_a_port_report() {
+    let saved: OutputChannelMap = serde_json::from_str(r#"{"1":["L","R"],"6":["FC"]}"#).unwrap();
+    let need = |edit: &str| new_port_requirement(Some(&saved), Some(&serde_json::from_str(edit).unwrap()));
+    assert_eq!(need(r#"{"1":["R"]}"#), None);
+    assert_eq!(need("{}"), None);
+    assert_eq!(new_port_requirement(Some(&saved), None), None);
+    assert_eq!(need(r#"{"1":["FC"],"6":["FC"]}"#), Some(1));
+    assert_eq!(need(r#"{"6":["FC","L"]}"#), Some(6));
 }
 
 /// 判断设备 ID 是否为本地设备（非远程代理）。

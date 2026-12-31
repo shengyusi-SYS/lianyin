@@ -1,0 +1,63 @@
+/* The details dialog provides the header, scroll viewport and action bar. */
+.zone-details-barrier > .zone-dialog .channel-editor .zone-dialog-body { padding-top:16px; padding-bottom:12px; padding-right:34px; }
+.channel-tabs { padding:0px 34px 0px 24px; flex-shrink:0; }
+.channel-tabs > .ly-tabs { gap:12px; padding:0px; }
+.channel-tabs .ly-tab { padding:10px 12px; gap:8px; font-weight:500; }
+.channel-panel, .channel-board { width:100%; min-width:0px; flex-shrink:0; }
+.channel-role { flex-direction:row; width:100%; flex-wrap:wrap; align-items:center; gap:12px; padding:16px 0px; }
+.channel-role:first-child { padding-top:2px; }
+.channel-role:last-child { padding-bottom:4px; }
+.channel-role:not(:first-child) { border-top:1px solid var(--ly-border); }
+.channel-device { min-width:0px; align-items:center; gap:12px; flex:1 1 150px; }
+.channel-device > .icon { width:20px; height:20px; color:var(--ly-muted); flex-shrink:0; }
+.channel-identity { min-width:0px; flex-direction:column; gap:3px; }
+.channel-device-name { font-weight:600; line-height:20px; font-size:14px; -bevy-line-break:word-or-character; }
+.channel-hint, .channel-heading { color:var(--ly-muted); font-size:13px; line-height:19px; -bevy-line-break:word-or-character; }
+.channel-panel > .channel-hint { margin-bottom:16px; }
+.channel-role .ly-segmented { width:254px; flex-shrink:0; padding:4px; gap:4px; }
+.channel-role .ly-segment { min-height:var(--ly-action-height); font-size:14px; }
+.channel-board { flex-direction:row; align-items:stretch; }
+.channel-bus, .channel-devices, .channel-group, .channel-ports { min-width:0px; flex-direction:column; gap:6px; }
+.channel-bus { width:31.2%; }
+.channel-gap { width:22%; }
+.channel-devices { width:46.8%; }
+.channel-wires { color:var(--ly-accent); }
+.channel-heading { padding-bottom:4px; font-weight:500; }
+.channel-bus > .channel-group, .channel-group:not(:nth-child(2)) { margin-top:4px; }
+.channel-stereo { min-height:var(--ly-action-height); align-items:center; padding:0px 3px; }
+.channel-board .button.channel-expand, .channel-board .button.channel-port {
+    width:100%; min-width:0px; height:auto; min-height:var(--ly-action-height); border-width:0px;
+    gap:6px; align-items:center; color:var(--ly-ink); overflow:visible;
+}
+.channel-board .button.channel-expand { justify-content:space-between; padding:6px 3px; }
+.channel-expand-name { min-width:0px; flex:1 1 0px; font-weight:600; font-size:13px; line-height:18px; -bevy-line-break:word-or-character; }
+.channel-expand .button-icon { width:14px; height:14px; }
+.channel-board .button.channel-port { justify-content:flex-start; padding:6px 14px; border-radius:8px; background-color:var(--ly-paper); }
+.channel-board .button.channel-port:hover { background-color:rgb(from var(--ly-ink) r g b / 10%); }
+.channel-board .button.channel-port.connected { background-color:rgb(from var(--ly-accent) r g b / 11%); }
+.channel-board .button.channel-port.picked { background-color:var(--ly-accent); color:var(--ly-on-accent); }
+.channel-port .channel-dot { position:absolute; width:8px; height:8px; border-radius:4px; background-color:var(--ly-muted); }
+.channel-port.connected .channel-dot, .channel-port.picked .channel-dot { background-color:var(--ly-accent); }
+.channel-source .channel-dot { right:-4px; }
+.channel-input .channel-dot { left:-4px; }
+.channel-number { min-width:14px; font-size:12px; font-weight:600; flex-shrink:0; }
+.channel-label { min-width:0px; flex:1 1 0px; font-size:14px; line-height:18px; -bevy-line-break:word-or-character; }
+.channel-input .channel-label { font-size:13px; }
+.channel-port.unwired:not(.picked) .channel-label { color:var(--ly-muted); font-weight:400; }
+.channel-check { width:14px; height:14px; display:none; flex-shrink:0; }
+.channel-port.connected .channel-check { display:flex; }
+
+@media (max-width:767px) {
+  .channel-tabs { padding:0px 28px 0px 18px; }
+  .zone-details-barrier > .zone-dialog .channel-editor .zone-dialog-body { padding-top:10px; padding-right:28px; }
+  .channel-role .ly-segmented, .channel-role .channel-device { width:100%; flex-basis:100%; }
+  .channel-panel > .channel-hint { margin-bottom:8px; }
+  .channel-bus, .channel-devices, .channel-group, .channel-ports { gap:3px; }
+  .channel-heading { padding-bottom:0px; }
+  .channel-bus { width:33.6%; }
+  .channel-gap { width:16%; }
+  .channel-devices { width:50.4%; }
+  .channel-board .button.channel-port { padding:6px 10px; gap:4px; }
+  .channel-number { min-width:12px; }
+  .channel-group:not(:nth-child(2)) { margin-top:0px; }
+}

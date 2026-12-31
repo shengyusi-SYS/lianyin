@@ -121,14 +121,12 @@ pub(crate) fn build_control_bar(icons: &crate::plugin::svg_icon::SvgIconsArc, i1
 
     let play_btn = compact_play_button(icons.pause_filled(), icons.play_filled(), icons.playback_loading_ring());
     let zone_btn = (
-        ds::icon_button_root(i18n.t("zone-title"), ButtonKind::Ghost),
+        ds::icon_button_bundle(i18n.t("zone-title"), icons.playback_zone(), ButtonKind::Ghost),
         Name::new("ordinary-zone"),
         OrdinaryZoneAnchor::Desktop,
-        Node::default(),
         observe(|event: On<TapActivate>, mut commands: Commands| {
             request_zone_panel(event.entity, &mut commands);
         }),
-        children![ds::button_icon(icons.playback_zone())],
     );
     let (button, hovered, tab, _, accessibility) = ui_widget::design_system::icon_button_root(
         i18n.t("player-expand"),

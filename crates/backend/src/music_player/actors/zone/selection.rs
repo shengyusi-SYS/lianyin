@@ -573,13 +573,13 @@ impl Zone {
             }));
         let retain_user_pause = !request.activate && state.pause_reason == Some(PauseReason::User);
         Self::cancel_selected_track_request(state);
-
+        state.zone_audio_hub.cancel_source_continuation();
         Self::cancel_source_preparation(state);
 
         Self::cancel_precise_member_admissions(state);
         Self::replace_playback_admission_successor(state, None);
         Self::discard_ready_precise_operation(state);
-        state.pending_output_route_play = None;
+        state.output_routes.cancel_play();
         Self::invalidate_supply_preparation_after_selection(state);
         if !preserve {
             Self::stop_position_clock(state);
@@ -784,6 +784,7 @@ impl Zone {
             return;
         }
         snapshot.music_id = selected.request.music_id.clone();
+        snapshot.source_format = None;
         snapshot.track_selection = selected
             .request
             .music

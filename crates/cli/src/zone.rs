@@ -5,7 +5,7 @@ use lianyin_share::{
     structs::{
         audio_input::ZoneLatencyLimit,
         permission::Permissions,
-        player_state::{ZoneSourcePreference, ZoneTransportPreference},
+        player_state::{ZoneChannelChanges, ZoneSourcePreference, ZoneTransportPreference},
         zone_control::{ZoneCapabilities, ZoneTarget},
     },
 };
@@ -142,6 +142,13 @@ pub(super) enum ZoneSubcommand {
         zone: String,
         #[arg(value_enum)]
         preference: SourceArg,
+    },
+    /// Map region channels to speaker inputs on this host.
+    SetChannels {
+        zone: String,
+        /// Output IDs to numbered inputs, e.g. '{"desk":{"1":["L"],"2":["L"]}}'. Use null for automatic.
+        #[arg(value_name = "JSON", value_parser = parse_channel_changes)]
+        changes: ZoneChannelChanges,
     },
     /// Choose how the region receives its audio.
     SetTransport {
@@ -367,6 +374,7 @@ impl ZoneArgs {
                     SourceArg::QualityFirst => ZoneSourcePreference::QualityFirst,
                 },
             },
+            ZoneSubcommand::SetChannels { zone, changes } => ZoneCommand::SetChannels { zone, changes },
             ZoneSubcommand::SetTransport { zone, preference } => ZoneCommand::SetTransport {
                 zone,
                 preference: match preference {
@@ -386,6 +394,10 @@ impl ZoneArgs {
             },
         })
     }
+}
+
+fn parse_channel_changes(value: &str) -> Result<ZoneChannelChanges, serde_json::Error> {
+    serde_json::from_str(value)
 }
 
 fn required_output(id: Option<String>, locale: Locale) -> Result<String, CliError> {

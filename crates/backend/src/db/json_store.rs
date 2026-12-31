@@ -47,10 +47,12 @@ use crate::music_player::types::{
 
 fn retain_zone_output_metadata(zone: &mut ZoneConfig) -> bool {
     let members = zone.member_device_ids();
-    let previous = zone.output_device_names.len() + zone.output_levels.len();
+    let count = |z: &ZoneConfig| z.output_device_names.len() + z.output_levels.len() + z.output_channels.len();
+    let previous = count(zone);
     zone.output_device_names.retain(|id, _| members.contains(id));
     zone.output_levels.retain(|id, _| members.contains(id));
-    previous != zone.output_device_names.len() + zone.output_levels.len()
+    zone.output_channels.retain(|id, _| members.contains(id));
+    previous != count(zone)
 }
 
 pub(crate) mod audio_sources;
@@ -1472,8 +1474,7 @@ impl JsonStore {
             .context("zone not found after exact remote relation match")?;
         zone.remote_device_relations
             .retain(|relation| relation != expected_relation);
-        zone.output_device_names.remove(stable_device_id);
-        zone.output_levels.remove(stable_device_id);
+        zone.remove_output_metadata(stable_device_id);
         zone.device_ids.retain(|device_id| {
             if device_id != &expected_relation.stable_device_id {
                 return true;
@@ -1546,7 +1547,7 @@ impl JsonStore {
         &self,
         zone_id: &ZoneId,
         expected_revision: u64,
-        preference: lianyin_share::structs::player_state::ZonePreference,
+        preference: &lianyin_share::structs::player_state::ZonePreference,
     ) -> Result<bool> {
         let _guard = self.write_lock.lock().map_err(|e| anyhow::anyhow!("Lock error: {e}"))?;
         let authority = self
@@ -1562,8 +1563,19 @@ impl JsonStore {
             .context("zone does not exist")?;
         use lianyin_share::structs::player_state::ZonePreference;
         match preference {
-            ZonePreference::Transport(value) if zone.transport_preference != value => zone.transport_preference = value,
-            ZonePreference::Source(value) if zone.source_preference != value => zone.source_preference = value,
+            ZonePreference::Transport(value) if zone.transport_preference != *value => {
+                zone.transport_preference = *value
+            }
+            ZonePreference::Source(value) if zone.source_preference != *value => zone.source_preference = *value,
+            ZonePreference::Channels(changes) => {
+                let members = zone.member_device_ids();
+                if changes.keys().any(|id| !members.contains(id)) {
+                    return Ok(false);
+                }
+                if !lianyin_share::structs::player_state::apply_channel_changes(&mut zone.output_channels, changes) {
+                    return Ok(true);
+                }
+            }
             _ => return Ok(true),
         }
         self.save_inner("zones.json", &zones)?;
@@ -1581,6 +1593,7 @@ impl JsonStore {
                 config.collaboration = std::mem::take(&mut existing.collaboration);
                 config.output_device_names = std::mem::take(&mut existing.output_device_names);
                 config.output_levels = std::mem::take(&mut existing.output_levels);
+                config.output_channels = std::mem::take(&mut existing.output_channels);
                 retain_zone_output_metadata(&mut config);
                 *existing = config;
             } else {
@@ -3219,6 +3232,7 @@ mod relationship_outbox_tests {
     fn zone_config(id: &str, device_ids: Vec<String>) -> ZoneConfig {
         ZoneConfig {
             output_levels: Default::default(),
+            output_channels: Default::default(),
             output_device_names: Default::default(),
             id: id.into(),
             name: id.into(),
@@ -3446,6 +3460,42 @@ mod relationship_outbox_tests {
             store.refresh_zone_output_names(Some(provider), &[(remote_id.clone(), "Living room".into())])?,
             vec!["zone-a"]
         );
+        use lianyin_share::structs::player_state::ZonePreference;
+        let zone = "zone-a".to_owned();
+        let mut authority = CommittedAuthorityBundle::default();
+        authority.snapshot.control_authority_revision = 7;
+        store.save_committed_authority_bundle(&authority)?;
+        let map: lianyin_share::structs::audio_format::OutputChannelMap =
+            serde_json::from_str(r#"{"1":["L"],"2":["L"]}"#)?;
+        let wiring = ZonePreference::Channels(
+            [
+                ("local".into(), Some(map.clone())),
+                (remote_id.clone(), Some(Default::default())),
+            ]
+            .into(),
+        );
+        assert!(store.set_zone_preference(&zone, 7, &wiring)?);
+        // A stale output invalidates the whole edit. A failed write likewise
+        // leaves both assignments intact. Unchanged wiring requires no write.
+        assert!(!store.set_zone_preference(
+            &zone,
+            7,
+            &ZonePreference::Channels([("local".into(), None), ("removed".into(), None)].into(),)
+        )?);
+        let blocked = temp.path().join("zones.json.tmp");
+        std::fs::create_dir(&blocked)?;
+        assert!(store.set_zone_preference(&zone, 7, &wiring)?);
+        assert!(
+            store
+                .set_zone_preference(
+                    &zone,
+                    7,
+                    &ZonePreference::Channels([("local".into(), None), (remote_id.clone(), None)].into(),)
+                )
+                .is_err()
+        );
+        std::fs::remove_dir(blocked)?;
+
         store.set_zone_output_level(&"zone-a".into(), "local", 60)?;
         store.set_zone_output_level(&"zone-a".into(), &remote_id, 75)?;
         store.refresh_zone_output_names(None, &[("local".into(), "Renamed desk".into())])?;
@@ -3458,6 +3508,8 @@ mod relationship_outbox_tests {
             persisted.output_device_names.get("local").map(String::as_str),
             Some("Renamed desk")
         );
+        assert_eq!(persisted.output_channels["local"], map);
+        assert!(persisted.output_channels[&remote_id].is_empty());
         assert_eq!(persisted.output_levels.get("local"), Some(&60));
         assert_eq!(persisted.output_levels.get(&remote_id), Some(&75));
         assert_eq!(
@@ -3477,10 +3529,15 @@ mod relationship_outbox_tests {
                 .output_device_names
                 .contains_key(&remote_id)
         );
+        assert_eq!(
+            reopened.get_zone_config(&zone)?.unwrap().output_channels,
+            [("local".to_owned(), map)].into()
+        );
         reopened.save_zone_runtime_config(zone_config("zone-a", vec![]))?;
         let after_removal = reopened.get_zone_config(&"zone-a".into())?.unwrap();
         assert!(after_removal.output_device_names.is_empty());
         assert!(after_removal.output_levels.is_empty());
+        assert!(after_removal.output_channels.is_empty());
         Ok(())
     }
 
@@ -3616,6 +3673,7 @@ mod tests {
     fn authority_test_zone_config(zone_id: &str) -> ZoneConfig {
         ZoneConfig {
             output_levels: Default::default(),
+            output_channels: Default::default(),
             output_device_names: Default::default(),
             id: zone_id.to_string(),
             name: zone_id.to_string(),
@@ -3774,6 +3832,7 @@ mod tests {
         let store = JsonStore::new(config_dir.clone())?;
         let config = ZoneConfig {
             output_levels: Default::default(),
+            output_channels: Default::default(),
             output_device_names: Default::default(),
             id: "zone-a".to_string(),
             name: "Zone A".to_string(),
@@ -3860,12 +3919,12 @@ mod tests {
         store.save_committed_authority_bundle(&authority)?;
         use lianyin_share::structs::player_state::{ZonePreference, ZoneSourcePreference};
         assert_eq!(stale_runtime.source_preference, ZoneSourcePreference::HostLocalFirst);
-        assert!(store.set_zone_preference(&zone, 7, ZonePreference::Source(ZoneSourcePreference::QualityFirst))?);
-        assert!(store.set_zone_preference(&zone, 7, ZonePreference::Transport(ZoneTransportPreference::Opus))?);
+        assert!(store.set_zone_preference(&zone, 7, &ZonePreference::Source(ZoneSourcePreference::QualityFirst))?);
+        assert!(store.set_zone_preference(&zone, 7, &ZonePreference::Transport(ZoneTransportPreference::Opus))?);
         assert!(!store.set_zone_preference(
             &zone,
             6,
-            lianyin_share::structs::player_state::ZonePreference::Transport(ZoneTransportPreference::Pcm)
+            &lianyin_share::structs::player_state::ZonePreference::Transport(ZoneTransportPreference::Pcm)
         )?);
         store.save_zone_runtime_config(stale_runtime)?;
         let reopened = JsonStore::new(dir.path().to_owned())?;

@@ -49,6 +49,19 @@ pub(super) fn render(lines: &mut Vec<String>, data: &Value, command: &CliCommand
                     if let Some(level) = details.output_levels.get(device) {
                         line.push_str(&format!(" {level}%"));
                     }
+                    if let Some(wiring) = details.output_channels.get(device) {
+                        if wiring.is_empty() {
+                            line.push_str(ctx.locale.text(" · Silent", " · 静音"));
+                        }
+                        for (port, sources) in wiring {
+                            let labels = sources
+                                .iter()
+                                .map(|source| source.code())
+                                .collect::<Vec<_>>()
+                                .join(" + ");
+                            line.push_str(&format!(" · {port} ← {labels}"));
+                        }
+                    }
                     if ctx.details && name != device {
                         line.push_str(&format!(" ({device})"));
                     }

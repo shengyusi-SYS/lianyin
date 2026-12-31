@@ -55,10 +55,16 @@
 .home-welcome { width: 100%; gap: 16px; align-items: center; flex-direction: column; }
 .home-welcome-title { font-size: 22px; font-weight: 600; color: var(--ly-ink); }
 .home-welcome-buttons { width: 100%; gap: 8px; flex-wrap: wrap; justify-content: center; }
+/* Extend the hover surface into the gutter while keeping titles aligned with their content. */
+.ly-ordinary .button.ordinary-home-shortcut-toggle,
 .ly-ordinary .home-section-heading .button {
-  padding: 0px 4px; min-height: 36px; height: auto; column-gap: 6px; flex-shrink: 0;
+  height: auto; padding: 0px 8px;
 }
-.ly-ordinary .home-section-heading .button:first-child { padding-left: 0px; }
+.ly-ordinary .button.ordinary-home-shortcut-toggle {
+  margin: 0px -8px; min-height: 44px; border-width: 0px; justify-content: space-between;
+}
+.ly-ordinary .home-section-heading .button { min-height: 36px; }
+.ly-ordinary .home-section-heading .button:first-child { margin-left: -8px; }
 .ly-ordinary .home-section-heading .button-label { font-size: 13px; color: var(--ly-muted); }
 .home-section-heading .button-icon { width: 16px; height: 16px; color: var(--ly-muted); }
 .ordinary-home-collections { row-gap: 20px; column-gap: 24px; flex-direction: row; }

@@ -57,12 +57,15 @@ pub(crate) struct RetryCatalogWindow {
 #[derive(Component)]
 pub(crate) struct CatalogEmptyState;
 
-/// A flex viewport kept mounted even when its result set is empty.
+/// Result controls and viewports stay mounted while the empty state is visible.
 #[derive(Component)]
 pub(crate) struct CatalogResults;
 
 #[derive(Component)]
-pub(crate) struct CatalogCountText;
+pub(crate) struct CatalogCountText {
+    pub key: &'static str,
+    pub value: usize,
+}
 
 pub(crate) fn descendants(world: &mut World, root: Entity) -> Vec<Entity> {
     world
@@ -72,22 +75,24 @@ pub(crate) fn descendants(world: &mut World, root: Entity) -> Vec<Entity> {
         .collect()
 }
 
-pub(crate) fn card_grid(world: &mut World, page: Entity) -> Option<Entity> {
-    descendants(world, page).into_iter().find(|&entity| {
-        world
-            .get::<crate::ui::widget::pooled_card_grid::PooledCardGrid>(entity)
-            .is_some()
-    })
+/// Visit the page layout, including each viewport but not its virtual rows.
+/// Refreshes can reuse this slice for the list, summary, notices and empty state.
+pub(crate) fn layout_nodes(world: &mut World, root: Entity) -> Vec<Entity> {
+    world
+        .query_filtered::<&Children, Without<ui_widget::PooledList>>()
+        .query(world)
+        .iter_descendants::<Children>(root)
+        .collect()
 }
 
 pub(crate) fn has_results(world: &mut World, root: Entity) -> bool {
-    descendants(world, root)
+    layout_nodes(world, root)
         .into_iter()
         .any(|entity| world.get::<CatalogResults>(entity).is_some())
 }
 
-pub(crate) fn show_empty_state(world: &mut World, root: Entity, empty: bool) {
-    for entity in descendants(world, root) {
+pub(crate) fn show_empty_state(world: &mut World, parts: &[Entity], empty: bool) {
+    for &entity in parts {
         let show = if world.get::<CatalogEmptyState>(entity).is_some() {
             empty
         } else if world.get::<CatalogResults>(entity).is_some() {
@@ -95,12 +100,8 @@ pub(crate) fn show_empty_state(world: &mut World, root: Entity, empty: bool) {
         } else {
             continue;
         };
-        let display = if show { Display::Flex } else { Display::None };
-        if let Some(mut node) = world.get_mut::<Node>(entity)
-            && node.display != display
-        {
-            node.display = display;
-        }
+        let parent = world.get::<ChildOf>(entity).map_or(entity, ChildOf::parent);
+        ui_widget::focus::set_flex(world, entity, show, parent);
     }
 }
 
@@ -181,7 +182,7 @@ pub(crate) fn show_initial_loading(world: &mut World, entity: Entity) {
 }
 
 fn clear_detail_error(world: &mut World, entity: Entity) {
-    for child in descendants(world, entity) {
+    for child in layout_nodes(world, entity) {
         if world.get::<CatalogDetailError>(child).is_some() {
             world.despawn(child);
         }
@@ -365,7 +366,9 @@ impl Plugin for CatalogRefreshPlugin {
             .add_message::<bevy::window::RequestRedraw>()
             .add_systems(
                 PostUpdate,
-                scroll::restore_catalog_scroll.after(bevy::ui::UiSystems::Layout),
+                scroll::restore_catalog_scroll
+                    .after(bevy::ui::UiSystems::Layout)
+                    .after(crate::ui::widget::pooled_card_grid::sync_grid_layout),
             )
             .add_observer(invalidate_catalog_view)
             .add_observer(
@@ -396,8 +399,8 @@ impl Plugin for CatalogRefreshPlugin {
 mod tests;
 
 /// Navigation resets mounted scroll owners; background refresh does not call this.
-pub(crate) fn reset_scroll(world: &mut World, root: Entity) {
-    for child in descendants(world, root) {
+pub(crate) fn reset_scroll(world: &mut World, parts: &[Entity]) {
+    for &child in parts {
         reset_scroll_viewport(world, child);
     }
 }
@@ -487,8 +490,12 @@ fn dispatch_catalog_append(
     parents: Query<&ChildOf>,
     errors: Query<Entity, With<CatalogDetailError>>,
     related: Query<(Entity, &ScrollPosition, &ComputedNode, &Node), With<RelatedCatalogResults>>,
-    music: Query<(Entity, &ui_widget::PooledListState)>,
-    cards: Query<(Entity, &crate::ui::widget::pooled_card_grid::PooledCardGridState)>,
+    lists: Query<(
+        Entity,
+        &ui_widget::PooledListState,
+        Option<&crate::ui::widget::pooled_card_grid::PooledCardGrid>,
+        Has<scroll::CatalogScrollOwner>,
+    )>,
     mut commands: Commands,
 ) {
     let Some(page) = router.as_deref().and_then(|router| router.current()?.instance()) else {
@@ -524,16 +531,11 @@ fn dispatch_catalog_append(
         return;
     }
     let Some(browse) = browse else { return };
-    let visible_end = music
+    // 外层音乐库中的文件夹与曲目共用滚动位置，只有目录自身的卡片负责分页。
+    let visible_end = lists
         .iter()
-        .find(|(entity, _)| belongs(*entity))
-        .map(|(_, state)| state.visible_range.end)
-        .or_else(|| {
-            cards
-                .iter()
-                .find(|(entity, _)| belongs(*entity))
-                .map(|(_, state)| state.visible_range.end)
-        })
+        .find(|(entity, _, grid, owns_scroll)| (grid.is_none() || *owns_scroll) && belongs(*entity))
+        .map(|(_, rows, grid, _)| grid.map_or(rows.visible_range.end, |grid| grid.visible_cards(rows).end))
         .unwrap_or(0);
     if visible_end > 0 && visible_end.saturating_add(20) >= browse.loaded {
         commands.trigger(AppendCatalog { entity: page });

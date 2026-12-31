@@ -23,10 +23,9 @@ use crate::{
     i18n::I18n,
     plugin::{AsyncTask, svg_icon::ResSvgIcons},
     ui::{
-        layout::OrdinarySkinScope,
         popup::PopupLayer,
         source_label::SourceLabel,
-        ui_event::{ConfirmDeleteLibrary, OpenDeleteLibraryDialog, OpenLocalLibraryActionsDialog},
+        ui_event::{ConfirmDeleteLibrary, OpenDeleteLibraryDialog},
         uses::scan_count::{RootStatKind, use_root_stat_value},
         widget::catalog_cover::{CatalogCover, CatalogCoverFallback},
     },
@@ -104,13 +103,8 @@ pub(super) fn sync_visibility(
     }
 }
 
-pub(crate) fn local(commands: &mut Commands, event: &OpenLocalLibraryActionsDialog) {
-    open(
-        commands,
-        event.opener,
-        event.library_name.clone(),
-        Location::Local(event.library_id.clone()),
-    );
+pub(crate) fn local(commands: &mut Commands, opener: Entity, id: String, title: String) {
+    open(commands, opener, title, Location::Local(id));
 }
 
 pub(super) fn remote(
@@ -142,37 +136,26 @@ fn open(commands: &mut Commands, opener: Entity, title: String, location: Locati
         let icons = world.resource::<ResSvgIcons>().icons.clone();
         let close_label = world.resource::<I18n>().t("close");
         let close_icon = icons.x();
-        let root = match world.spawn_scene(ds::modal(
-            "catalog-library".into(),
+        let Some(ds::MountedDialog {
+            root,
+            panel,
+            slots: shell,
+        }) = crate::ui::popup::mount_standard_dialog(
+            world,
+            layer,
             opener,
-            bsn_list! { @ds::dialog_shell((), (), ()) },
-        )) {
-            Ok(root) => root.id(),
-            Err(error) => {
-                tracing::error!(?error, "could not mount library details");
-                return;
-            }
+            "catalog-library",
+            title.clone(),
+            "ordinary-library-info",
+            (),
+        )
+        else {
+            return;
         };
-        let panel = world.get::<ds::ModalParts>(root).expect("modal panel").dialog;
-        let shell = world
-            .get::<Children>(panel)
-            .and_then(|children| children.iter().find_map(|child| world.get::<ds::DialogShell>(child)))
-            .cloned()
-            .expect("library dialog shell");
-        world
-            .entity_mut(panel)
-            .insert(ClassList::new("dialog ly-standard-dialog ordinary-library-info"));
-        world
-            .entity_mut(shell.header)
-            .insert(ClassList::new("ly-dialog-header ly-standard-dialog-header"));
-        world.entity_mut(shell.body).insert((
-            Name::new("catalog_library_body"),
-            ClassList::new("ly-dialog-body ly-standard-dialog-body ordinary-library-info-body"),
-        ));
-        world.entity_mut(shell.footer).insert((
-            Name::new("catalog_library_footer"),
-            ClassList::new("ly-dialog-footer ly-standard-dialog-footer ordinary-library-info-footer"),
-        ));
+        crate::ui::popup::dialog_slot(world, shell.body, "ordinary-library-info-body")
+            .insert(Name::new("catalog_library_body"));
+        crate::ui::popup::dialog_slot(world, shell.footer, "ordinary-library-info-footer")
+            .insert(Name::new("catalog_library_footer"));
 
         let cover = world
             .spawn((
@@ -208,9 +191,7 @@ fn open(commands: &mut Commands, opener: Entity, title: String, location: Locati
         world.spawn((
             ChildOf(shell.header),
             Name::new("catalog_library_close"),
-            ds::icon_button_root(close_label, ButtonKind::Ghost),
-            Node::default(),
-            children![ds::button_icon(close_icon)],
+            ds::icon_button_bundle(close_label, close_icon, ButtonKind::Ghost),
             observe(|event: On<Activate>, mut commands: Commands| {
                 commands.trigger(RequestClose { source: event.entity });
             }),
@@ -228,13 +209,9 @@ fn open(commands: &mut Commands, opener: Entity, title: String, location: Locati
             Location::Remote { endpoint, meta, .. } => (meta.cover_hash.clone(), Some(endpoint.clone())),
         };
         set_header(world, parts, title, String::new(), None, hash, endpoint);
-        world.entity_mut(root).insert((
-            ChildOf(layer),
-            OrdinarySkinScope,
-            ClassList::new("barrier ly-standard-dialog-overlay"),
-            LibraryWindow { location, parts },
-            ReadLibraryWindow,
-        ));
+        world
+            .entity_mut(root)
+            .insert((LibraryWindow { location, parts }, ReadLibraryWindow));
     });
 }
 
@@ -497,15 +474,7 @@ fn caption(value: String) -> impl Bundle {
 fn fact_grid() -> impl Bundle {
     (
         Name::new("catalog_library_facts"),
-        Node {
-            display: Display::Grid,
-            grid_template_columns: RepeatedGridTrack::minmax(
-                2,
-                MinTrackSizingFunction::Px(0.0),
-                MaxTrackSizingFunction::Fraction(1.0),
-            ),
-            ..default()
-        },
+        Node::default(),
         ClassList::new("ordinary-library-facts"),
     )
 }
@@ -671,12 +640,13 @@ fn render(world: &mut World, root: Entity, parts: LibraryParts, library: Library
                         }
                     });
             }
-            parent.spawn(settings_controls::controls(
+            settings_controls::mount(
+                parent,
                 &library,
                 &i18n,
                 super::controls::library_auto_update_control(&library, &i18n),
                 chevron,
-            ));
+            );
         }
         if let Some(external) = external.filter(|_| root_library) {
             let library_id = id.clone();

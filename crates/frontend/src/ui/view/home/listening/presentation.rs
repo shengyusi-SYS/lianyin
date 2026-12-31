@@ -206,9 +206,7 @@ pub(super) fn ready_content(
     args.set("count", total as i64);
     let play = first.filter(|_| allowed).map(|music| {
         (
-            ds::icon_button_root(i18n.t("home-play"), ButtonKind::Primary),
-            Node::default(),
-            children![ds::button_icon(icons.play_filled())],
+            ds::icon_button_bundle(i18n.t("home-play"), icons.play_filled(), ButtonKind::Primary),
             observe(
                 move |_: On<TapActivate>, mut commands: Commands, cache: Option<Res<PlayerStateCache>>| {
                     crate::ui::view::music::play_personal_tracks(&mut commands, cache.as_deref(), &music);

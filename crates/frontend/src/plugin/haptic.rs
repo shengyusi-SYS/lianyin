@@ -35,7 +35,7 @@ mod android_impl {
     }
 }
 
-/// 触发既有移动端切歌手势的轻触反馈。
+/// 移动端切歌和底栏切页共用系统轻触反馈。
 pub fn trigger_haptic_click() {
     #[cfg(target_os = "android")]
     android_impl::trigger_click();

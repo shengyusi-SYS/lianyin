@@ -1,6 +1,7 @@
 //! 艺术家详情页面
 
 use super::catalog_detail::{self, Page, Presentation, play_first};
+use super::catalog_header;
 use crate::plugin::svg_icon::ResSvgIcons;
 use crate::router_setup::*;
 use crate::ui::catalog_refresh::{self, CatalogResults};
@@ -14,7 +15,6 @@ use bevy::{
     prelude::*,
 };
 use lianyin_share::structs::query::AlbumInfo;
-use ui_widget::design_system::{self as ds, ButtonKind};
 use ui_widget::{PooledListBundle, ThemeTextColor, tokens};
 
 pub fn build(world: &mut World, parent: Entity, params: &PageArgs) -> Entity {
@@ -126,7 +126,7 @@ pub(super) fn render(cq: &mut CommandQueue, presentation: Presentation, detail: 
             })
             .collect::<Vec<_>>();
         if related_only {
-            let children = catalog_refresh::descendants(world, container_id);
+            let children = catalog_refresh::layout_nodes(world, container_id);
             let find = |part| {
                 children
                     .iter()
@@ -143,16 +143,13 @@ pub(super) fn render(cq: &mut CommandQueue, presentation: Presentation, detail: 
             });
             return;
         }
-        let mut data_source = MusicListDataSource::from_metas(tracks);
-        data_source.layout_loaded_only = true;
-        data_source.total_count = total_count;
-        data_source.fully_loaded = !has_more;
+        let data_source = MusicListDataSource::from_catalog(tracks, total_count, has_more);
         world.entity_mut(container_id).insert(catalog_refresh::CatalogBrowse {
             loaded: data_source.len(),
             has_more,
         });
         if !initial {
-            let children = catalog_refresh::descendants(world, container_id);
+            let children = catalog_refresh::layout_nodes(world, container_id);
             let find = |part| {
                 children
                     .iter()
@@ -210,50 +207,19 @@ pub(super) fn render(cq: &mut CommandQueue, presentation: Presentation, detail: 
             ));
             let scroll_entity = scroll_content.id();
             scroll_content.with_children(|spawner| {
-                spawner.spawn((
-                    Name::new("artist_detail_toolbar"),
-                    Node {
-                        padding: UiRect::new(Val::ZERO, Val::ZERO, Val::Px(4.0), Val::Px(8.0)),
-                        flex_shrink: 0.0,
-                        ..default()
-                    },
-                    children![super::music::catalog_back(&i18n, &icons_c)],
-                ));
-                spawner.spawn((
-                    Name::new("artist_detail_header"),
-                    Node::default(),
-                    bevy_flair::prelude::ClassList::new("ordinary-catalog-hero"),
+                spawner.spawn(catalog_header::build(
+                    catalog_header::back(&i18n, &icons_c),
+                    (
+                        ArtistDetailPart::Cover,
+                        catalog_header::cover(cover_hash, cover_endpoint, BorderRadius::MAX, icons_c.user_round()),
+                    ),
                     children![
-                        (
-                            ArtistDetailPart::Cover,
-                            catalog_detail::hero_cover(
-                                cover_hash,
-                                cover_endpoint,
-                                BorderRadius::MAX,
-                                icons_c.user_round()
-                            ),
-                        ),
-                        (
-                            Node::default(),
-                            bevy_flair::prelude::ClassList::new("ordinary-catalog-hero-copy"),
-                            children![
-                                super::music::catalog_hero_title(display_artist_name.clone()),
-                                stats,
-                                (
-                                    super::music::CatalogPlayAll(container_id),
-                                    ds::button_root(ButtonKind::Primary),
-                                    Node {
-                                        margin: UiRect::top(Val::Px(4.0)),
-                                        ..default()
-                                    },
-                                    children![
-                                        ds::button_icon(icons_c.play_filled()),
-                                        ds::button_label(i18n.t("artist-detail-play-current"))
-                                    ],
-                                    bevy::ui_widgets::observe(play_first(container_id, source)),
-                                ),
-                            ],
-                        ),
+                        catalog_header::title(display_artist_name.clone()),
+                        stats,
+                        catalog_header::actions(children![(
+                            catalog_header::play(container_id, i18n.t("resources-play"), icons_c.play_filled()),
+                            bevy::ui_widgets::observe(play_first(container_id, source)),
+                        )]),
                     ],
                 ));
                 spawner.spawn((

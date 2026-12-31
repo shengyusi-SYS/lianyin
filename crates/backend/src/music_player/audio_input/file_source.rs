@@ -28,8 +28,8 @@ pub(super) struct OpenedMedia {
     pub(super) scope: Scope,
 }
 
-pub(super) struct FileSource {
-    pub(super) source: LoadSource,
+pub(crate) struct FileSource {
+    pub(crate) source: LoadSource,
     pub(super) range: Option<(RangeTarget, ResourceReadConstraint, u64)>,
     pub(super) scope: Scope,
 }
@@ -57,7 +57,7 @@ impl FileSource {
         })
     }
 
-    pub(super) async fn resolve(
+    pub(crate) async fn resolve(
         mut source: LoadSource,
         lifetime: &CancellationToken,
     ) -> Result<Self, AudioSourceError> {
@@ -94,6 +94,7 @@ impl FileSource {
                 target,
                 resource,
                 file_size,
+                format_hint,
                 acquisition,
                 ..
             } => {
@@ -119,6 +120,9 @@ impl FileSource {
                         _ = lifetime.cancelled() => return Err(AudioSourceError::Join),
                         result = head => result.map_err(AudioSourceError::RemoteHead)?,
                     };
+                    if let Some(hint) = observed.signature.and_then(super::direct::signature_hint) {
+                        *format_hint = Some(hint.to_owned());
+                    }
                     *resource = observed.resource;
                     *file_size = Some(observed.file_size);
                     observed.file_size
@@ -257,6 +261,12 @@ pub(super) fn open_local_media(source: &LoadSource) -> Result<Option<File>, Audi
                     .unwrap_or_else(|| io_failure(io::ErrorKind::Other, Stage::Preparation, Scope::LocalFileOpen)),
             )
         })
+}
+
+/// Symphonia uses EOF to signal both a short header and normal end of stream.
+/// A failed Range read can carry a typed failure even with this I/O kind.
+pub(super) fn is_plain_eof(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::UnexpectedEof && !error.get_ref().is_some_and(|inner| inner.is::<Failure>())
 }
 
 pub(super) fn read_failure(error: &io::Error, stage: Stage, scope: Scope) -> Failure {

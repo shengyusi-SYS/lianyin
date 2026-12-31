@@ -68,6 +68,7 @@ impl ScanReceipt {
             && let Some(mut value) = world.get_mut::<TextInputValue>(self.input)
         {
             value.0 = text;
+            ui_widget::set_field_error(world, self.input, None);
             world.trigger(Activate { entity: self.submit });
         }
         if let Some(key) = feedback {

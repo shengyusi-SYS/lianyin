@@ -20,7 +20,7 @@ pub(super) fn sync_remote_cover(
         .map_or(crate::playback_media::PlaybackMediaSource::Unavailable, |snapshot| {
             crate::playback_media::PlaybackMediaSource::from_shared_snapshot(snapshot)
         });
-    let active = expanded && playback_cover::target_is_displayed(world, entity);
+    let active = expanded && ui_widget::focus::is_displayed(world, entity);
     let current = world.get::<RemotePlaybackCover>(entity);
     let hash_changed = current.is_some_and(|current| current.hash != hash);
     let changed = current.is_none_or(|current| {

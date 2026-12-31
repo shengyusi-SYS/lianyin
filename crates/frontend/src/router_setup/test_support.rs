@@ -48,6 +48,9 @@ fn install_fixture_navigation(app: &mut App, main_shell: bool) {
     state.handle = Some(handle);
     app.insert_resource(state)
         .init_resource::<PageFixtures>()
+        .init_resource::<UiRedrawBurst>()
+        .add_message::<RequestRedraw>()
+        .add_observer(on_link_activate)
         .add_observer(navigation::cancel_scroll_restore_on_user_input)
         .configure_sets(
             Update,

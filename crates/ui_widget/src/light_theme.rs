@@ -18,7 +18,6 @@ pub fn create_light_theme() -> ThemeProps {
     ThemeProps {
         color: HashMap::from([
             // ── Zone 局部配色（原型 CSS） ──
-            (tokens::ZONE_BG, bevy::color::Color::srgba_u8(247, 248, 247, 255)),
             (tokens::ZONE_SURFACE, bevy::color::Color::srgba_u8(253, 254, 253, 255)),
             (tokens::ZONE_SOFT, bevy::color::Color::srgba_u8(241, 244, 243, 255)),
             (tokens::ZONE_TEXT, bevy::color::Color::srgba_u8(34, 44, 49, 255)),
@@ -27,34 +26,12 @@ pub fn create_light_theme() -> ThemeProps {
             (tokens::ZONE_BORDER, bevy::color::Color::srgba_u8(220, 227, 227, 255)),
             (tokens::ZONE_ACCENT, bevy::color::Color::srgba_u8(0, 116, 183, 255)),
             (
-                tokens::ZONE_ACCENT_HOVER,
-                bevy::color::Color::srgba_u8(0, 100, 158, 255),
-            ),
-            (
                 tokens::ZONE_ACCENT_SOFT,
                 bevy::color::Color::srgba_u8(237, 246, 251, 255),
             ),
             (tokens::ZONE_SUCCESS, bevy::color::Color::srgba_u8(59, 120, 93, 255)),
             (tokens::ZONE_WARNING, bevy::color::Color::srgba_u8(150, 99, 27, 255)),
-            (
-                tokens::ZONE_WARNING_BG,
-                bevy::color::Color::srgba_u8(250, 244, 232, 255),
-            ),
             (tokens::ZONE_DANGER, bevy::color::Color::srgba_u8(168, 77, 72, 255)),
-            (tokens::ZONE_ON_ACCENT, bevy::color::Color::srgba_u8(253, 254, 253, 255)),
-            (
-                tokens::ZONE_ACCENT_DISABLED,
-                bevy::color::Color::srgba_u8(0, 116, 183, 107),
-            ),
-            (
-                tokens::ZONE_DISABLED_TEXT,
-                bevy::color::Color::srgba_u8(86, 100, 107, 107),
-            ),
-            (
-                tokens::ZONE_DISABLED_ON_ACCENT,
-                bevy::color::Color::srgba_u8(253, 254, 253, 107),
-            ),
-            (tokens::ZONE_OVERLAY, bevy::color::Color::srgba_u8(24, 38, 45, 71)),
             // ── 通用 ──
             (tokens::TRANSPARENT, bevy::color::Color::NONE),
             // ── 阴影 ──
@@ -186,104 +163,10 @@ pub fn create_light_theme() -> ThemeProps {
             (tokens::BUTTON_INFO_BG_PRESSED, palette::INFO_LIGHT.darker(0.1)),
             (tokens::BUTTON_WARNING_BG_HOVER, palette::WARNING_LIGHT.darker(0.05)),
             (tokens::BUTTON_WARNING_BG_PRESSED, palette::WARNING_LIGHT.darker(0.1)),
-            // ── Slider ──
-            (tokens::SLIDER_TRACK, palette::LIGHT_BG_TERTIARY),
-            (tokens::SLIDER_FILL, palette::LIGHT_ACCENT),
-            (tokens::SLIDER_FILL_DISABLED, palette::LIGHT_BG_TERTIARY.darker(0.05)),
-            (tokens::SLIDER_THUMB, palette::LIGHT_ACCENT),
-            (tokens::SLIDER_THUMB_HOVER, palette::LIGHT_ACCENT.darker(0.05)),
-            (tokens::SLIDER_TEXT, palette::LIGHT_TEXT_PRIMARY),
-            (
-                tokens::SLIDER_TEXT_DISABLED,
-                palette::LIGHT_TEXT_PRIMARY.with_alpha(light_alpha(0.5)),
-            ),
-            // ── Toggle Switch ──
-            (tokens::SWITCH_BG, palette::LIGHT_BG_TERTIARY),
-            (tokens::SWITCH_BG_CHECKED, palette::LIGHT_ACCENT),
-            (
-                tokens::SWITCH_BG_DISABLED,
-                palette::LIGHT_BG_TERTIARY.with_alpha(light_alpha(0.5)),
-            ),
-            (
-                tokens::SWITCH_BG_CHECKED_DISABLED,
-                palette::LIGHT_ACCENT.with_alpha(light_alpha(0.3)),
-            ),
-            (tokens::SWITCH_BORDER, palette::LIGHT_BORDER),
-            (tokens::SWITCH_BORDER_HOVER, palette::LIGHT_BORDER.darker(0.1)),
-            (
-                tokens::SWITCH_BORDER_DISABLED,
-                palette::LIGHT_BORDER.with_alpha(light_alpha(0.5)),
-            ),
-            (tokens::SWITCH_SLIDE, palette::WHITE),
-            (
-                tokens::SWITCH_SLIDE_DISABLED,
-                palette::WHITE.with_alpha(light_alpha(0.5)),
-            ),
-            // ── Tab Bar ──
-            (tokens::TAB_BG, bevy::color::Color::NONE),
-            (tokens::TAB_BG_ACTIVE, palette::LIGHT_BG_TERTIARY),
-            (tokens::TAB_BG_HOVER, bevy::color::Color::srgba_u8(232, 232, 235, 255)),
-            (tokens::TAB_TEXT, palette::LIGHT_TEXT_SECONDARY),
-            (tokens::TAB_TEXT_ACTIVE, palette::LIGHT_ACCENT),
             // ── Dialog ──
             (tokens::DIALOG_OVERLAY, bevy::color::Color::srgba_u8(0, 0, 0, 77)),
             (tokens::DIALOG_BG, palette::LIGHT_BG_CARD),
             (tokens::DIALOG_BORDER, palette::LIGHT_BORDER),
-            // ── Checkbox ──
-            (tokens::CHECKBOX_BG, bevy::color::Color::NONE),
-            (tokens::CHECKBOX_BG_CHECKED, palette::LIGHT_ACCENT),
-            (
-                tokens::CHECKBOX_BG_DISABLED,
-                palette::LIGHT_BG_TERTIARY.with_alpha(light_alpha(0.5)),
-            ),
-            (
-                tokens::CHECKBOX_BG_CHECKED_DISABLED,
-                palette::LIGHT_ACCENT.with_alpha(light_alpha(0.3)),
-            ),
-            (tokens::CHECKBOX_BORDER, palette::LIGHT_BORDER),
-            (tokens::CHECKBOX_BORDER_HOVER, palette::LIGHT_BORDER.darker(0.1)),
-            (
-                tokens::CHECKBOX_BORDER_DISABLED,
-                palette::LIGHT_BORDER.with_alpha(light_alpha(0.5)),
-            ),
-            (tokens::CHECKBOX_MARK, palette::WHITE),
-            (
-                tokens::CHECKBOX_MARK_DISABLED,
-                palette::WHITE.with_alpha(light_alpha(0.5)),
-            ),
-            (tokens::CHECKBOX_TEXT, palette::LIGHT_TEXT_PRIMARY),
-            (
-                tokens::CHECKBOX_TEXT_DISABLED,
-                palette::LIGHT_TEXT_PRIMARY.with_alpha(light_alpha(0.5)),
-            ),
-            // ── Radio ──
-            (tokens::RADIO_BORDER, palette::LIGHT_BORDER),
-            (tokens::RADIO_BORDER_HOVER, palette::LIGHT_BORDER.darker(0.1)),
-            (
-                tokens::RADIO_BORDER_DISABLED,
-                palette::LIGHT_BORDER.with_alpha(light_alpha(0.5)),
-            ),
-            (tokens::RADIO_MARK, palette::LIGHT_ACCENT),
-            (
-                tokens::RADIO_MARK_DISABLED,
-                palette::LIGHT_ACCENT.with_alpha(light_alpha(0.3)),
-            ),
-            (tokens::RADIO_TEXT, palette::LIGHT_TEXT_PRIMARY),
-            (
-                tokens::RADIO_TEXT_DISABLED,
-                palette::LIGHT_TEXT_PRIMARY.with_alpha(light_alpha(0.5)),
-            ),
-            // ── TextInput ──
-            (tokens::INPUT_BG, palette::LIGHT_BG_CARD),
-            (tokens::INPUT_BORDER, palette::LIGHT_BORDER),
-            (tokens::INPUT_BORDER_FOCUS, palette::LIGHT_ACCENT),
-            (tokens::INPUT_TEXT, palette::LIGHT_TEXT_PRIMARY),
-            (tokens::INPUT_PLACEHOLDER, palette::LIGHT_TEXT_MUTED),
-            (tokens::INPUT_CURSOR, palette::LIGHT_ACCENT),
-            // ── Collapsible ──
-            (tokens::COLLAPSIBLE_TITLE, palette::LIGHT_TEXT_PRIMARY),
-            (tokens::COLLAPSIBLE_ICON, palette::LIGHT_TEXT_MUTED),
-            (tokens::COLLAPSIBLE_COUNT, palette::LIGHT_TEXT_TERTIARY),
             // ── Breadcrumbs ──
             (tokens::BREADCRUMB_TEXT, palette::LIGHT_TEXT_SECONDARY),
             (tokens::BREADCRUMB_TEXT_ACTIVE, palette::LIGHT_TEXT_PRIMARY),
@@ -319,43 +202,6 @@ pub fn create_light_theme() -> ThemeProps {
             // ── Tooltip ──
             (tokens::TOOLTIP_BG, bevy::color::Color::srgba_u8(51, 51, 64, 255)),
             (tokens::TOOLTIP_TEXT, palette::WHITE),
-            // ── Toast ──
-            (tokens::TOAST_SURFACE, palette::LIGHT_BG_CARD),
-            (tokens::TOAST_ICON_SURFACE, palette::LIGHT_BG_TERTIARY),
-            (tokens::TOAST_BORDER, palette::LIGHT_BORDER),
-            (tokens::TOAST_FOREGROUND, palette::LIGHT_TEXT_PRIMARY),
-            (tokens::TOAST_BG_INFO, palette::INFO_LIGHT),
-            (tokens::TOAST_BG_SUCCESS, palette::SUCCESS_LIGHT),
-            (tokens::TOAST_BG_WARNING, palette::WARNING_LIGHT),
-            (tokens::TOAST_BG_DANGER, palette::DANGER_LIGHT),
-            (tokens::TOAST_TEXT, palette::WHITE),
-            (
-                tokens::TOAST_TEXT_WARNING,
-                bevy::color::Color::srgba_u8(26, 26, 26, 255),
-            ),
-            // ── Select ──
-            (tokens::SELECT_BG, palette::LIGHT_BG_SECONDARY),
-            (tokens::SELECT_BORDER, palette::LIGHT_BORDER),
-            (
-                tokens::SELECT_BORDER_HOVER,
-                palette::LIGHT_ACCENT.with_alpha(light_alpha(0.5)),
-            ),
-            (
-                tokens::SELECT_BORDER_DISABLED,
-                palette::LIGHT_BORDER.with_alpha(light_alpha(0.5)),
-            ),
-            (tokens::SELECT_TEXT, palette::LIGHT_TEXT_PRIMARY),
-            (tokens::SELECT_PLACEHOLDER, palette::LIGHT_TEXT_MUTED),
-            (tokens::SELECT_ARROW, palette::LIGHT_TEXT_MUTED),
-            (tokens::SELECT_DROPDOWN_BG, palette::LIGHT_BG_CARD),
-            (tokens::SELECT_DROPDOWN_BORDER, palette::LIGHT_BORDER),
-            (tokens::SELECT_ITEM_TEXT, palette::LIGHT_TEXT_PRIMARY),
-            (tokens::SELECT_ITEM_TEXT_ACTIVE, palette::LIGHT_ACCENT),
-            // web α=0.08
-            (
-                tokens::SELECT_ITEM_BG_ACTIVE,
-                palette::LIGHT_ACCENT.with_alpha(light_alpha(0.08)),
-            ),
         ]),
     }
 }

@@ -138,8 +138,8 @@ impl PlaybackMediaSource {
             Self::Local => {
                 sender
                     .ensure_covers(EnsureCoversInvoke {
+                        music_ids: music_id.filter(|_| cover_hash.is_empty()).into_iter().collect(),
                         cover_hashes: (!cover_hash.is_empty()).then_some(cover_hash).into_iter().collect(),
-                        music_ids: music_id.into_iter().collect(),
                         ..Default::default()
                     })
                     .await

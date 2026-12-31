@@ -157,7 +157,7 @@ fn show(world: &mut World, capture: LocalAudioCapture, choices: Vec<SelectOption
         return;
     };
     let i18n = world.resource::<I18n>().clone();
-    let close = world.resource::<ResSvgIcons>().icons.x();
+    let close = (i18n.t("close"), world.resource::<ResSvgIcons>().icons.x());
     let title = i18n.t("capture-title");
     let zone = capture
         .source

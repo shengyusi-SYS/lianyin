@@ -32,8 +32,6 @@ struct Toolbar {
 #[derive(Component, Clone, Copy)]
 struct Header(Entity);
 #[derive(Component, Clone)]
-struct ClearSearch(Entity);
-#[derive(Component, Clone)]
 struct ZoneLabel(Entity);
 #[derive(Component)]
 pub(super) struct EmptyMessage(pub(super) Entity);
@@ -72,8 +70,7 @@ struct ActionBinding {
 
 pub(crate) fn install(app: &mut App) {
     menus::install(app);
-    app.add_observer(clear_clicked)
-        .add_observer(action)
+    app.add_observer(action)
         .add_observer(toggle_search)
         .add_observer(retry)
         .add_systems(
@@ -133,11 +130,11 @@ fn mount_toolbar(world: &mut World, owner: Entity, ordinary: bool, trailing: imp
             #Toggle @ds::icon_button(i18n.t("player-queue-search"),bsn_list!{@ds::svg_icon(icons.search())},ButtonKind::Ghost)
             ~{ToggleSearch(owner)} Name::new("queue-search-toggle")
             -- #Back @ds::icon_button(i18n.t("musiclist-detail-back"),bsn_list!{@ds::svg_icon(icons.arrow_left())},ButtonKind::Ghost)
-            ~{ToggleSearch(owner)} Node { display:Display::None }
-            -- #Search ClassList::new("queue-filter") Node { display: Display::None }
+            ~{ToggleSearch(owner)}
+            -- #Search ClassList::new("queue-filter") Node::default()
             Children [
                 #Clear @ds::icon_button(i18n.t("playlist-search-clear"),bsn_list!{@ds::svg_icon(icons.x())},ButtonKind::Ghost)
-                ~{ClearSearch(owner)} Name::new("queue-search-clear") Node { display:Display::None }
+                Name::new("queue-search-clear")
             ]
             -- #Selector @ds::button_with_content(bsn_list!{
                 Node::default() ClassList::new("queue-selector-label") Pickable::IGNORE
@@ -166,7 +163,10 @@ fn mount_toolbar(world: &mut World, owner: Entity, ordinary: bool, trailing: imp
         ))
         .insert(Name::new("queue-search"))
         .id();
+    world.entity_mut(parts.search).insert_children(0, &[editor]);
+    ui_widget::bind_clear_button(world, editor, parts.clear);
     let filter = TrackFilter::attach(world, parts.search, editor, parts.toggle);
+    ui_widget::focus::set_flex(world, parts.back, false, parts.toggle);
     menus::mount(world, owner, &parts);
     if ordinary {
         world.entity_mut(toolbar).insert((
@@ -405,75 +405,48 @@ fn content_width(node: &ComputedNode) -> f32 {
 
 fn layout_toolbar(
     bars: Query<(&Toolbar, Ref<ComputedNode>, &Children)>,
-    pages: Query<Ref<MusicListFilter>>,
-    mut nodes: Query<&mut Node>,
+    pages: Query<&TrackFilter>,
+    nodes: Query<Ref<Node>>,
     mut classes: Query<&mut ClassList>,
     viewport: Option<Res<crate::ui::viewport::ViewportSize>>,
     touch: Option<Res<crate::ui::viewport::TouchControls>>,
+    mut commands: Commands,
 ) {
     for (bar, computed, children) in &bars {
-        let Ok(filter) = pages.get(bar.owner) else {
+        let Ok(search) = nodes.get(bar.search) else {
             continue;
         };
-        let Ok(search) = nodes.get_mut(bar.search) else {
-            continue;
-        };
-        // Opening or closing an empty editor changes neither the filter nor the toolbar width.
-        if !search.is_changed()
-            && !computed.is_changed()
-            && !filter.is_changed()
-            && !viewport.as_ref().is_some_and(|v| v.is_changed())
-        {
+        if !search.is_changed() && !computed.is_changed() && !viewport.as_ref().is_some_and(|v| v.is_changed()) {
             continue;
         }
+        let Ok(filter) = pages.get(bar.owner) else { continue };
         let open = search.display != Display::None;
-        let narrow = viewport
-            .as_deref()
-            .is_some_and(|v| *v < crate::ui::viewport::ViewportSize::Medium)
-            || touch.is_some();
-        let width = content_width(&computed);
-        let search_alone = narrow || width < 608.;
+        // The panel can be narrow even on desktop. Hide its trailing controls
+        // together with the selector, including their Tab navigation.
+        let search_alone = touch.is_some()
+            || viewport
+                .as_deref()
+                .is_some_and(|v| *v < crate::ui::viewport::ViewportSize::Medium)
+            || content_width(&computed) < 608.;
         if open && let Ok(mut style) = classes.get_mut(bar.search) {
-            if search_alone && !style.contains("is-alone") {
-                style.add("is-alone");
-            }
-            if !search_alone && style.contains("is-alone") {
-                style.remove("is-alone");
-            }
+            ds::set_class(&mut style, "is-alone", search_alone);
         }
-        // The player panel stays narrow even on desktop. Collapse the whole
-        // action group, including the panel's close button, while editing.
-        for entity in children.iter().chain([bar.clear]) {
+        let target = if open { filter.editor } else { bar.toggle };
+        for entity in children.iter() {
             let visible = if entity == bar.search {
                 continue;
             } else if entity == bar.toggle {
                 !open
             } else if entity == bar.back {
                 open
-            } else if entity == bar.clear {
-                open && !filter.query.is_empty()
             } else {
                 !open || !search_alone
             };
-            if let Ok(mut node) = nodes.get_mut(entity) {
-                let display = if visible { Display::Flex } else { Display::None };
-                if node.display != display {
-                    node.display = display;
-                }
+            if let Ok(node) = nodes.get(entity) {
+                ui_widget::focus::sync_flex(&mut commands, entity, &node, visible, target);
             }
         }
     }
-}
-
-fn clear_clicked(ev: On<ui_widget::TapActivate>, buttons: Query<&ClearSearch>, mut commands: Commands) {
-    let Ok(&ClearSearch(owner)) = buttons.get(ev.entity) else {
-        return;
-    };
-    commands.queue(move |world: &mut World| {
-        if let Some(field) = world.get::<TrackFilter>(owner).copied() {
-            field.clear(world);
-        }
-    });
 }
 
 fn retry(ev: On<ui_widget::TapActivate>, buttons: Query<&Retry>, mut pages: Query<&mut loading::PlaylistLoadState>) {

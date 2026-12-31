@@ -54,7 +54,12 @@ pub(super) fn level_row(i18n: &I18n, chevron: bevy_resvg::prelude::UiSvg) -> imp
             placeholder: i18n.t("settings-data-log-level-custom"),
             ..default()
         },
-        (LogLevelSelect, InteractionDisabled, observe(on_level_changed)),
+        (
+            LogLevelSelect,
+            ui_widget::ControlledSelect,
+            InteractionDisabled,
+            observe(on_level_changed),
+        ),
         false,
     )
 }

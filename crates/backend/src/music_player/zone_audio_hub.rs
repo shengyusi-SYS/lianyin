@@ -1,4 +1,7 @@
+mod renewal;
 mod retention;
+
+use renewal::OutputRenewals;
 
 use std::collections::{HashMap, HashSet};
 
@@ -221,6 +224,7 @@ struct PendingFailedParticipantCleanup {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvedFailedParticipantCleanup {
+    pub(crate) retry_now: bool,
     pub scope: ExecutionLivenessScope,
     pub boundary_zone_us: Option<i64>,
     pub(crate) cause: PreciseMemberCleanupCause,
@@ -228,6 +232,9 @@ pub struct ResolvedFailedParticipantCleanup {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreciseParticipantLivenessFact {
+    /// A replacement must advance its media position before its own cleanup
+    /// may trigger another immediate attempt on the same binding.
+    pub(crate) awaiting_progress: bool,
     pub file_end: Option<lianyin_share::structs::request::FileSourceEnd>,
     pub scope: ExecutionLivenessScope,
     pub boundary_zone_us: i64,
@@ -246,9 +253,7 @@ pub struct ZonePlaybackTimeline {
 #[derive(Default)]
 pub(crate) struct PreciseRetirementLiveness {
     pub(crate) facts: HashMap<DeviceId, PreciseParticipantLivenessFact>,
-    pub(crate) renew_in_flight: HashSet<DeviceId>,
-    pub(crate) renew_request_ids: HashMap<DeviceId, uuid::Uuid>,
-    pub(crate) renew_unproven: HashSet<DeviceId>,
+    pub(crate) renewals: OutputRenewals,
 }
 
 pub struct ZoneAudioHub {
@@ -266,11 +271,7 @@ pub struct ZoneAudioHub {
     producer_origin_zone_us: std::sync::Arc<std::sync::atomic::AtomicI64>,
     participant_liveness: std::collections::HashMap<DeviceId, PreciseParticipantLivenessFact>,
     cleanup_only_liveness: std::collections::HashMap<DeviceId, PreciseParticipantLivenessFact>,
-    renew_in_flight: std::collections::HashSet<DeviceId>,
-    renew_request_ids: HashMap<DeviceId, uuid::Uuid>,
-    renew_unproven: std::collections::HashSet<DeviceId>,
-    // Active-playback retry budget, never a proof of remote execution/release.
-    renew_recovery_deadlines: HashMap<DeviceId, PreciseLifecycleInstant>,
+    pub(crate) renewals: OutputRenewals,
     // Recovery classification belongs to the current fence, not the whole execution.
     fenced_participants: HashMap<DeviceId, bool>,
     pending_failed_participant_cleanups: std::collections::HashMap<DeviceId, PendingFailedParticipantCleanup>,
@@ -301,10 +302,7 @@ impl Default for ZoneAudioHub {
             producer_origin_zone_us: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(-1)),
             participant_liveness: std::collections::HashMap::new(),
             cleanup_only_liveness: std::collections::HashMap::new(),
-            renew_in_flight: std::collections::HashSet::new(),
-            renew_request_ids: HashMap::new(),
-            renew_unproven: std::collections::HashSet::new(),
-            renew_recovery_deadlines: HashMap::new(),
+            renewals: OutputRenewals::default(),
             fenced_participants: HashMap::new(),
             pending_failed_participant_cleanups: std::collections::HashMap::new(),
             proven_fenced_participants: std::collections::HashMap::new(),
@@ -449,7 +447,7 @@ impl ZoneAudioHub {
             deferred_added_devices: Default::default(),
             boundaries,
             unproven,
-            settling_renewals: self.renew_in_flight.clone(),
+            settling_renewals: self.renewals.pending().cloned().collect(),
             deferred_resolutions,
         });
         Some(teardown_id)
@@ -514,16 +512,7 @@ impl ZoneAudioHub {
             if let Some(fact) = self.cleanup_only_liveness.remove(id) {
                 liveness.facts.insert(id.clone(), fact);
             }
-            if let Some(request_id) = self.renew_request_ids.remove(id) {
-                liveness.renew_request_ids.insert(id.clone(), request_id);
-            }
-            if self.renew_in_flight.remove(id) {
-                liveness.renew_in_flight.insert(id.clone());
-            }
-            self.renew_recovery_deadlines.remove(id);
-            if self.renew_unproven.remove(id) {
-                liveness.renew_unproven.insert(id.clone());
-            }
+            self.renewals.retire(id, &mut liveness.renewals);
             self.fenced_participants.remove(id);
             self.proven_fenced_participants.remove(id);
             // begin_teardown_transaction transferred member cleanup identity and
@@ -555,7 +544,7 @@ impl ZoneAudioHub {
         self.pending_continuation_permit.is_some()
     }
 
-    pub(crate) fn file_recovery_grant(&self, zone_id: &ZoneId) -> Result<PreciseOperationGrant, PreciseCommitError> {
+    pub(crate) fn recovery_grant(&self, zone_id: &ZoneId) -> Result<PreciseOperationGrant, PreciseCommitError> {
         let deadline = self
             .recovery_deadline
             .filter(|d| self.lifecycle_clock.now() < d.expires_at)
@@ -571,6 +560,13 @@ impl ZoneAudioHub {
         zone_id: &ZoneId,
         operation: PreciseOperationKind,
     ) -> Result<PreciseOperationGrant, PreciseCommitError> {
+        // Rebuilding a producer clears the old timeline. The original
+        // recovery expiry must travel with the authorized successor.
+        if operation == PreciseOperationKind::TrackReplacement && self.recovery_deadline.is_some() {
+            let grant = self.recovery_grant(zone_id)?;
+            self.pending_continuation_permit = None;
+            return Ok(grant);
+        }
         self.pending_continuation_permit
             .take()
             .ok_or(PreciseCommitError::StaleExecution)?
@@ -599,20 +595,16 @@ impl ZoneAudioHub {
         ack: lianyin_share::structs::request::ExecutionLivenessAck,
         accepted_at: PreciseLifecycleInstant,
     ) -> Result<(), PreciseLivenessAckError> {
-        if !self.liveness_ack_matches_current_scope(&device_id, &ack) {
+        let scope = ExecutionLivenessScope::from(&ack);
+        if !self.execution_scope_matches_current(&device_id, scope) {
             return Err(PreciseLivenessAckError::Stale);
         }
-        let scope = ExecutionLivenessScope {
-            stream_id: ack.stream_id,
-            generation: ack.generation,
-            participant_epoch: ack.participant_epoch,
-            execution_id: ack.execution_id,
-            authority_revision: ack.authority_revision,
-        };
         let previous = self
             .participant_liveness
             .get(&device_id)
             .filter(|fact| fact.scope == scope);
+        let awaiting_progress =
+            previous.is_some_and(|fact| fact.awaiting_progress && ack.boundary_zone_us <= fact.boundary_zone_us);
         let retained_end = previous.and_then(|fact| fact.file_end);
         let file_end = ack.file_end.or(retained_end);
         let invalid_file_end = self.committed_execution.as_ref().is_some_and(|execution| {
@@ -630,6 +622,7 @@ impl ZoneAudioHub {
             device_id,
             PreciseParticipantLivenessFact {
                 scope,
+                awaiting_progress,
                 // The accepted lease still belongs to this output. An invalid
                 // EOF cannot authorize completion before its cleanup is handled.
                 file_end: if invalid_file_end { None } else { file_end },
@@ -763,10 +756,7 @@ impl ZoneAudioHub {
         self.fenced_participants.remove(&device_id);
         self.proven_fenced_participants.remove(&device_id);
         self.cleanup_only_liveness.remove(&device_id);
-        self.renew_in_flight.remove(&device_id);
-        self.renew_request_ids.remove(&device_id);
-        self.renew_unproven.remove(&device_id);
-        self.renew_recovery_deadlines.remove(&device_id);
+        self.renewals.remove(&device_id);
         let execution = self
             .committed_execution
             .as_mut()
@@ -780,130 +770,14 @@ impl ZoneAudioHub {
             device_id,
             PreciseParticipantLivenessFact {
                 scope,
+                awaiting_progress: expected_old_scope.is_some()
+                    && ack.boundary_zone_us <= mapping.timeline_origin_zone_us,
                 file_end: ack.file_end,
                 boundary_zone_us: ack.boundary_zone_us,
                 expires_at,
             },
         );
         true
-    }
-
-    pub fn replace_participant_liveness_ack(
-        &mut self,
-        device_id: DeviceId,
-        expected_old_scope: ExecutionLivenessScope,
-        ack: lianyin_share::structs::request::ExecutionLivenessAck,
-        accepted_at: PreciseLifecycleInstant,
-    ) -> bool {
-        let Some(execution) = self.committed_execution.as_ref() else {
-            return false;
-        };
-        if execution.execution_id != ack.execution_id
-            || execution.authority_revision != ack.authority_revision
-            || execution.stream_id != ack.stream_id
-            || execution.generation != ack.generation
-            || expected_old_scope.execution_id != execution.execution_id
-            || expected_old_scope.authority_revision != execution.authority_revision
-            || expected_old_scope.stream_id != execution.stream_id
-            || expected_old_scope.generation != execution.generation
-            || !execution
-                .participants
-                .iter()
-                .any(|participant| participant == &device_id)
-            || ack.participant_epoch <= expected_old_scope.participant_epoch
-            || self
-                .participant_liveness
-                .get(&device_id)
-                .is_none_or(|fact| fact.scope != expected_old_scope)
-        {
-            return false;
-        }
-        let scope = ExecutionLivenessScope {
-            stream_id: ack.stream_id,
-            generation: ack.generation,
-            participant_epoch: ack.participant_epoch,
-            execution_id: ack.execution_id,
-            authority_revision: ack.authority_revision,
-        };
-        let teardown_boundary_zone_us = self
-            .participant_liveness
-            .get(&device_id)
-            .expect("validated replacement liveness fact")
-            .boundary_zone_us;
-        self.observe_playback(&ack.rendered_media);
-        self.member_epoch_high_watermark = self.member_epoch_high_watermark.max(scope.participant_epoch);
-        self.participant_liveness.insert(
-            device_id,
-            PreciseParticipantLivenessFact {
-                scope,
-                file_end: ack.file_end,
-                boundary_zone_us: teardown_boundary_zone_us.max(ack.boundary_zone_us),
-                expires_at: accepted_at.saturating_add(std::time::Duration::from_millis(
-                    crate::music_player::types::ExecutionLivenessGrant::TTL_MS,
-                )),
-            },
-        );
-        true
-    }
-
-    /// Records that a replacement candidate was renewed and then proved terminal,
-    /// but could not atomically replace the participant's previous liveness fact.
-    /// The participant is fenced without disturbing the committed execution or peers.
-    pub fn fence_replacement_after_proven_cleanup(
-        &mut self,
-        device_id: DeviceId,
-        ack: &lianyin_share::structs::request::ExecutionLivenessAck,
-    ) -> bool {
-        let Some(execution) = self.committed_execution.as_ref() else {
-            return false;
-        };
-        if execution.execution_id != ack.execution_id
-            || execution.authority_revision != ack.authority_revision
-            || execution.stream_id != ack.stream_id
-            || execution.generation != ack.generation
-            || !execution
-                .participants
-                .iter()
-                .any(|participant| participant == &device_id)
-        {
-            return false;
-        }
-        let scope = ExecutionLivenessScope {
-            stream_id: ack.stream_id,
-            generation: ack.generation,
-            participant_epoch: ack.participant_epoch,
-            execution_id: ack.execution_id,
-            authority_revision: ack.authority_revision,
-        };
-        self.member_epoch_high_watermark = self.member_epoch_high_watermark.max(scope.participant_epoch);
-        self.fence_participant(device_id.clone(), true);
-        self.pending_failed_participant_cleanups.remove(&device_id);
-        self.participant_liveness.remove(&device_id);
-        self.proven_fenced_participants.insert(
-            device_id,
-            ProvenFencedParticipant {
-                scope,
-                boundary_zone_us: Some(ack.boundary_zone_us),
-                retry_file: false,
-                reuse_remote_session: false,
-            },
-        );
-        true
-    }
-
-    pub fn liveness_ack_matches_current_scope(
-        &self,
-        device_id: &str,
-        ack: &lianyin_share::structs::request::ExecutionLivenessAck,
-    ) -> bool {
-        let scope = ExecutionLivenessScope {
-            stream_id: ack.stream_id,
-            generation: ack.generation,
-            participant_epoch: ack.participant_epoch,
-            execution_id: ack.execution_id,
-            authority_revision: ack.authority_revision,
-        };
-        self.execution_scope_matches_current(device_id, scope)
     }
 
     pub(crate) fn execution_scope_matches_current(&self, device_id: &str, scope: ExecutionLivenessScope) -> bool {
@@ -982,53 +856,9 @@ impl ZoneAudioHub {
         Some(expires_at)
     }
 
-    pub(crate) fn renewal_recovery_deadline(&self, device_id: &str) -> Option<PreciseLifecycleInstant> {
-        self.renew_recovery_deadlines.get(device_id).copied()
-    }
-
-    pub(crate) fn begin_renewal_recovery(&mut self, device_id: &str) -> Option<PreciseLifecycleInstant> {
-        let confirmed_deadline = self.participant_liveness.get(device_id)?.expires_at;
-        Some(
-            *self
-                .renew_recovery_deadlines
-                .entry(device_id.to_owned())
-                .or_insert(confirmed_deadline),
-        )
-    }
-
-    pub fn begin_renew(&mut self, device_id: &str) -> bool {
-        if !self.renew_in_flight.insert(device_id.to_string()) {
-            return false;
-        }
-        self.renew_request_ids
-            .insert(device_id.to_string(), uuid::Uuid::now_v7());
-        true
-    }
-
-    /// Retained after the reply so an ambiguous settlement wake keeps its identity.
-    pub(crate) fn renew_request_id(&self, device_id: &str) -> Option<uuid::Uuid> {
-        self.renew_request_ids.get(device_id).copied()
-    }
-
-    pub fn finish_renew(&mut self, device_id: &str) -> bool {
-        self.renew_in_flight.remove(device_id)
-    }
-
-    pub fn renew_is_in_flight(&self, device_id: &str) -> bool {
-        self.renew_in_flight.contains(device_id)
-    }
-
-    pub fn mark_renew_unproven(&mut self, device_id: DeviceId) {
-        self.renew_unproven.insert(device_id);
-    }
-
-    pub fn clear_renew_unproven(&mut self, device_id: &str) {
-        self.renew_unproven.remove(device_id);
-        self.renew_recovery_deadlines.remove(device_id);
-    }
-
-    pub fn renew_is_unproven(&self, device_id: &str) -> bool {
-        self.renew_unproven.contains(device_id)
+    pub(crate) fn begin_renewal_recovery(&mut self, id: &str) -> Option<PreciseLifecycleInstant> {
+        let confirmed = self.participant_liveness.get(id)?.expires_at;
+        Some(self.renewals.begin_recovery(id, confirmed))
     }
 
     pub fn fence_participant(&mut self, device_id: DeviceId, failure_is_recoverable: bool) -> bool {
@@ -1125,23 +955,14 @@ impl ZoneAudioHub {
             return None;
         }
         if let Some(ack) = ack
-            && (ack.stream_id != pending.scope.stream_id
-                || ack.generation != pending.scope.generation
-                || ack.participant_epoch != pending.scope.participant_epoch
-                || ack.execution_id != pending.scope.execution_id
-                || ack.authority_revision != pending.scope.authority_revision
-                || !ack.ingress_closed
-                || !ack.feeder_stopped
-                || !ack.callback_stopped
-                || !ack.stream_released
-                || !ack.output_slot_released)
+            && (!pending.scope.matches_teardown_ack(ack) || !ack.confirms_full_release())
         {
             return None;
         }
         if let Some(ack) = ack {
             self.observe_playback(&ack.rendered_media);
         }
-        if self.renew_is_in_flight(device_id) {
+        if self.renewals.in_flight(device_id) {
             // Validate before retaining. Only a terminal ACK needs replay; an
             // expiry is re-sampled from the settled current liveness fact.
             if let Some(ack) = ack {
@@ -1158,25 +979,29 @@ impl ZoneAudioHub {
             return Some(Err(()));
         }
         self.pending_failed_participant_cleanups.remove(device_id);
+        let reuse_binding = ack.is_some()
+            && matches!(pending.cause, PreciseMemberCleanupCause::Failure(failure) if failure.can_retry_binding());
+        let prior = self.participant_liveness.remove(device_id);
+        // Only an actual sample from this output counts, never a conservative
+        // expiry boundary. A new binding/clock recovery event remains eligible.
+        let retry_now = reuse_binding
+            && prior.is_some_and(|fact| {
+                !fact.awaiting_progress
+                    || ack
+                        .and_then(|ack| ack.boundary_zone_us)
+                        .is_some_and(|boundary| boundary > fact.boundary_zone_us)
+            });
         self.proven_fenced_participants.insert(
             device_id.to_string(),
             ProvenFencedParticipant {
                 scope: pending.scope,
                 boundary_zone_us,
                 retry_file: pending.cause.retry_file(),
-                reuse_remote_session: ack.is_some()
-                    && matches!(
-                        pending.cause,
-                        PreciseMemberCleanupCause::Failure(
-                            crate::music_player::types::PreciseParticipantFailure::PcmStreamFailed
-                                | crate::music_player::types::PreciseParticipantFailure::TransportDisconnected
-                                | crate::music_player::types::PreciseParticipantFailure::LivenessExpired
-                        )
-                    ),
+                reuse_remote_session: reuse_binding,
             },
         );
-        self.participant_liveness.remove(device_id);
         Some(Ok(ResolvedFailedParticipantCleanup {
+            retry_now,
             scope: pending.scope,
             boundary_zone_us,
             cause: pending.cause,
@@ -1381,10 +1206,7 @@ impl ZoneAudioHub {
         // response no longer owns a pending renewal and cannot reinstall a lease.
         self.participant_liveness.remove(device_id);
         self.cleanup_only_liveness.remove(device_id);
-        self.renew_in_flight.remove(device_id);
-        self.renew_request_ids.remove(device_id);
-        self.renew_unproven.remove(device_id);
-        self.renew_recovery_deadlines.remove(device_id);
+        self.renewals.remove(device_id);
         true
     }
 
@@ -1498,8 +1320,8 @@ impl ZoneAudioHub {
             .iter()
             .map(|(device_id, fact)| (device_id.clone(), fact.scope, fact.boundary_zone_us))
             .collect::<Vec<_>>();
-        let mut in_flight = self.renew_in_flight.iter().cloned().collect::<Vec<_>>();
-        let mut unproven = self.renew_unproven.iter().cloned().collect::<Vec<_>>();
+        let mut in_flight = self.renewals.pending().cloned().collect::<Vec<_>>();
+        let mut unproven = self.renewals.unproven_ids().cloned().collect::<Vec<_>>();
         let mut fenced = self.fenced_participants.keys().cloned().collect::<Vec<_>>();
         facts.sort_by(|left, right| left.0.cmp(&right.0));
         in_flight.sort();
@@ -1577,10 +1399,7 @@ impl ZoneAudioHub {
             .unwrap_or(0);
         self.committed_execution = Some(execution);
         self.sync_failure = None;
-        self.renew_in_flight.clear();
-        self.renew_request_ids.clear();
-        self.renew_unproven.clear();
-        self.renew_recovery_deadlines.clear();
+        self.renewals.clear();
         self.fenced_participants.clear();
         self.pending_failed_participant_cleanups.clear();
         self.proven_fenced_participants.clear();
@@ -1723,11 +1542,16 @@ impl ZoneAudioHub {
     }
 
     pub(crate) fn cancel_source_continuation(&mut self) {
-        self.install_pending_continuation(None);
-        self.recovery_deadline = None;
+        // The same timer owns retries for files and expiry for other sources.
+        // Only cancel that timer, never a live execution's renewal loop.
+        if self.recovery_deadline.take().is_some() {
+            self.cancel_liveness();
+        }
+        self.pending_continuation_permit = None;
     }
 
-    pub fn update_presentation_boundary(
+    #[cfg(test)]
+    fn update_presentation_boundary(
         &mut self,
         execution_id: uuid::Uuid,
         authority_revision: u64,
@@ -1756,14 +1580,20 @@ impl ZoneAudioHub {
         {
             return false;
         }
-        fact.boundary_zone_us = fact.boundary_zone_us.max(boundary_zone_us);
+        if boundary_zone_us > fact.boundary_zone_us {
+            fact.awaiting_progress = false;
+            fact.boundary_zone_us = boundary_zone_us;
+        }
         true
     }
 
     /// A finished track cannot progress through a member whose renewal budget
     /// settled without proof. This reports failure inputs, never release proof.
     pub(crate) fn finished_track_unproven_participants(&self, track_id: uuid::Uuid) -> Vec<DeviceId> {
-        if self.teardown_transaction.is_some() || self.auto_next_consumed {
+        if self.pending_failed_participant_cleanups.is_empty()
+            || self.teardown_transaction.is_some()
+            || self.auto_next_consumed
+        {
             return Vec::new();
         }
         self.committed_track_tail(track_id)
@@ -1801,8 +1631,8 @@ impl ZoneAudioHub {
             ends_reported &= end.is_some();
             drained &= presented;
             if self.pending_failed_participant_cleanups.contains_key(device_id)
-                && self.renew_is_unproven(device_id)
-                && !self.renew_is_in_flight(device_id)
+                && self.renewals.unproven(device_id)
+                && !self.renewals.in_flight(device_id)
                 && fact.is_none_or(|fact| now >= fact.expires_at)
             {
                 unproven.push(device_id.clone());
@@ -1913,17 +1743,6 @@ impl ZoneAudioHub {
         self.recovery_deadline
     }
 
-    pub(crate) fn cancel_recovery_window(&mut self, execution_id: uuid::Uuid) {
-        if self
-            .recovery_deadline
-            .is_some_and(|deadline| deadline.execution_id == execution_id)
-        {
-            self.cancel_liveness();
-            self.recovery_deadline = None;
-            self.pending_continuation_permit = None;
-        }
-    }
-
     pub fn take_expired_recovery_deadline(&mut self, deadline: PreciseRecoveryDeadline) -> bool {
         if self.recovery_deadline != Some(deadline) {
             return false;
@@ -1993,10 +1812,7 @@ impl ZoneAudioHub {
             return;
         }
         self.sync_failure = None;
-        self.renew_in_flight.clear();
-        self.renew_request_ids.clear();
-        self.renew_unproven.clear();
-        self.renew_recovery_deadlines.clear();
+        self.renewals.clear();
         self.fenced_participants.clear();
         self.pending_failed_participant_cleanups.clear();
         self.proven_fenced_participants.clear();
@@ -2372,7 +2188,7 @@ mod tests {
             )
             .is_some()
         );
-        hub.mark_renew_unproven("b".into());
+        hub.renewals.mark_unproven("b");
         hub.discard_participant_liveness("b");
         assert!(
             hub.finished_track_unproven_participants(track).is_empty(),
@@ -2399,6 +2215,60 @@ mod tests {
             !hub.take_ready_auto_next(track),
             "only the original cleanup path can transfer this obligation"
         );
+    }
+
+    #[test]
+    fn output_recovery_same_binding_needs_media_progress_to_retry_again() {
+        use crate::music_player::types::{PreciseOutputFinalization, PreciseParticipantFailure};
+
+        let (mut hub, track) = file_end_hub();
+        let mapping = hub.committed_execution().unwrap().mapping.clone();
+        let survivor = hub.participant_liveness("b").unwrap().clone();
+        for (attempt, retry_now) in [true, false, true].into_iter().enumerate() {
+            let scope = hub.participant_liveness("a").unwrap().scope;
+            let mut sample = file_ack(&hub, "a", None);
+            if attempt == 2 {
+                sample.boundary_zone_us += 20_000;
+            }
+            assert!(hub.record_liveness_ack("a".into(), sample.clone(), hub.lifecycle_clock().now()));
+            let cleanup = hub
+                .begin_failed_participant_cleanup("a".into(), scope, PreciseParticipantFailure::PcmStreamFailed, true)
+                .unwrap();
+            let released = PreciseOutputFinalization {
+                scope,
+                failure: None,
+                boundary_zone_us: None,
+                rendered_media: Vec::new(),
+            }
+            .teardown_ack();
+            let result = hub
+                .resolve_failed_participant_cleanup(cleanup, "a", Some(&released), None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.retry_now, retry_now);
+            assert!(
+                hub.can_reuse_remote_session("a"),
+                "a fresh recovery fact can still reattach this member"
+            );
+            assert_eq!(hub.participant_liveness("b"), Some(&survivor));
+            if attempt < 2 {
+                // First a cleanup-driven retry, then an independent recovery.
+                sample.participant_epoch += 1;
+                let next = ExecutionLivenessScope {
+                    participant_epoch: sample.participant_epoch,
+                    ..scope
+                };
+                assert!(hub.commit_member_admission(
+                    "a".into(),
+                    next,
+                    track,
+                    &mapping,
+                    Some(scope),
+                    sample,
+                    hub.lifecycle_clock().now(),
+                ));
+            }
+        }
     }
 
     #[test]

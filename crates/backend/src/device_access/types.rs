@@ -94,10 +94,7 @@ pub struct DeviceSession {
     /// 当前会话协商并验证通过的传输 metadata 真相。
     pub transport_metadata: Option<TransportProfileMetadata>,
     pub file: Option<lianyin_share::structs::request::FileSupplyDescriptor>,
-    /// 当前会话的 canonical fixed-point device delay。
-    pub device_delay: Option<crate::music_player::types::PreciseDeviceDelayUs>,
-    /// 当前会话携带的目标队列深度（毫秒），由 attach 请求折叠后传入。
-    pub target_queue_depth_ms: Option<i64>,
+    pub settings: Option<crate::music_player::types::PreciseOutputSettings>,
     #[cfg(not(feature = "local-preview"))]
     pub(crate) retired_streams: RetiredStreamBindings,
     /// 同步绑定 CAS 版本；每次 attach/clear 成功递增。
@@ -141,13 +138,9 @@ impl DeviceSession {
         let Some(transport_metadata) = self.transport_metadata.as_ref() else {
             return false;
         };
-        let Some(target_queue_depth_ms) = self.target_queue_depth_ms else {
-            return false;
-        };
-        let Some(device_delay) = self.device_delay else {
-            return false;
-        };
-        runtime.matches_session_truth(execution, transport_metadata, device_delay, target_queue_depth_ms)
+        self.settings
+            .as_ref()
+            .is_some_and(|settings| runtime.matches_session_truth(execution, transport_metadata, settings))
     }
 }
 

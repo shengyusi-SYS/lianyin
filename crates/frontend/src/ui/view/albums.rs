@@ -16,7 +16,12 @@ pub fn build(world: &mut World, parent: Entity, params: &PageArgs) -> Entity {
     )
 }
 
-pub(super) fn album_card_item(info: AlbumInfo, unknown_album: &str) -> AlbumCardItem {
+pub(super) fn album_card_item(info: AlbumInfo, unknown_album: &str, unknown_artist: &str) -> AlbumCardItem {
+    let credit = if info.album_artist.is_empty() {
+        unknown_artist
+    } else {
+        &info.album_artist
+    };
     let name = if info.album.is_empty() {
         unknown_album.to_owned()
     } else {
@@ -28,7 +33,7 @@ pub(super) fn album_card_item(info: AlbumInfo, unknown_album: &str) -> AlbumCard
             scope: info.scope,
         }),
         name,
-        artist: super::music::release_subtitle(&info.album_artist, &info.version),
+        artist: super::music::release_subtitle(credit, &info.version),
         album_name: info.album,
         album_artist: info.album_artist,
         song_count: info.track_count as usize,

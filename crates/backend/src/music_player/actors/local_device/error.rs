@@ -1,14 +1,6 @@
 use super::*;
 use crate::music_player::types::SessionId;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PreciseSyncDrainCompletion {
-    NaturalFinish,
-    Stopped,
-    Errored,
-    Empty,
-}
-
 impl LocalDevice {
     pub(super) async fn teardown_zone_execution(
         myself: &ActorRef<LocalDeviceMessage>,
@@ -31,12 +23,12 @@ impl LocalDevice {
                     .entry(session_id.clone())
                     .or_default()
                     .retirement
-                    .retire(execution_tuple(scope), false);
+                    .retire(scope.stream(), false);
             }
             return TeardownZoneExecutionResponse::Released(result.teardown_ack());
         }
         let scope_matches = state.pipelines.get(session_id).is_some_and(|pipeline| {
-            (pipeline.current_binding() == Some(execution_tuple(scope))
+            (pipeline.current_binding() == Some(scope.stream())
                 && pipeline
                     .data
                     .attached_pcm_runtime
@@ -72,7 +64,7 @@ impl LocalDevice {
             let _ = handle.await;
         }
         let entry = state.cleared_generations.entry(session_id.clone()).or_default();
-        entry.retirement.retire(execution_tuple(scope), member_only);
+        entry.retirement.retire(scope.stream(), member_only);
         Self::remove_precise_pipeline(state, session_id);
         result.map_or(TeardownZoneExecutionResponse::Rejected, |result| {
             TeardownZoneExecutionResponse::Released(result.teardown_ack())
@@ -129,39 +121,6 @@ impl LocalDevice {
             "EvictPipeline: 资源已清理"
         );
     }
-    pub(super) async fn handle_runtime_error(state: &mut LocalDeviceState, session_id: Option<SessionId>, msg: String) {
-        tracing::error!(device_id = %state.device_id, ?session_id, error = %msg, "LocalDevice 运行时错误");
-
-        let affected = if let Some(sid) = &session_id {
-            vec![sid.clone()]
-        } else {
-            // 设备级错误：清理所有 pipeline，但保留 cleared_generations。
-            // tombstone 是 per-session 的，设备故障不应重置 session 级别的安全边界。
-            state.pipelines.keys().cloned().collect()
-        };
-        for sid in affected {
-            match state.pipelines.get(&sid).map(|pipeline| &pipeline.data) {
-                Some(_) => {
-                    if let Err(error) = Self::finalize_precise_output(state, &sid).await {
-                        tracing::error!(device_id = %state.device_id, %sid, %error, "runtime-error renderer teardown remains unproven");
-                        continue;
-                    }
-                }
-
-                None => continue,
-            }
-            Self::evict_pipeline(state, &sid, &SessionLifecycleReason::RuntimeError);
-        }
-
-        if session_id.is_none()
-            && let Some(dm) = &state.device_manager
-        {
-            let _ = dm.cast(DeviceManagerMessage::MarkDeviceError {
-                device_id: state.device_id.clone(),
-                error: msg,
-            });
-        }
-    }
 
     /// Complete the original output's release before publishing its immutable
     /// result. Keep the original runtime/mapping through output-slot retries.
@@ -204,7 +163,7 @@ impl LocalDevice {
         pipeline.retiring_precise_output = None;
         pipeline.retained_seek_output = None;
         let retired = state.cleared_generations.entry(session_id.clone()).or_default();
-        retired.retirement.retire(execution_tuple(result.scope), true);
+        retired.retirement.retire(result.scope.stream(), true);
         retired.finalization = Some(result.clone());
         Ok(Some(result))
     }
@@ -262,7 +221,6 @@ impl LocalDevice {
             broadcast_consumer_handle,
             runtime_binding_identity,
             transport_metadata,
-            target_queue_depth_ms,
             ..
         } = &mut pipeline.data;
         *broadcast_sender = None;
@@ -280,39 +238,9 @@ impl LocalDevice {
             // 清除绑定身份字段（与 clear_sync_binding 保持一致）
             *runtime_binding_identity = None;
             *transport_metadata = None;
-            *target_queue_depth_ms = None;
         }
-        pipeline.zone_ref = None;
-        pipeline.current_track = None;
         tracing::info!(device_id = %state.device_id, %session_id, "PreciseSync: pipeline 资源已清理");
         Ok(())
-    }
-
-    pub(super) fn precise_sync_drain_completion(
-        stopped: bool,
-        errored: bool,
-        chunks_received: u64,
-    ) -> PreciseSyncDrainCompletion {
-        if errored {
-            PreciseSyncDrainCompletion::Errored
-        } else if stopped {
-            PreciseSyncDrainCompletion::Stopped
-        } else if chunks_received > 0 {
-            PreciseSyncDrainCompletion::NaturalFinish
-        } else {
-            PreciseSyncDrainCompletion::Empty
-        }
-    }
-
-    pub(super) fn precise_sync_should_report_device_track_finished(
-        stopped: bool,
-        errored: bool,
-        chunks_received: u64,
-    ) -> bool {
-        matches!(
-            Self::precise_sync_drain_completion(stopped, errored, chunks_received),
-            PreciseSyncDrainCompletion::NaturalFinish
-        )
     }
 
     pub(super) fn precise_sync_is_eof_marker(chunk: &SyncPcmChunk) -> bool {

@@ -27,6 +27,7 @@ pub struct PageFixture {
     pub config_dir: PathBuf,
     pub font_paths: Vec<PathBuf>,
     pub offscreen: bool,
+    pub watch_assets: bool,
     pub touch: bool,
     pub setup_locale: Option<String>,
     pub blocked_network_permission: bool,
@@ -35,6 +36,20 @@ pub struct PageFixture {
 }
 
 pub(crate) fn install(app: &mut App, fixture: PageFixture) {
+    // Override only the fixture's debounce. AssetPlugin still decides whether
+    // to watch, and the preview uses exactly the same root as the desktop app.
+    use bevy::asset::io::{AssetSource, AssetSourceBuilder, AssetSourceId};
+    if fixture.watch_assets {
+        let root = crate::runtime_assets::desktop_asset_root().to_string_lossy();
+        app.register_asset_source(
+            AssetSourceId::Default,
+            AssetSourceBuilder::platform_default(&root, None).with_watcher(AssetSource::get_default_watcher(
+                root.into_owned(),
+                std::time::Duration::from_millis(50),
+            )),
+        );
+    }
+
     if fixture.post_setup_guide {
         app.insert_resource(crate::ui::view::post_activation_guide::PostActivationGuideRequested {
             activation_generation: crate::lifecycle::SetupPhaseResource::default().generation,
@@ -55,6 +70,12 @@ pub(crate) fn offscreen_plugins(plugins: bevy::app::PluginGroupBuilder) -> bevy:
 }
 
 pub(crate) fn install_offscreen(app: &mut App) {
+    if app.world().resource::<AssetServer>().watching_for_changes() {
+        eprintln!(
+            "preview_assets={}",
+            crate::runtime_assets::desktop_asset_root().display()
+        );
+    }
     app.add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(
         std::time::Duration::from_millis(16),
     ))
@@ -232,8 +253,7 @@ pub fn run(
             mode,
             bootstrap_client,
             startup_recovery_client,
-            foreground_activation_rx: None,
-            foreground_activation_wake: None,
+            foreground: None,
             startup_options: FrontendStartupOptions::default(),
         },
         Some(fixture),

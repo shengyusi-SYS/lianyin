@@ -11,7 +11,7 @@ use bevy::{
     picking::Pickable,
     prelude::*,
     text::{EditableText, LineBreak},
-    ui::InteractionDisabled,
+    ui::{Checkable, InteractionDisabled},
 };
 use bevy_flair::prelude::ClassList;
 use bevy_resvg::prelude::UiSvg;
@@ -69,6 +69,23 @@ pub fn choice_button() -> impl Bundle {
     (button, hovered, tab, classes, Node::default(), ChoiceItem)
 }
 
+/// A labelled button with a trailing check. Checked is the only mutable state:
+/// Bevy updates the accessible toggle and Flair paints the row and mark.
+pub fn choice_option(label: String, content: impl Bundle, mark: UiSvg) -> impl Bundle {
+    let (button, hovered, tab, mut classes) = button_root(ButtonKind::Ghost);
+    classes.add("ly-choice-option");
+    (
+        button,
+        hovered,
+        tab,
+        classes,
+        ChoiceItem,
+        Checkable,
+        super::button_accessibility(label),
+        children![content, (Name::new("choice-mark"), button_icon(mark))],
+    )
+}
+
 pub fn choice_icon(icon: UiSvg) -> impl Bundle {
     (
         Node::default(),
@@ -83,20 +100,26 @@ pub fn choice_copy(label: String, hint: String) -> impl Bundle {
         Node::default(),
         Pickable::IGNORE,
         ClassList::new("ly-choice-copy"),
-        children![
-            (
+        Children::spawn((
+            Spawn((
                 Text::new(label),
                 Pickable::IGNORE,
                 TextLayout::linebreak(LineBreak::WordOrCharacter),
-                ClassList::new("ly-choice-title")
+                ClassList::new("ly-choice-title"),
+            )),
+            SpawnIter(
+                (!hint.is_empty())
+                    .then(|| {
+                        (
+                            Text::new(hint),
+                            Pickable::IGNORE,
+                            TextLayout::linebreak(LineBreak::WordOrCharacter),
+                            ClassList::new("ly-choice-detail"),
+                        )
+                    })
+                    .into_iter(),
             ),
-            (
-                Text::new(hint),
-                Pickable::IGNORE,
-                TextLayout::linebreak(LineBreak::WordOrCharacter),
-                ClassList::new("ly-choice-detail")
-            ),
-        ],
+        )),
     )
 }
 

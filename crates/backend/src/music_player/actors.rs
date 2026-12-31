@@ -20,7 +20,6 @@ pub(crate) use zone::hold_source_result;
 mod zone_manager;
 
 // 预留的 Actors（未来功能）
-mod audio_router;
 mod sample_rate_converter;
 mod spatial_audio_processor;
 
@@ -65,8 +64,6 @@ pub(crate) use zone::{Zone, ZoneArguments};
 pub(crate) use zone_manager::ZoneManager;
 
 // 预留导出（未来功能）
-#[allow(unused_imports)]
-pub use audio_router::AudioRouter;
 #[allow(unused_imports)]
 pub use sample_rate_converter::SampleRateConverter;
 #[allow(unused_imports)]

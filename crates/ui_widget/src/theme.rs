@@ -5,28 +5,9 @@
 //! 组件使用 ThemeBackgroundColor / ThemeBorderColor / ThemeFontColor 声明式绑定令牌，
 //! 系统自动将令牌解析为实际颜色并应用到实体。
 //!
-//! # ThemeFontColor + ThemedText 使用规则
-//!
-//! `ThemeFontColor` 利用 Bevy `Propagate` 机制向下传播 `TextColor`，
-//! 因自身携带 `PropagateOver::<TextColor>`，**不会**将颜色应用到自身所在节点。
-//!
-//! 正确用法：
-//! - **父节点**添加 `ThemeFontColor(token)` —— 作为颜色传播源
-//! - **子节点**（文字 `Text` / SVG 图标）添加 `ThemedText` —— 标记接收传播的 `TextColor`
-//!
-//! ```ignore
-//! // ✅ 正确：父容器传播，子节点接收
-//! (
-//!     ThemeFontColor(tokens::TEXT_MUTED),
-//!     children![
-//!         (svgs.search(), Node { width: px(14), height: px(14), ..default() }, ThemedText),
-//!         (Text::new("搜索..."), ui_text_font(14.0), ThemedText),
-//!     ],
-//! )
-//!
-//! // ❌ 错误：ThemeFontColor 放在叶子节点上，颜色不会生效
-//! (ThemeFontColor(token), Text::new("text")) // Text 不会被着色
-//! ```
+//! 容器用 [`ThemeFontColor`] 向后代传播文字色。叶子默认继承，
+//! 指定 [`ThemeTextColor`] 时只覆盖自身。单色图标由 [`crate::icon::IconColorPlugin`]
+//! 在主题和 CSS 更新之后统一读取最终的 [`TextColor`]。
 
 use std::fmt::Display;
 
@@ -46,11 +27,10 @@ use bevy::{
     picking::hover::Hovered,
     platform::collections::HashMap,
     prelude::*,
-    reflect::{Reflect, prelude::ReflectDefault},
+    reflect::Reflect,
     text::TextColor,
     ui::{BackgroundColor, BorderColor, BoxShadow, ShadowStyle, Val},
 };
-use bevy_resvg::prelude::{SvgColor, UiSvg};
 use smol_str::SmolStr;
 
 // ─── ThemeId ──────────────────────────────────────────────────
@@ -191,39 +171,16 @@ pub struct ThemeBackgroundColor(pub ThemeToken);
 #[reflect(Component, Clone)]
 pub struct ThemeBorderColor(pub ThemeToken);
 
-/// 主题字体色组件（传播源）。
-///
-/// 放在**父容器节点**上，通过 `Propagate<TextColor>` 向下传播颜色。
-/// 自身携带 `PropagateOver::<TextColor>`，因此**不会**给自身节点设置 `TextColor`——
-/// 只有子孙节点中带 `ThemedText` 标记的实体会接收到颜色。
-///
-/// 如需更新颜色，对同一实体重新 insert 新的 `ThemeFontColor` 即可触发 observer 重新传播。
+/// 容器向子孙传播文字色，跳过自身。重新插入即可更新。
 #[derive(Component, Clone, Debug, Reflect)]
-#[require(ThemedText, PropagateOver::<TextColor>::default())]
+#[require(PropagateOver::<TextColor>::default())]
 #[component(immutable)]
 #[reflect(Component, Clone)]
 pub struct ThemeFontColor(pub ThemeToken);
 
-/// 标记组件：标记接收 `ThemeFontColor` 传播颜色的叶子节点。
-///
-/// 添加到需要应用主题字体色的文字 (`Text`) 和 SVG 图标实体上。
-/// 该组件本身**不**携带 `PropagateOver<TextColor>`，因此会正常接收父节点传播下来的 `TextColor`。
-#[derive(Component, Default, Clone, Debug, Reflect)]
-#[reflect(Component, Clone, Default)]
-pub struct ThemedText;
-
-/// 主题文本色组件（叶子节点直接着色，仅小范围使用）。
-///
-/// 与 `ThemeFontColor` 不同，此组件直接设置自身的 `TextColor`，不通过 Propagate 传播。
-/// 用于叶子文本/SVG 实体直接绑定主题颜色令牌。
-///
-/// ```ignore
-/// // 直接给文本/SVG 着色（不需要父子结构）
-/// (Text::new("标题"), ThemeTextColor(tokens::TEXT_PRIMARY))
-/// (svgs.icon(), ThemeTextColor(tokens::TEXT_MUTED))
-/// ```
+/// 文字或图标独立着色，保持子孙原有的继承路径。
 #[derive(Component, Clone, Debug, Reflect)]
-#[require(TextColor)]
+#[require(TextColor, PropagateOver::<TextColor>::default())]
 #[component(immutable)]
 #[reflect(Component, Clone)]
 pub struct ThemeTextColor(pub ThemeToken);
@@ -277,8 +234,6 @@ pub enum Elevation {
     E3,
     /// 高层浮起（对话框）
     E4,
-    /// 与浅色和深色界面匹配的柔和浮层阴影。
-    SoftOverlay,
 }
 
 impl Elevation {
@@ -290,7 +245,6 @@ impl Elevation {
             Elevation::E2 => (2.0, -1.0, 8.0),
             Elevation::E3 => (4.0, -1.0, 16.0),
             Elevation::E4 => (8.0, -2.0, 24.0),
-            Elevation::SoftOverlay => (8.0, 0.0, 60.0),
         }
     }
 
@@ -350,7 +304,7 @@ pub(crate) fn on_changed_background(
     theme: Res<UiTheme>,
 ) {
     if let Ok((mut bg, theme_bg)) = q_theme_bg.get_mut(trigger.entity) {
-        bg.0 = theme.color(&theme_bg.0);
+        bg.set_if_neq(BackgroundColor(theme.color(&theme_bg.0)));
     }
 }
 
@@ -361,7 +315,7 @@ pub(crate) fn on_changed_border(
     theme: Res<UiTheme>,
 ) {
     if let Ok((mut border, theme_border)) = q_theme_border.get_mut(trigger.entity) {
-        border.set_all(theme.color(&theme_border.0));
+        border.set_if_neq(BorderColor::all(theme.color(&theme_border.0)));
     }
 }
 
@@ -375,22 +329,18 @@ pub(crate) fn on_changed_font_color(
     let entity = trigger.entity;
     if let Ok(theme_font) = q_theme_font.get(entity) {
         let color = theme.color(&theme_font.0);
-        commands.entity(entity).insert(Propagate(TextColor(color)));
+        commands.entity(entity).insert_if_neq(Propagate(TextColor(color)));
     }
 }
 
 /// 当 ThemeTextColor 被 insert 时，直接设置 TextColor。
 pub(crate) fn on_changed_text_color(
     trigger: On<Insert<ThemeTextColor>>,
-    mut q: Query<(&mut TextColor, &ThemeTextColor, Has<UiSvg>, Option<&mut SvgColor>)>,
+    mut q: Query<(&mut TextColor, &ThemeTextColor)>,
     theme: Res<UiTheme>,
 ) {
-    if let Ok((mut tc, theme_tc, has_svg, maybe_svg_color)) = q.get_mut(trigger.entity) {
-        let color = theme.color(&theme_tc.0);
-        tc.0 = color;
-        if has_svg && let Some(mut svg_color) = maybe_svg_color {
-            svg_color.0 = color;
-        }
+    if let Ok((mut tc, theme_tc)) = q.get_mut(trigger.entity) {
+        tc.set_if_neq(TextColor(theme.color(&theme_tc.0)));
     }
 }
 
@@ -402,27 +352,7 @@ pub(crate) fn on_changed_hover_bg(
 ) {
     if let Ok((mut bg, hover_bg, hovered)) = q.get_mut(trigger.entity) {
         let token = if hovered.0 { &hover_bg.hover } else { &hover_bg.normal };
-        bg.0 = theme.color(token);
-    }
-}
-
-fn resolve_box_shadow(elevation: Elevation, theme: &UiTheme) -> BoxShadow {
-    if elevation != Elevation::SoftOverlay {
-        return elevation.to_box_shadow(theme.color(&crate::tokens::SHADOW_COLOR));
-    }
-    let layer = |color, y, blur| ShadowStyle {
-        color,
-        x_offset: Val::ZERO,
-        y_offset: Val::Px(y),
-        spread_radius: Val::ZERO,
-        blur_radius: Val::Px(blur),
-    };
-    match theme.id() {
-        ThemeId::DarkFlat => BoxShadow(vec![layer(Color::srgba_u8(0, 0, 0, 71), 8.0, 60.0)]),
-        ThemeId::LightFlat => BoxShadow(vec![
-            layer(Color::srgba_u8(25, 45, 53, 10), 4.0, 12.0),
-            layer(Color::srgba_u8(25, 45, 53, 36), 20.0, 64.0),
-        ]),
+        bg.set_if_neq(BackgroundColor(theme.color(token)));
     }
 }
 
@@ -433,7 +363,7 @@ pub(crate) fn on_changed_box_shadow(
     theme: Res<UiTheme>,
 ) {
     if let Ok((mut shadow, theme_shadow)) = q.get_mut(trigger.entity) {
-        *shadow = resolve_box_shadow(theme_shadow.0, &theme);
+        shadow.set_if_neq(theme_shadow.0.to_box_shadow(theme.color(&crate::tokens::SHADOW_COLOR)));
     }
 }
 
@@ -444,7 +374,7 @@ pub(crate) fn hover_bg_system(
 ) {
     for (mut bg, hover_bg, hovered) in q.iter_mut() {
         let token = if hovered.0 { &hover_bg.hover } else { &hover_bg.normal };
-        bg.0 = theme.color(token);
+        bg.set_if_neq(BackgroundColor(theme.color(token)));
     }
 }
 
@@ -454,46 +384,35 @@ pub(crate) fn update_theme(
     mut q_bg: Query<(&mut BackgroundColor, &ThemeBackgroundColor)>,
     mut q_border: Query<(&mut BorderColor, &ThemeBorderColor)>,
     q_font: Query<(Entity, &ThemeFontColor)>,
-    mut q_text_color: Query<(
-        Entity,
-        &mut TextColor,
-        &ThemeTextColor,
-        Has<UiSvg>,
-        Option<&mut SvgColor>,
-    )>,
+    mut q_text_color: Query<(&mut TextColor, &ThemeTextColor)>,
     mut q_hover_bg: Query<(&mut BackgroundColor, &ThemeHoverBackgroundColor, &Hovered), Without<ThemeBackgroundColor>>,
     mut q_shadow: Query<(&mut BoxShadow, &ThemeBoxShadow)>,
     mut commands: Commands,
 ) {
-    info!("UiTheme changed, updating themed entities...");
     for (mut bg, theme_bg) in q_bg.iter_mut() {
-        bg.0 = theme.color(&theme_bg.0);
+        bg.set_if_neq(BackgroundColor(theme.color(&theme_bg.0)));
     }
 
     for (mut border, theme_border) in q_border.iter_mut() {
-        border.set_all(theme.color(&theme_border.0));
+        border.set_if_neq(BorderColor::all(theme.color(&theme_border.0)));
     }
 
     for (entity, theme_font) in q_font.iter() {
         let color = theme.color(&theme_font.0);
-        commands.entity(entity).insert(Propagate(TextColor(color)));
+        commands.entity(entity).insert_if_neq(Propagate(TextColor(color)));
     }
 
-    for (_entity, mut tc, theme_tc, has_svg, maybe_svg_color) in q_text_color.iter_mut() {
-        let color = theme.color(&theme_tc.0);
-        tc.0 = color;
-        if has_svg && let Some(mut svg_color) = maybe_svg_color {
-            svg_color.0 = color;
-        }
+    for (mut tc, theme_tc) in &mut q_text_color {
+        tc.set_if_neq(TextColor(theme.color(&theme_tc.0)));
     }
 
     for (mut bg, hover_bg, hovered) in q_hover_bg.iter_mut() {
         let token = if hovered.0 { &hover_bg.hover } else { &hover_bg.normal };
-        bg.0 = theme.color(token);
+        bg.set_if_neq(BackgroundColor(theme.color(token)));
     }
 
     for (mut shadow, theme_shadow) in q_shadow.iter_mut() {
-        *shadow = resolve_box_shadow(theme_shadow.0, &theme);
+        shadow.set_if_neq(theme_shadow.0.to_box_shadow(theme.color(&crate::tokens::SHADOW_COLOR)));
     }
 }
 
@@ -577,7 +496,6 @@ mod tests {
             &tokens::BADGE_TEXT_ON_COLOR,
             Color::srgba_u8(0xff, 0xff, 0xff, 255),
         );
-        assert_theme_color(&light, &tokens::TOAST_TEXT, Color::srgba_u8(0xff, 0xff, 0xff, 255));
         assert_theme_color(&light, &tokens::ORDINARY_DANGER, Color::srgb_u8(0xa2, 0x21, 0x32));
 
         let dark = UiTheme::from_id(ThemeId::DarkFlat);
@@ -591,7 +509,6 @@ mod tests {
             &tokens::BADGE_TEXT_ON_COLOR,
             Color::srgba_u8(0x20, 0x20, 0x22, 255),
         );
-        assert_theme_color(&dark, &tokens::TOAST_TEXT, Color::srgba_u8(0x20, 0x20, 0x22, 255));
         assert_theme_color(&dark, &tokens::ORDINARY_DANGER, Color::srgb_u8(0xff, 0xb0, 0xb3));
     }
 
@@ -599,13 +516,11 @@ mod tests {
     fn ordinary_theme_dark_colored_surface_text_tokens_stay_accessible() {
         let dark = UiTheme::from_id(ThemeId::DarkFlat);
         let shared_text_cases = [
+            (&tokens::TEXT_PRIMARY, &tokens::BG_CARD),
             (&tokens::BADGE_TEXT_ON_COLOR, &tokens::BADGE_BG_PRIMARY),
             (&tokens::BADGE_TEXT_ON_COLOR, &tokens::BADGE_BG_INFO),
             (&tokens::BADGE_TEXT_ON_COLOR, &tokens::BADGE_BG_SUCCESS),
             (&tokens::BADGE_TEXT_ON_COLOR, &tokens::BADGE_BG_DANGER),
-            (&tokens::TOAST_TEXT, &tokens::TOAST_BG_INFO),
-            (&tokens::TOAST_TEXT, &tokens::TOAST_BG_SUCCESS),
-            (&tokens::TOAST_TEXT, &tokens::TOAST_BG_DANGER),
         ];
 
         for (text_token, background_token) in shared_text_cases {
@@ -613,7 +528,6 @@ mod tests {
         }
 
         assert_theme_contrast_at_least(&dark, &tokens::BADGE_TEXT_WARNING, &tokens::BADGE_BG_WARNING, 4.5);
-        assert_theme_contrast_at_least(&dark, &tokens::TOAST_TEXT_WARNING, &tokens::TOAST_BG_WARNING, 4.5);
     }
 
     #[test]
@@ -631,76 +545,52 @@ mod tests {
     }
 
     #[test]
-    fn soft_overlay_shadow_tracks_theme_changes() {
+    fn checkbox_mark_is_legible_in_the_frame_the_page_selects_it() {
         let mut app = App::new();
-        app.insert_resource(UiTheme::from_id(ThemeId::LightFlat));
-        app.add_plugins(ThemePlugin);
-        let entity = app.world_mut().spawn(ThemeBoxShadow(Elevation::SoftOverlay)).id();
-        app.update();
-        assert_eq!(app.world().get::<BoxShadow>(entity).unwrap().0.len(), 2);
-        app.insert_resource(UiTheme::from_id(ThemeId::DarkFlat));
-        app.update();
-        let shadow = &app.world().get::<BoxShadow>(entity).unwrap().0;
-        assert_eq!(shadow.len(), 1);
-        assert_eq!(shadow[0].color, Color::srgba_u8(0, 0, 0, 71));
+        app.insert_resource(UiTheme::from_id(ThemeId::DarkFlat))
+            .add_plugins((ThemePlugin, crate::CheckboxPlugin));
+        let control = app
+            .world_mut()
+            .spawn(crate::checkbox((), Spawn(Text::new("Exact"))))
+            .id();
+        app.add_systems(Update, move |world: &mut World| {
+            crate::design_system::set_checked(world, control, true)
+        });
+        let frame = app.world().get::<Children>(control).unwrap()[0];
+        let mark = app.world().get::<Children>(frame).unwrap()[0];
+
+        for id in [ThemeId::DarkFlat, ThemeId::LightFlat] {
+            app.insert_resource(UiTheme::from_id(id));
+            app.update();
+            let world = app.world();
+            let fill = world.get::<BackgroundColor>(frame).unwrap().0;
+            let ink = world.get::<BorderColor>(mark).unwrap().bottom;
+            assert_eq!(world.get::<Visibility>(mark), Some(&Visibility::Inherited));
+            assert_eq!(fill, world.resource::<UiTheme>().color(&tokens::ACCENT));
+            assert!(contrast_ratio(ink, fill) >= 4.5);
+        }
     }
 
     #[test]
-    fn theme_text_color_updates_svg_color_on_insert() {
+    fn icon_tint_follows_the_final_text_color_and_keeps_original_artwork() {
+        use crate::icon::{IconColorPlugin, PreserveIconColors};
+        use bevy_resvg::prelude::{SvgColor, UiSvg};
+
         let mut app = App::new();
-        app.insert_resource(UiTheme::from_id(ThemeId::LightFlat));
-        app.add_plugins(ThemePlugin);
-
-        let entity = app
-            .world_mut()
-            .spawn((
-                UiSvg(Default::default()),
-                Node::default(),
-                ThemeTextColor(tokens::ACCENT),
-            ))
-            .id();
-
-        app.update();
-
-        let expected = UiTheme::from_id(ThemeId::LightFlat).color(&tokens::ACCENT);
-        assert_eq!(
-            app.world().entity(entity).get::<TextColor>().map(|c| c.0),
-            Some(expected)
-        );
-        assert_eq!(
-            app.world().entity(entity).get::<SvgColor>().map(|c| c.0),
-            Some(expected)
-        );
-    }
-
-    #[test]
-    fn theme_text_color_updates_svg_color_when_theme_changes() {
-        let mut app = App::new();
-        app.insert_resource(UiTheme::from_id(ThemeId::LightFlat));
-        app.add_plugins(ThemePlugin);
-
-        let entity = app
-            .world_mut()
-            .spawn((
-                UiSvg(Default::default()),
-                Node::default(),
-                ThemeTextColor(tokens::TEXT_SECONDARY),
-            ))
-            .id();
-
-        app.update();
-
-        app.insert_resource(UiTheme::from_id(ThemeId::DarkFlat));
-        app.update();
-
-        let expected = UiTheme::from_id(ThemeId::DarkFlat).color(&tokens::TEXT_SECONDARY);
-        assert_eq!(
-            app.world().entity(entity).get::<TextColor>().map(|c| c.0),
-            Some(expected)
-        );
-        assert_eq!(
-            app.world().entity(entity).get::<SvgColor>().map(|c| c.0),
-            Some(expected)
-        );
+        app.insert_resource(UiTheme::from_id(ThemeId::LightFlat))
+            .add_plugins((ThemePlugin, IconColorPlugin));
+        let icon = || (UiSvg::default(), ThemeTextColor(tokens::TEXT_SECONDARY));
+        let tinted = app.world_mut().spawn(icon()).id();
+        let original = app.world_mut().spawn((icon(), PreserveIconColors)).id();
+        let unchanged = app.world().get::<SvgColor>(original).unwrap().0;
+        for id in [ThemeId::LightFlat, ThemeId::DarkFlat] {
+            let theme = UiTheme::from_id(id);
+            let expected = theme.color(&tokens::TEXT_SECONDARY);
+            app.insert_resource(theme);
+            app.update();
+            assert_eq!(app.world().get::<TextColor>(tinted).unwrap().0, expected);
+            assert_eq!(app.world().get::<SvgColor>(tinted).unwrap().0, expected);
+            assert_eq!(app.world().get::<SvgColor>(original).unwrap().0, unchanged);
+        }
     }
 }

@@ -1,13 +1,13 @@
 use bevy::{prelude::*, ui_widgets::observe};
-use bevy_flair::prelude::ClassList;
 use ui_widget::{
-    TapActivate, ThemeTextColor,
-    controls::spinner::spinner_sized,
-    design_system::{ButtonKind, touch_button},
-    tokens,
+    TapActivate,
+    controls::spinner::{Spinner, spinner_sized},
+    design_system::{self as ds, ButtonKind},
+    focus, retained,
 };
 
 use super::super::browse_refresh;
+use crate::ui::widget::empty_state::catalog_status_title;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui::view) enum ReadStatus {
@@ -17,18 +17,13 @@ pub(in crate::ui::view) enum ReadStatus {
 }
 
 #[derive(Component)]
-enum StatusControl {
-    Spinner,
-    Retry,
-}
-
-#[derive(Component)]
 pub(in crate::ui::view) struct SharedReadRetry;
 
-pub(in crate::ui::view) fn spawn_panel(
+pub(super) fn spawn_panel(
     world: &mut World,
     parent: Entity,
     label: impl Bundle,
+    status: ReadStatus,
     retry: Option<(Entity, String)>,
 ) -> Entity {
     let panel = spawn_status(world, parent, label, 88.0);
@@ -36,8 +31,8 @@ pub(in crate::ui::view) fn spawn_panel(
         append_retry(world, panel, caption, move |world| {
             browse_refresh::request_refresh(world, owner)
         });
-        update_controls(world, panel, ReadStatus::Loading);
     }
+    update_controls(world, panel, status);
     panel
 }
 
@@ -47,7 +42,7 @@ pub(in crate::ui::view) fn spawn_status(
     label: impl Bundle,
     min_height: f32,
 ) -> Entity {
-    let panel = world
+    world
         .spawn((
             ChildOf(parent),
             Node {
@@ -59,29 +54,9 @@ pub(in crate::ui::view) fn spawn_status(
                 row_gap: px(8),
                 ..default()
             },
-            children![
-                (
-                    StatusControl::Spinner,
-                    Node {
-                        display: Display::None,
-                        ..default()
-                    },
-                    children![spinner_sized(16.0, ())],
-                ),
-                (
-                    label,
-                    TextFont {
-                        font_size: FontSize::Px(15.0),
-                        ..default()
-                    },
-                    TextLayout::justify(Justify::Center),
-                    ThemeTextColor(tokens::TEXT_PRIMARY),
-                    ClassList::new("ordinary-library-status-title"),
-                ),
-            ],
+            children![catalog_status_title(label)],
         ))
-        .id();
-    panel
+        .id()
 }
 
 pub(in crate::ui::view) fn append_retry(
@@ -90,14 +65,11 @@ pub(in crate::ui::view) fn append_retry(
     caption: String,
     retry: impl Fn(&mut World) + Send + Sync + Clone + 'static,
 ) -> Entity {
-    let container = world
-        .spawn((ChildOf(panel), StatusControl::Retry, Node::default()))
-        .id();
     world
         .spawn((
-            ChildOf(container),
+            ChildOf(panel),
             SharedReadRetry,
-            touch_button(caption, ButtonKind::Secondary, None),
+            ds::labelled_button(caption, ButtonKind::Secondary, None),
             observe(move |_: On<TapActivate>, mut commands: Commands| {
                 let retry = retry.clone();
                 commands.queue(move |world: &mut World| retry(world));
@@ -107,24 +79,17 @@ pub(in crate::ui::view) fn append_retry(
 }
 
 pub(in crate::ui::view) fn update_controls(world: &mut World, panel: Entity, status: ReadStatus) {
-    let Some(children) = world.get::<Children>(panel) else {
-        return;
-    };
-    let controls: Vec<_> = children
-        .iter()
-        .filter_map(|child| {
-            let visible = match world.get::<StatusControl>(child)? {
-                StatusControl::Spinner => status == ReadStatus::Loading,
-                StatusControl::Retry => status == ReadStatus::Failed,
-            };
-            Some((child, if visible { Display::Flex } else { Display::None }))
-        })
-        .collect();
-    for (control, display) in controls {
-        if let Some(mut node) = world.get_mut::<Node>(control)
-            && node.display != display
-        {
-            node.display = display;
-        }
+    let spinner = retained::rows::<Spinner>(world, panel).next().map(|(entity, _)| entity);
+    if let Some(spinner) = spinner {
+        ds::set_flex_visible(world, spinner, status == ReadStatus::Loading);
+    } else if status == ReadStatus::Loading {
+        let spinner = world.spawn(spinner_sized(16.0, ())).id();
+        world.entity_mut(panel).insert_children(0, &[spinner]);
+    }
+    let retry = retained::rows::<SharedReadRetry>(world, panel)
+        .next()
+        .map(|(entity, _)| entity);
+    if let Some(retry) = retry {
+        focus::set_flex(world, retry, status == ReadStatus::Failed, panel);
     }
 }

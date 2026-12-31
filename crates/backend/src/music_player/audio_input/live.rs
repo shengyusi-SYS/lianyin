@@ -158,6 +158,10 @@ impl Drop for LiveInput {
 }
 
 impl LiveFeed {
+    pub(super) fn has_readers(&self) -> bool {
+        self.ring.has_readers()
+    }
+
     pub(crate) fn set_program(&self, program: Option<LiveProgram>) {
         use lianyin_share::user_text::{SEARCH_MAX_CHARACTERS, is_allowed_single_line_character};
 

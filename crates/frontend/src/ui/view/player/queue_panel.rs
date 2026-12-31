@@ -21,26 +21,17 @@ pub(super) fn install(app: &mut App) {
         .add_systems(PostUpdate, fit_queue_above_keyboard.before(bevy::ui::UiSystems::Layout));
 }
 fn fit_queue_above_keyboard(
-    keyboard: Option<Res<crate::plugin::safe_area::KeyboardOcclusion>>,
-    insets: Option<Res<SafeAreaInsets>>,
+    insets: Option<Res<ds::OverlayViewportInsets>>,
     panels: Query<(&QueuePanel, &panel_host::PanelHost, &Visibility)>,
     mut bodies: Query<&mut Node>,
 ) {
-    let keyboard = keyboard.as_deref().map_or(0.0, |keyboard| keyboard.0);
-    let safe_bottom = insets
-        .as_deref()
-        .filter(|insets| insets.initialized)
-        .map_or(0.0, |insets| insets.structural_bottom.max(insets.navigation_bottom));
+    let bottom = insets.as_deref().map_or(0., |v| v.bottom);
     for (panel, host, visibility) in &panels {
         if *visibility == Visibility::Hidden {
             continue;
         }
         if let Ok(mut node) = bodies.get_mut(panel.body) {
-            let padding = px(if host.fullscreen {
-                keyboard.max(safe_bottom)
-            } else {
-                0.0
-            });
+            let padding = px(if host.fullscreen { bottom } else { 0. });
             if node.padding.bottom != padding {
                 node.padding.bottom = padding;
             }

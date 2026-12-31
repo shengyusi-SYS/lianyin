@@ -126,7 +126,6 @@ fn project(world: &World, input: &mut SceneInput) {
     input.geometry.detail_scale = scale;
     input.cover = Some(assets.covers[state.preview].clone());
     input.palette = palette(spec);
-    input.playing = state.playing;
     let font = |serif: bool, size: f32, bold: bool| TextFont {
         font: if serif {
             FontSource::Family("Noto Serif CJK SC".into())
@@ -284,7 +283,7 @@ pub(super) fn inspect(world: &mut World) -> Value {
         .collect::<Vec<_>>();
     json!({"waterSize":s.water_size.to_array(),"viewport":s.viewport.to_array(),"sourceCover":format!("{:?}",s.source_cover),"captures":captures,"words":words,
         "budget":{"scale":settings.render_scale,"adaptive":settings.adaptive,"manualFps":settings.manual_fps,"dynamic":settings.dynamic},
-        "presentation":{"settled":s.settled,"activity":s.activity,"coverMix":s.cover_mix,"textAlpha":s.text_alpha,"clock":s.clock,"reflectionClock":s.reflection_clock,"renderedClock":s.rendered_clock},
+        "presentation":{"settled":s.settled,"coverMix":s.cover_mix,"textAlpha":s.text_alpha,"clock":s.clock,"reflectionClock":s.reflection_clock,"renderedClock":s.rendered_clock},
         "textureLimit":world.resource::<RenderDevice>().limits().max_texture_dimension_2d,
         "glassUpdates":world.resource::<bevy_liquid_glass::GlassStatistics>().backdrop_updates,
         "frame":world.resource::<bevy::diagnostic::FrameCount>().0})

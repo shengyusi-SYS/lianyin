@@ -22,13 +22,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use bevy::{ecs::world::CommandQueue, prelude::*, ui_widgets::observe};
 use lianyin_share::structs::{
     catalog_metadata::{
-        CatalogGroupChoice, CatalogMetadata, CatalogMetadataDifference, CatalogUpdateCounts, CatalogUpdateDecision,
-        CatalogUpdateFailedScope, CatalogUpdateFailedScopeKind, CatalogUpdateFailure, CatalogUpdatePhase,
-        CatalogUpdateTarget, CatalogUpdateView, MetadataGroup,
+        CatalogGroupChoice, CatalogMetadata, CatalogMetadataDifference, CatalogUpdateDecision,
+        CatalogUpdateFailedScopeKind, CatalogUpdateFailure, CatalogUpdatePhase, CatalogUpdateTarget, CatalogUpdateView,
+        MetadataGroup,
     },
     invoke::{
-        CancelCatalogUpdateInvoke, DecideCatalogUpdateInvoke, EnsureCoversInvoke, FetchRemoteCoversInvoke,
-        GetCatalogUpdateInvoke, InvokeSenderTrait, RetryCatalogUpdateInvoke, StartCatalogUpdateInvoke,
+        CancelCatalogUpdateInvoke, DecideCatalogUpdateInvoke, GetCatalogUpdateInvoke, InvokeSenderTrait,
+        RetryCatalogUpdateInvoke, StartCatalogUpdateInvoke,
     },
     music::{ArtistCredit, CatalogIdentifier, CatalogIdentifierKind, MusicId},
 };
@@ -50,10 +50,13 @@ pub(crate) struct StartCatalogUpdate(pub CatalogUpdateTarget);
 pub(crate) struct PresentCatalogUpdate(pub CatalogUpdateView);
 
 #[derive(Event)]
-pub(crate) struct OpenCatalogUpdate(pub CatalogUpdateTarget);
+struct OpenCatalogUpdate {
+    target: CatalogUpdateTarget,
+    opener: Entity,
+}
 
 #[derive(Event)]
-struct ShowCatalogUpdate(CatalogUpdateTarget);
+struct ShowCatalogUpdate(CatalogUpdateTarget, Entity);
 
 /// Every saved catalog scope hands its original initial operation to the same
 /// consumer. Emit revisions win over late initial replies.
@@ -88,7 +91,6 @@ struct CatalogUpdateUi {
     starting: HashSet<CatalogUpdateTarget>,
     stopping: HashSet<String>,
     removed_libraries: HashSet<String>,
-    requested_covers: Option<(String, lianyin_share::structs::music::MusicId, [String; 4])>,
 }
 
 impl CatalogUpdateUi {
@@ -249,7 +251,7 @@ struct ReviewRenderKey {
     revision: u64,
     track: usize,
     busy: bool,
-    draft: Vec<CatalogGroupChoice>,
+    draft: Vec<(MetadataGroup, bool)>,
 }
 
 #[derive(Event, Clone)]
@@ -260,7 +262,7 @@ struct CatalogDialogAction {
     action: ReviewAction,
 }
 
-#[derive(Clone)]
+#[derive(Component, Clone)]
 enum ReviewAction {
     Decide(CatalogUpdateDecision),
     Choose(CatalogGroupChoice),
@@ -281,6 +283,7 @@ impl Plugin for CatalogUpdateDialogPlugin {
             .add_observer(on_open)
             .add_observer(on_show)
             .add_observer(on_changed)
+            .add_observer(review::activate)
             .add_observer(on_action)
             .add_observer(on_removed)
             .add_observer(on_stop)
@@ -296,7 +299,6 @@ impl Plugin for CatalogUpdateDialogPlugin {
                     library_dialog::sync_visibility,
                     target_panel::initialize,
                     target_panel::refresh,
-                    presentation::adapt_windows,
                     controls::initialize_controls,
                     initialize_target_status,
                     refresh_target_status,
@@ -350,7 +352,8 @@ fn on_changed(event: On<CatalogUpdateChanged>, mut ui: ResMut<CatalogUpdateUi>) 
 }
 
 fn on_open(event: On<OpenCatalogUpdate>, mut commands: Commands, mut ui: ResMut<CatalogUpdateUi>) {
-    let target = event.0.clone();
+    let target = event.target.clone();
+    let opener = event.opener;
     if ui.target_removed(&target) {
         return;
     }
@@ -383,8 +386,8 @@ fn on_open(event: On<OpenCatalogUpdate>, mut commands: Commands, mut ui: ResMut<
                 let show = world
                     .get_resource::<CatalogUpdateUi>()
                     .is_some_and(|ui| ui.opening.as_deref() == Some(&request));
-                if show {
-                    world.trigger(ShowCatalogUpdate(target));
+                if show && world.entities().contains(opener) {
+                    world.trigger(ShowCatalogUpdate(target, opener));
                 }
             }
             Err(error) => {
@@ -401,8 +404,6 @@ fn on_show(
     mut commands: Commands,
     mut ui: ResMut<CatalogUpdateUi>,
     popup: Query<Entity, With<PopupLayer>>,
-    icons: Res<ResSvgIcons>,
-    i18n: Res<I18n>,
 ) {
     let Ok(layer) = popup.single() else {
         return;
@@ -415,22 +416,22 @@ fn on_show(
     }
     ui.selected = Some(event.0.clone());
     ui.track_index = usize::MAX;
-    ui.requested_covers = None;
     ui.opening = None;
     let session = uuid::Uuid::now_v7().to_string();
     ui.session = Some(session.clone());
-    let (_, parts) = presentation::window(&mut commands, layer, 600.0);
-    let title = i18n.t("catalog-update-review-title");
-    let close = i18n.t("close");
-    let header_icons = icons.icons.clone();
-    commands
-        .entity(parts.header)
-        .insert(Children::spawn(SpawnWith(move |parent: &mut ChildSpawner| {
-            presentation::header(parent, title, String::new(), None, header_icons, close);
-        })));
-    commands
-        .entity(parts.body)
-        .insert((CatalogUpdateDialogState { session }, parts));
+    let (root, parts) = presentation::window(&mut commands, layer, "catalog-update-review");
+    let opener = event.1;
+    commands.queue(move |world: &mut World| {
+        let parent = world
+            .query::<&ChildOf>()
+            .query(world)
+            .iter_ancestors(opener)
+            .find(|&entity| world.get::<ds::ModalParts>(entity).is_some());
+        if let Some(parent) = parent {
+            crate::ui::popup::cover_parent_dialog(world, root, parent, opener);
+        }
+    });
+    commands.entity(parts.body).insert(CatalogUpdateDialogState { session });
 }
 
 fn close_review_session(commands: &mut Commands, session: String) {
@@ -566,7 +567,6 @@ fn on_removed(
     }
     ui.session = None;
     ui.track_index = 0;
-    ui.requested_covers = None;
     ui.selected = None;
     ui.opening = None;
 }
@@ -683,7 +683,6 @@ fn on_action(
                             ui.retire(old_id);
                             if visible {
                                 ui.track_index = usize::MAX;
-                                ui.requested_covers = None;
                             }
                         }
                     }
@@ -926,61 +925,60 @@ fn ended(phase: CatalogUpdatePhase) -> bool {
     matches!(phase, CatalogUpdatePhase::Finished | CatalogUpdatePhase::Aborted)
 }
 
-struct ReviewPanel {
-    action: CatalogDialogAction,
-    display_name: String,
-    phase: CatalogUpdatePhase,
-    counts: CatalogUpdateCounts,
-    complete: bool,
-    failed: bool,
-    failure: Option<CatalogUpdateFailure>,
-    failed_scopes: Vec<CatalogUpdateFailedScope>,
-    difference: Option<CatalogMetadataDifference>,
-    track_position: usize,
-    track_count: usize,
-    tracks: Vec<CatalogMetadataDifference>,
-    drafts: Vec<CatalogGroupChoice>,
-    busy: bool,
+/// Borrow one live revision while materializing the dialog. Only the controls'
+/// selected values for this track survive between frames, in the render key.
+struct ReviewPanel<'a> {
+    view: &'a CatalogUpdateView,
+    difference: Option<&'a CatalogMetadataDifference>,
+    key: &'a ReviewRenderKey,
 }
 
 fn render_dialog(
-    mut ui: ResMut<CatalogUpdateUi>,
+    ui: Res<CatalogUpdateUi>,
     roots: Query<(
         Entity,
         Ref<CatalogUpdateDialogState>,
-        &presentation::WindowParts,
+        &ChildOf,
         Option<&ReviewRenderKey>,
     )>,
+    shells: Query<&ds::DialogShell>,
+    controls: Query<Entity, review::RefreshTarget>,
     i18n: Res<I18n>,
     icons: Res<ResSvgIcons>,
     mut commands: Commands,
 ) {
-    let changed = ui.is_changed();
-    if !roots
-        .iter()
-        .any(|(_, state, ..)| ui.session.as_deref() == Some(&state.session) && (changed || state.is_added()))
-    {
+    let Some(session) = ui.session.as_deref() else {
+        return;
+    };
+    let Some((root, state, parent, rendered)) = roots.iter().find(|(_, state, ..)| state.session == session) else {
+        return;
+    };
+    if !ui.is_changed() && !state.is_added() {
         return;
     }
+    let container = parent.parent();
     let Some(view) = ui.current() else {
-        for (root, state, _parts, _rendered) in &roots {
-            if ui.session.as_deref() != Some(&state.session) || (!changed && !state.is_added()) {
-                continue;
-            }
-            let Some(target) = ui.selected.clone() else {
-                continue;
-            };
-            let label = i18n.t("catalog-update-action");
-            let message = i18n.t("catalog-update-no-current");
-            commands.entity(root).despawn_children().with_children(move |parent| {
-                parent.spawn((
-                    Text::new(message),
-                    TextFont {
-                        font_size: bevy::text::FontSize::Px(14.0),
-                        ..default()
-                    },
-                    ThemeTextColor(tokens::TEXT_PRIMARY),
-                ));
+        if !state.is_added() && rendered.is_none() {
+            return;
+        }
+        let (Some(target), Ok(parts)) = (ui.selected.clone(), shells.get(container)) else {
+            return;
+        };
+        let label = i18n.t("catalog-update-action");
+        let message = i18n.t("catalog-update-no-current");
+        let title = i18n.t("catalog-update-review-title");
+        let close = i18n.t("close");
+        commands.entity(parts.header).despawn_children().insert(children![
+            ui_widget::dialog_heading_copy(title, None),
+            ds::dialog_close_button(close, icons.icons.x()),
+        ]);
+        commands.entity(parts.footer).despawn_children();
+        commands
+            .entity(root)
+            .remove::<ReviewRenderKey>()
+            .despawn_children()
+            .with_children(move |parent| {
+                parent.spawn(presentation::text(message, 14.0, tokens::TEXT_PRIMARY));
                 parent.spawn((
                     ds::labelled_button(label, ds::ButtonKind::Secondary, None),
                     observe(move |_: On<TapActivate>, mut commands: Commands| {
@@ -988,172 +986,86 @@ fn render_dialog(
                     }),
                 ));
             });
-        }
         return;
     };
-    if ui.session.is_none() {
-        return;
-    }
     let index = ui.track_index;
-    let cover_request = view
+    let draft = view
         .differences
         .get(index)
-        .filter(|difference| {
-            difference
-                .groups
-                .iter()
-                .any(|group| group.group == MetadataGroup::Covers)
+        .and_then(|difference| {
+            let (revision, choices) = ui.drafts.get(&view.operation_id)?;
+            (*revision == view.revision).then(|| {
+                choices
+                    .iter()
+                    .filter(|choice| choice.remote_music_id == difference.remote_music_id)
+                    .map(|choice| (choice.group, choice.accept))
+                    .collect()
+            })
         })
-        .map(|difference| {
-            (
-                &view.operation_id,
-                &difference.music_id,
-                [
-                    difference.current.meta.cover_hash.as_str(),
-                    difference.current.meta.album_cover_hash.as_str(),
-                    difference.incoming.meta.cover_hash.as_str(),
-                    difference.incoming.meta.album_cover_hash.as_str(),
-                ],
-            )
-        });
-    let requested = ui
-        .requested_covers
-        .as_ref()
-        .map(|(operation, music, hashes)| (operation, music, hashes.each_ref().map(String::as_str)));
-    if cover_request != requested {
-        if let Some((_, _, hashes)) = &cover_request {
-            let endpoint_id = ui.current().and_then(|view| match &view.source {
-                lianyin_share::structs::catalog_metadata::CatalogUpdateSource::Peer { endpoint_id } => {
-                    Some(endpoint_id.clone())
-                }
-                _ => None,
-            });
-            let current: Vec<_> = hashes[..2]
-                .iter()
-                .filter(|hash| !hash.is_empty())
-                .map(|hash| (*hash).to_owned())
-                .collect();
-            let incoming: Vec<_> = hashes[2..]
-                .iter()
-                .filter(|hash| !hash.is_empty())
-                .map(|hash| (*hash).to_owned())
-                .collect();
-            commands.trigger(AsyncTask::spawn(async move |ivk| {
-                let _ = ivk
-                    .ensure_covers(EnsureCoversInvoke {
-                        cover_hashes: current,
-                        ..Default::default()
-                    })
-                    .await;
-                if let Some(endpoint_id) = endpoint_id {
-                    let _ = ivk
-                        .fetch_remote_covers(FetchRemoteCoversInvoke {
-                            endpoint_id,
-                            cover_hashes: incoming,
-                        })
-                        .await;
-                }
-                Ok(CommandQueue::default())
-            }));
-        }
-        ui.requested_covers = cover_request
-            .map(|(operation, music, hashes)| (operation.clone(), music.clone(), hashes.map(str::to_owned)));
-    }
-    let Some(view) = ui.current() else {
-        return;
+        .unwrap_or_default();
+    let key = ReviewRenderKey {
+        operation: view.operation_id.clone(),
+        revision: view.revision,
+        track: index,
+        busy: ui.busy.contains(&view.operation_id),
+        draft,
     };
-    for (root, state, parts, rendered) in &roots {
-        if ui.session.as_deref() != Some(&state.session) || (!changed && !state.is_added()) {
-            continue;
-        }
-        let key = ReviewRenderKey {
-            operation: view.operation_id.clone(),
-            revision: view.revision,
-            track: ui.track_index,
-            busy: ui.busy.contains(&view.operation_id),
-            draft: ui
-                .drafts
-                .get(&view.operation_id)
-                .filter(|(revision, _)| *revision == view.revision)
-                .map(|(_, choices)| choices.clone())
-                .unwrap_or_default(),
-        };
-        if rendered.is_some_and(|rendered| *rendered == key) {
-            continue;
-        }
-        let controls_only = rendered.is_some_and(|rendered| {
-            rendered.operation == key.operation && rendered.revision == key.revision && rendered.track == key.track
-        });
-        let panel = ReviewPanel {
-            action: CatalogDialogAction {
-                session: state.session.clone(),
-                operation_id: view.operation_id.clone(),
-                revision: view.revision,
-                action: ReviewAction::Next,
-            },
-            display_name: view.display_name.clone(),
-            phase: view.phase,
-            counts: view.counts.clone(),
-            complete: view.enumeration_complete,
-            failed: view.counts.failed > 0,
-            failure: view.failure,
-            failed_scopes: view.failed_scopes.clone(),
-            difference: view.differences.get(ui.track_index).cloned(),
-            track_position: ui.track_index,
-            track_count: view.differences.len(),
-            tracks: if controls_only || view.differences.get(ui.track_index).is_some() {
-                Vec::new()
+    if rendered == Some(&key) {
+        return;
+    }
+    let controls_only = rendered.is_some_and(|current| {
+        current.operation == key.operation && current.revision == key.revision && current.track == key.track
+    });
+    let updates = controls_only.then(|| controls.iter().collect::<Vec<_>>());
+    let i18n = i18n.clone();
+    let icons = icons.icons.clone();
+    commands.queue(move |world: &mut World| {
+        world.resource_scope(|world, ui: Mut<CatalogUpdateUi>| {
+            let Some(state) = world.get::<CatalogUpdateDialogState>(root) else {
+                return;
+            };
+            if ui.session.as_deref() != Some(&state.session) || ui.track_index != key.track {
+                return;
+            }
+            let Some(view) = ui
+                .current()
+                .filter(|view| view.operation_id == key.operation && view.revision == key.revision)
+            else {
+                return;
+            };
+            let panel = ReviewPanel {
+                view,
+                difference: view.differences.get(key.track),
+                key: &key,
+            };
+            if let Some(entities) = updates {
+                review::refresh_controls(world, entities, &panel, &i18n);
             } else {
-                view.differences.clone()
-            },
-            drafts: ui
-                .drafts
-                .get(&view.operation_id)
-                .filter(|(revision, _)| *revision == view.revision)
-                .map(|(_, choices)| choices.clone())
-                .unwrap_or_default(),
-            busy: ui.busy.contains(&view.operation_id),
-        };
-        let i18n = i18n.clone();
-        let icons = icons.icons.clone();
-        let parts = *parts;
-        commands.queue(move |world: &mut World| {
-            let valid = world
-                .get::<CatalogUpdateDialogState>(root)
-                .is_some_and(|state| state.session == panel.action.session);
-            let current = world.get_resource::<CatalogUpdateUi>().is_some_and(|ui| {
-                ui.current().is_some_and(|view| {
-                    view.operation_id == panel.action.operation_id && view.revision == panel.action.revision
-                })
-            });
-            if !valid || !current {
-                return;
-            }
-            if controls_only {
-                review::refresh_controls(world, parts.root, &panel, &i18n);
-                world.entity_mut(root).insert(key);
-                return;
-            }
-            if let Some(container) = world.get::<ChildOf>(parts.header).map(|parent| parent.parent()) {
+                let Some(&parts) = world.get::<ds::DialogShell>(container) else {
+                    return;
+                };
                 if let Some(mut node) = world.get_mut::<Node>(container) {
-                    node.width = Val::Px(if ended(panel.phase) { 480.0 } else { 600.0 });
+                    let width = px(if ended(view.phase) { 480 } else { 600 });
+                    if node.width != width {
+                        node.width = width;
+                    }
                 }
+                for entity in [parts.header, parts.body, parts.footer] {
+                    world.entity_mut(entity).despawn_children();
+                }
+                world
+                    .entity_mut(parts.header)
+                    .with_children(|parent| review::header(parent, &panel, &i18n, icons.clone()));
+                world
+                    .entity_mut(parts.body)
+                    .with_children(|parent| review::body(parent, &panel, &i18n, icons));
+                world
+                    .entity_mut(parts.footer)
+                    .with_children(|parent| review::footer(parent, &panel, &i18n));
             }
             world.entity_mut(root).insert(key);
-            for entity in [parts.header, parts.body, parts.footer] {
-                world.entity_mut(entity).despawn_children();
-            }
-            world
-                .entity_mut(parts.header)
-                .with_children(|parent| review::header(parent, &panel, &i18n, icons.clone()));
-            world
-                .entity_mut(parts.body)
-                .with_children(|parent| review::body(parent, &panel, &i18n, icons));
-            world
-                .entity_mut(parts.footer)
-                .with_children(|parent| review::footer(parent, &panel, &i18n));
         });
-    }
+    });
 }
 
 #[cfg(test)]

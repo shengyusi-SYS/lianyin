@@ -2,9 +2,10 @@
     width: 100%; min-height: 176px; padding: 24px 12px; gap: 8px;
     flex-direction: column; align-items: center; justify-content: center; flex-shrink: 0;
 }
+.catalog-empty-title, .catalog-empty-hint { line-height: 1.5; }
 .catalog-empty-title { max-width: 100%; font-size: 15px; font-weight: 600; color: var(--ly-ink); }
 .catalog-empty-hint { max-width: 100%; font-size: 13px; color: var(--ly-muted); }
-.musiclist-tabs { justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+.musiclist-tabs { justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
 .musiclist-rows .musiclist-grid { display: flex; flex-direction: column; align-items: stretch; row-gap: 8px; }
 .musiclist-rows .musiclist-grid > * { flex-shrink: 0; }
 .musiclist-rows .musiclist-grid > * > :first-child {
@@ -50,4 +51,28 @@
     .cache-file-play .ordinary-library-source-copy { align-self: end; }
     .cache-file-play .ordinary-library-caption { font-size: 12px; }
     .cache-toolbar > .ordinary-library-caption { font-size: 13px; }
+}
+
+/* Metadata windows use the standard dialog barrier, scrolling body and theme. */
+.ly-ordinary .catalog-update-dialog, .ly-ordinary .catalog-update-review { border-radius: 16px; }
+.ly-ordinary .catalog-update-dialog .ly-standard-dialog-header { padding: 24px 24px 16px; }
+.ly-ordinary .catalog-update-dialog .ly-standard-dialog-header .ly-dialog-title { font-size: 22px; line-height: 30px; }
+.ly-ordinary .catalog-update-review .ly-standard-dialog-header > .icon-button:first-child { margin: -6px 0px 0px -8px; }
+.ly-ordinary .catalog-update-review .ly-standard-dialog-body { padding-right: 34px; row-gap: 16px; }
+.ly-ordinary .catalog-update-dialog .ly-standard-dialog-body { padding: 8px 24px 24px; }
+.ly-ordinary .catalog-update-dialog .ly-standard-dialog-footer { padding: 16px 24px; }
+.catalog-update-head { min-height: 53px; }
+.catalog-update-all { min-height: 44px; margin: -4px 0px; }
+@media (max-width: 767px) {
+  .ly-ordinary .catalog-update-dialog, .ly-ordinary .catalog-update-review { border-radius: 13px; }
+  .ly-ordinary .catalog-update-dialog .ly-standard-dialog-header { padding: 20px 20px 12px; }
+  .ly-ordinary .catalog-update-dialog .ly-standard-dialog-body { padding: 8px 20px 20px; }
+  .ly-ordinary .catalog-update-dialog .ly-standard-dialog-footer { padding: 12px 20px; flex-direction: column; align-items: stretch; }
+  .ly-ordinary .catalog-update-dialog .ly-standard-dialog-header .ly-dialog-title { font-size: 20px; line-height: 27px; }
+  .ly-ordinary .catalog-update-review .ly-standard-dialog-body { padding-right: 28px; }
+  .catalog-update-head { min-height: 61px; }
+  .catalog-update-all { margin: 0px; }
+  .catalog-update-selection { width: 100%; flex-direction: row; justify-content: space-between; flex-grow: 0; }
+  .catalog-update-actions { width: 100%; }
+  .ly-ordinary .catalog-update-actions > .button { flex-grow: 1; }
 }

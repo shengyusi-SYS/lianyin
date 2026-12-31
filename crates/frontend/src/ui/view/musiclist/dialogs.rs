@@ -52,7 +52,7 @@ pub(super) fn on_open_delete_dialog(
         popup_layer,
         title.as_str(),
         420.0,
-        icons.icons.x(),
+        (i18n.t("close"), icons.icons.x()),
         SpawnWith(move |body: &mut ChildSpawner| {
             body.spawn((
                 Text::new(confirm_msg),

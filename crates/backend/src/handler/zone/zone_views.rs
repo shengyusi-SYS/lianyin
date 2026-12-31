@@ -100,6 +100,11 @@ impl Handler {
             revision: config.collaboration.revision,
             info,
             output_levels: config.output_levels,
+            output_channels: if viewer == host {
+                config.output_channels
+            } else {
+                Default::default()
+            },
             output_device_names: config.output_device_names,
             members: config.collaboration.members,
             joins: config

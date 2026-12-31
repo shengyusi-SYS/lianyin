@@ -1,6 +1,6 @@
 use crate::router_setup::{R_ALBUM_DETAIL, R_ARTIST_DETAIL};
 use crate::ui::catalog_source::{DetailRouteTarget, detail_route};
-use crate::ui::widget::pooled_card_grid::{AlbumCardItem, ArtistCardItem, CardItem, detail_route_for_card};
+use crate::ui::widget::pooled_card_grid::{AlbumCardItem, ArtistCardItem, CardItem};
 
 #[test]
 fn detail_page_contract_related_cards_use_shared_detail_route_helper() {
@@ -47,8 +47,8 @@ fn detail_page_contract_related_cards_use_shared_detail_route_helper() {
     assert_eq!(artist_route, R_ARTIST_DETAIL);
     assert_eq!(artist_params.raw("name"), Some("artist-name"));
 
-    let (album_card_route, album_card_params) = detail_route_for_card(&album_item);
-    let (artist_card_route, artist_card_params) = detail_route_for_card(&artist_item);
+    let (album_card_route, album_card_params) = album_item.route();
+    let (artist_card_route, artist_card_params) = artist_item.route();
 
     assert_eq!(album_card_route, album_route);
     assert_eq!(album_card_params.raw("name"), Some("album-object"));
@@ -73,7 +73,7 @@ fn artist_route_identity_detail_card_uses_raw_empty_artist_name() {
         avatar_cover_hash: String::new(),
     });
 
-    let (route, params) = detail_route_for_card(&artist_item);
+    let (route, params) = artist_item.route();
 
     assert_eq!(route, R_ARTIST_DETAIL);
     assert_eq!(params.raw("name"), Some(""));

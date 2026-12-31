@@ -3,16 +3,19 @@
 //! 展示所有歌单的卡片网格，支持新建歌单弹窗。
 //! 支持本地/收藏/远程 Tab 切换。
 //!
+use crate::ui::view::catalog_header;
 use std::collections::HashSet;
 
 pub(crate) mod card;
 #[cfg(test)]
 mod cover_contract_tests;
 pub(crate) mod favorite_sync_projection;
+pub(super) mod form;
 mod import_batch;
 mod import_dialog;
 mod loaders;
 mod observers;
+pub(super) use observers::{apply_remote_read, sync_remote_sources};
 
 use crate::plugin::{
     AsyncTask,
@@ -243,15 +246,13 @@ impl Plugin for MusiclistsPlugin {
             .add_observer(import_dialog::request_close_import_dialog)
             .add_observer(import_dialog::close_import_dialog_for_destroyed_owner)
             .add_observer(import_dialog::dismiss_import_dialog)
-            .add_observer(observers::on_remote_musiclists_changed)
             .add_observer(observers::on_musiclist_tab_changed)
             .add_observer(observers::on_musiclist_changed)
             .add_observer(observers::on_favorited_content_changed)
             .add_observer(musiclist_detail_dialog::on_open_musiclist_detail_dialog)
             .add_observer(musiclist_detail_dialog::on_favorited_detail_changed)
-            .add_observer(musiclist_detail_dialog::on_musiclist_detail_tab_changed)
             .add_observer(musiclist_detail_dialog::on_export_directory_selected)
-            .add_observer(musiclist_detail_dialog::on_musiclist_cover_selected)
+            .add_observer(form::on_musiclist_cover_selected)
             .add_observer(observers::on_import_file_selected)
             .add_observer(crate::ui::view::musiclist_detail_dialog::on_ml_share_toggle);
     }
@@ -395,12 +396,12 @@ pub fn build(world: &mut World, parent: Entity, _params: &PageArgs) -> Entity {
         Children::spawn(SpawnWith(move |parent: &mut ChildSpawner| {
             parent.spawn((
                 Name::new("musiclists_header"),
-                super::music::catalog_header(),
+                catalog_header::toolbar(),
                 children![
-                    super::music::catalog_back(&i18n, &icons_arc),
+                    catalog_header::back(&i18n, &icons_arc),
                     (
-                        super::music::catalog_heading(),
-                        children![super::music::catalog_title(title)],
+                        catalog_header::heading(),
+                        children![catalog_header::toolbar_title(title)],
                     ),
                     (
                         Node::default(),
@@ -434,20 +435,11 @@ pub fn build(world: &mut World, parent: Entity, _params: &PageArgs) -> Entity {
                 children![
                     (
                         MusiclistTabBar,
-                        Node {
-                            min_width: Val::ZERO,
-                            ..default()
-                        },
-                        children![ui_widget::compact_tab_bar(
-                            &[local_tab.as_str(), favorites_tab.as_str()],
-                            0
-                        )],
+                        ui_widget::compact_tab_bar(&[local_tab.as_str(), favorites_tab.as_str()], 0),
                     ),
                     (
                         Name::new("musiclist-view-toggle"),
-                        ds::icon_button_root(switch_label, ButtonKind::Ghost),
-                        Node::default(),
-                        children![ds::button_icon(switch_icon)],
+                        ds::icon_button_bundle(switch_label, switch_icon, ButtonKind::Ghost),
                         bevy::ui_widgets::observe(switch_display),
                     ),
                 ],
@@ -581,9 +573,9 @@ mod tests {
         );
         let bar = app
             .world_mut()
-            .query_filtered::<&Children, With<super::MusiclistTabBar>>()
+            .query_filtered::<Entity, With<super::MusiclistTabBar>>()
             .single(app.world())
-            .unwrap()[0];
+            .unwrap();
         app.world_mut().trigger(ui_widget::TabChanged {
             tab_bar_entity: bar,
             index: 2,

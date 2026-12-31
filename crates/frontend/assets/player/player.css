@@ -4,6 +4,7 @@
 @import "../native-ui/tracks.css";
 @import "queue.css";
 @import "zone.css";
+@import "zone-channels.css";
 @import "audio-overlay.css";
 .player { --ly-font-body:15px; --ly-font-title:24px; --ly-control-height:44px; --ly-radius-control:10px; --ly-radius-panel:20px; --ly-radius-dialog:16px; --ly-space:20px; width:100%; height:100%; min-height:0px; overflow:clip; color:var(--ly-ink); font-size:calc(14 * var(--player-unit)); line-height:1.428571; }
 .player-content { width:100%; height:100%; min-height:0px; flex-direction:column; padding:var(--player-top-inset) var(--player-right-inset) var(--player-bottom-inset) var(--player-left-inset); gap:calc(12 * var(--player-unit)); }
@@ -34,16 +35,17 @@
 .player-cover-section { height:auto; width:100%; align-items:center; justify-content:center; }
 .player-cover-frame { max-width:100%; aspect-ratio:1; width:var(--player-cover-size); height:var(--player-cover-size); flex-shrink:0; }
 .player-cover-slot { width:100%; height:100%; align-items:center; justify-content:center; }
-.player-track-copy { width:auto; max-width:calc(560 * var(--player-unit)); align-self:center; flex-grow:1; flex-basis:0px; min-width:0px; flex-direction:column; align-items:flex-start; }
+.player-track-copy { width:auto; max-width:calc(560 * var(--player-unit)); align-self:center; flex-grow:1; flex-shrink:1; flex-basis:0px; min-width:0px; flex-direction:column; align-items:flex-start; }
 /* Native UI clipping belongs on the text's parent; short titles keep their natural height. */
 .player-title-clip { width:100%; min-width:0px; max-height:calc(2.28 * var(--player-title-size)); overflow:clip; flex-shrink:0; }
 .player-title { width:100%; flex-shrink:0; max-width:100%; font-size:var(--player-title-size); line-height:1.14; font-weight:500; color:var(--ly-ink); }
 .player-artist-clip { margin-top:calc(12 * var(--player-unit)); width:100%; min-width:0px; max-height:var(--player-artist-limit); overflow:clip; flex-shrink:0; }
 .player-artist { width:100%; flex-shrink:0; max-width:100%; font-size:calc(20 * var(--player-reading-unit)); line-height:1.4; color:var(--ly-muted); }
-.player-meta { margin-top:calc(6 * var(--player-unit)); max-width:100%; min-width:0px; align-items:center; gap:calc(4 * var(--player-unit)); }
-.player .button.ghost.player-path { height:auto; min-height:calc(24 * var(--player-unit)); min-width:0px; max-width:100%; flex-shrink:0; gap:calc(4 * var(--player-unit)); padding:0px calc(4 * var(--player-unit)); border-width:0px; }
+.player-meta { margin-top:calc(6 * var(--player-unit)); height:var(--player-meta-height); max-width:100%; min-width:0px; flex-shrink:0; align-items:center; gap:calc(4 * var(--player-unit)); }
+.player .button.ghost.player-path { height:100%; min-height:0px; min-width:0px; max-width:100%; flex-shrink:0; gap:calc(4 * var(--player-unit)); padding:0px calc(4 * var(--player-unit)); border-width:0px; overflow:clip; }
 .player-path > .icon { width:calc(12 * var(--player-unit)); height:calc(12 * var(--player-unit)); flex-shrink:0; color:var(--ly-muted); }
-.player-album, .player-path .audio-path-caption { font-size:calc(14 * var(--player-reading-unit)); line-height:1.500000; color:rgb(from var(--ly-ink) r g b / 64%); }
+.player-path:disabled > .icon { color:transparent; }
+.player-album, .player-path .audio-path-caption { font-size:calc(14 * var(--player-reading-unit)); line-height:1.500000; color:rgb(from var(--ly-ink) r g b / 64%); -bevy-line-break:no-wrap; }
 .player-now-lyric { outline-width:0px; outline-offset:0px; outline-color:var(--ly-accent); width:100%; max-width:calc(560 * var(--player-unit)); margin-top:var(--player-preview-margin); padding-top:var(--player-preview-padding); border-top:calc(1 * var(--player-unit)) solid var(--ly-border); align-items:center; column-gap:calc(14 * var(--player-unit)); }
 .player-now-dot { width:calc(4 * var(--player-unit)); height:calc(4 * var(--player-unit)); flex-shrink:0; border-radius:calc(2 * var(--player-unit)); background-color:var(--ly-accent); }
 /* Reserve one line for each preview so a lyric change preserves the layout. */
@@ -56,8 +58,7 @@
 .player-now-arrow { width:calc(18 * var(--player-unit)); height:calc(18 * var(--player-unit)); flex-shrink:0; color:rgb(from var(--ly-ink) r g b / 40%); font-size:calc(18 * var(--player-unit)); }
 .player-now-lyric:focus-visible { outline-width:calc(2 * var(--player-unit)); outline-color:var(--ly-accent); outline-offset:calc(3 * var(--player-unit)); }
 .player-now-lyric:hover .player-now-arrow { width:calc(18 * var(--player-unit)); height:calc(18 * var(--player-unit)); flex-shrink:0; color:var(--ly-accent); }
-.player-lyrics-view { max-width:calc(920 * var(--player-unit)); align-self:center; position:absolute; top:0px; left:0px; right:0px; margin-left:auto; margin-right:auto; width:100%; height:100%; min-height:0px; padding-top:calc(12 * var(--player-unit)); display:none; flex-direction:column; gap:calc(20 * var(--player-unit)); }
-.player-lyrics-view.is-active { display:flex; }
+.player-lyrics-view { max-width:calc(920 * var(--player-unit)); align-self:center; position:absolute; top:0px; left:0px; right:0px; margin-left:auto; margin-right:auto; width:100%; height:100%; min-height:0px; padding-top:calc(12 * var(--player-unit)); flex-direction:column; gap:calc(20 * var(--player-unit)); }
 .player-track-lockup { align-items:center; gap:4px; flex-shrink:0; min-height:44px; }
 .player-track-lockup .player-return-cover { border-radius:calc(6 * var(--player-unit)); width:calc(36 * var(--player-unit)); height:calc(36 * var(--player-unit)); min-width:calc(36 * var(--player-unit)); overflow:clip; }
 .player-thumbnail { width:calc(36 * var(--player-unit)); height:calc(36 * var(--player-unit)); }
@@ -87,10 +88,16 @@
 .player-transport { align-items:center; justify-content:center; column-gap:var(--player-transport-gap); }
 .player-main-controls { align-items:center; justify-content:center; column-gap:var(--player-controls-gap); }
 .player.has-overlay .player-brand, .player.has-overlay .player-empty-hint { display:none; }
-.player-timeline, .player-transport, .player-more-menu, .player-dock { display:flex; }
-.player.overlay-only .player-timeline, .player.overlay-only .player-transport, .player.overlay-only .player-more-menu { display:none; }
+/* Bevy skips hidden subtrees when tabbing. Display alone only removes layout.
+   The timeline parent keeps its independent live/seek visibility. */
+.player-timeline, .player-dock { display:flex; }
+.player-transport, .player-more-menu, .player-transport .button.ghost { display:flex; visibility:inherited; }
+.player-timeline .ly-slider-control { visibility:inherited; }
+.player.overlay-only .player-timeline { display:none; }
+.player.overlay-only .player-timeline .ly-slider-control { visibility:hidden; }
+.player.overlay-only .player-transport, .player.overlay-only .player-more-menu,
+.player.standalone-input .player-transport .button.ghost, .player.standalone-input .player-more-menu { display:none; visibility:hidden; }
 .player.overlay-only .player-console-row { display:flex; }
-.player.standalone-input .player-transport .button.ghost, .player.standalone-input .player-more-menu { display:none; }
 .player .player-timeline .ly-slider-control:disabled .ly-slider-thumb { display:none; }
 .player .player-play { width:calc(60 * var(--player-unit)); height:calc(60 * var(--player-unit)); min-width:calc(60 * var(--player-unit)); background-color:var(--ly-accent); color:var(--ly-on-accent); }
 .player .player-play { transform:scale(1); }
@@ -98,15 +105,13 @@
 .player .button.ghost:not(:disabled):active { background-color:rgb(from var(--ly-ink) r g b / 9%); }
 .player-header, .player-header .icon-button, .player-track-lockup .icon-button, .player .player-play { min-height:var(--player-touch-size); }
 .player-header .icon-button, .player-track-lockup .icon-button, .player .player-play { min-width:var(--player-touch-size); }
-.player-transport > .icon-button, .player-main-controls > .icon-button:not(.player-play), .player-track-actions > .icon-button, .player-output-actions > .icon-button, .player-more-menu, .player-more-menu > .icon-button { min-width:var(--player-control-size); min-height:var(--player-touch-size); }
+.player-transport > .icon-button, .player-main-controls > .icon-button:not(.player-play), .player-track-actions > .icon-button, .player-output-actions > .icon-button, .player-auxiliary > .icon-button, .player-more-menu, .player-more-menu > .icon-button { min-width:var(--player-control-size); min-height:var(--player-touch-size); }
 .player .player-play:hover { background-color:rgb(from var(--ly-accent) r g b / 88%); }
 .player .player-play:disabled { background-color:rgb(from var(--ly-accent) r g b / 45%); color:rgb(from var(--ly-on-accent) r g b / 55%); }
 .player-play .player-icon-stack { width:calc(26 * var(--player-unit)); height:calc(26 * var(--player-unit)); }
 .player-play .player-loading { width:100%; height:100%; }
 .player-mode-on { color:var(--ly-accent); }
-.player-auxiliary { width:100%; align-items:center; }
-.player-auxiliary > .player-track-actions { flex-grow:1; column-gap:0px; justify-content:space-between; }
-.player-auxiliary > .player-output-actions { flex-grow:2; column-gap:0px; justify-content:space-between; }
+.player-auxiliary { width:100%; align-items:center; justify-content:space-between; }
 
 /* Immersive chrome uses only local control decoration over the scene. Keep the
    slider's layout and hit area shared with Glass, including during hover. */

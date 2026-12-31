@@ -129,6 +129,7 @@ pub(super) fn modes(i18n: I18n, icons: &SvgIconsArc, active: Choice) -> impl Bun
             ] {
                 let option = ThemeOption::Mode(mode);
                 let card = (
+                    Name::new(key),
                     ClassList::new("ordinary-theme-mode-preview"),
                     Node {
                         height: Val::Vw(19.0),

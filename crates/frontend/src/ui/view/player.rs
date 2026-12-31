@@ -79,6 +79,7 @@ pub(crate) fn request_zone_panel(opener: Entity, commands: &mut Commands) {
 
 mod zone_panel;
 use crate::ui::widget::current_music_like as like;
+use crate::ui::widget::playback_cover::PlaybackCoverRequest;
 mod layout;
 pub(crate) use layout::PlayerAppearance;
 mod lyrics;
@@ -177,6 +178,14 @@ fn preload_stylesheet(world: &mut World) {
     stylesheet(world);
 }
 
+pub(crate) fn surface_classes(world: &World) -> bevy_flair::prelude::ClassList {
+    let mut classes = bevy_flair::prelude::ClassList::new("player");
+    if world.contains_resource::<crate::ui::viewport::TouchControls>() {
+        classes.add("ly-touch");
+    }
+    classes
+}
+
 /// Keep the page and its dialog styles loaded across route departures.
 pub(crate) fn stylesheet(world: &mut World) -> Handle<bevy_flair::prelude::StyleSheet> {
     use bevy_flair::prelude::StyleSheet;
@@ -218,9 +227,6 @@ struct PlayerPageProgressSection;
 
 #[derive(Component, Default, Clone)]
 struct PlayerPageLiveStatus;
-
-#[derive(Component, Default, Clone)]
-struct PlayerPageActions;
 
 #[derive(Component, Default, Clone)]
 pub(crate) struct PlayerPageCover;
@@ -359,7 +365,7 @@ pub fn build(world: &mut World, parent: Entity, _params: &PageArgs) -> Entity {
                 overflow: Overflow::clip(),
                 ..default()
             },
-            ClassList::new("player"),
+            surface_classes(world),
             Styled::new(stylesheet),
             PropagateStop::<TextColor>::default(),
             PropagateStop::<TextFont>::default(),
@@ -692,10 +698,8 @@ fn sync_player_page_controls(ui: &mut PlayerPageUi, source: PlaybackMediaSource)
         if next_cover.is_none()
             && let Some(music_id) = music_id
         {
-            ui.commands.trigger(AsyncTask::spawn(async move |ivk| {
-                let _ = source.ensure_cover(&ivk, String::new(), Some(music_id)).await;
-                Ok(CommandQueue::default())
-            }));
+            ui.commands
+                .trigger(PlaybackCoverRequest::new(source, String::new(), Some(music_id)).task());
         }
     }
     if ui.cover.0.as_deref() == next_cover && !demand_changed {
@@ -795,10 +799,11 @@ fn load_player_page_cover_task(hash: String, owner: Entity, request: u64, source
             )
         })
         .await?;
-        if missing {
-            let _ = source.ensure_cover(&ivk, hash.clone(), None).await;
-        }
-        let mut cq = CommandQueue::default();
+        let mut cq = if missing {
+            PlaybackCoverRequest::new(source, hash.clone(), None).fetch(&ivk).await
+        } else {
+            CommandQueue::default()
+        };
         cq.push(move |world: &mut World| finish_player_page_cover(world, hash, owner, request, decoded));
         Ok(cq)
     })
@@ -1436,6 +1441,8 @@ mod tests {
             assert_eq!(style.get(&format!("--player-{key}-inset")), Some(value));
         }
         app.world_mut().clear_trackers();
+        // A new OS observation with identical visible edges must not re-style the page.
+        app.world_mut().resource_mut::<SafeAreaInsets>().generation += 1;
         apply_player_page_pane_visibility(app.world_mut(), PlayerPagePane::Cover);
         assert!(
             !app.world()
@@ -2216,7 +2223,6 @@ mod tests {
     // T2: actual navigation feedback -> page consumer, without executing IO.
     #[test]
     fn pending_navigation_retains_player_text_cover_and_palette() {
-        use bevy_flair::prelude::ClassList;
         use lianyin_share::structs::player_state::{PlaybackBackgroundIdentity, PlaybackSourceProjection};
 
         let (mut world, ids) = setup_world(
@@ -2225,9 +2231,7 @@ mod tests {
             PlaybackOrderMode::Sequential,
         );
         let empty = world.spawn((super::sections::EmptyState, Node::default())).id();
-        let lyrics = world
-            .spawn((super::chrome::LyricsView, ClassList::new("player-lyrics-view")))
-            .id();
+        let lyrics = world.spawn((super::chrome::LyricsView, Node::default())).id();
         let progress = world
             .spawn((super::PlayerPageProgressSection, Visibility::Inherited))
             .id();
@@ -2320,7 +2324,7 @@ mod tests {
             },
         );
         assert_eq!(world.get::<Node>(empty).unwrap().display, Display::None);
-        assert!(world.get::<ClassList>(lyrics).unwrap().contains("is-active"));
+        assert_eq!(world.get::<Node>(lyrics).unwrap().display, Display::Flex);
         assert_eq!(world.get::<Visibility>(progress), Some(&Visibility::Inherited));
         assert!(world.get::<bevy::ui::InteractionDisabled>(ids.progress).is_some());
         assert_eq!(world.get::<Text>(ids.title).unwrap().0, "Song A");
@@ -3119,7 +3123,6 @@ mod tests {
     #[test]
     fn lyrics_toggle_preserves_content_and_like_action_across_layouts() {
         use super::{chrome, sections};
-        use bevy_flair::prelude::ClassList;
         let mut app = player_layout_test_app();
         app.add_observer(chrome::on_action);
         let root = named_entity(&mut app, "player_page");
@@ -3145,11 +3148,8 @@ mod tests {
         let order = named_entity(&mut app, "player-order");
         let transport = app.world().get::<ChildOf>(repeat).unwrap().parent();
         let left = named_entity(&mut app, "player_page_track_actions_section");
-        let console = app
-            .world_mut()
-            .query_filtered::<Entity, With<chrome::ConsoleRow>>()
-            .single(app.world())
-            .unwrap();
+        let zone = named_entity(&mut app, "player-region");
+        let right = app.world().get::<ChildOf>(zone).unwrap().parent();
         let auxiliary = app
             .world_mut()
             .query_filtered::<Entity, With<chrome::AuxiliaryRow>>()
@@ -3165,10 +3165,10 @@ mod tests {
                 PrimaryWindow,
             ))
             .id();
-        for (width, stale_width, expected_parent, auxiliary_display) in [
-            (1280, 390.0, console, Display::None),
-            (390, 1280.0, auxiliary, Display::Flex),
-            (1280, 390.0, console, Display::None),
+        for (width, stale_width, track_parent, output_parent, auxiliary_display) in [
+            (1280, 390.0, left, right, Display::None),
+            (390, 1280.0, auxiliary, auxiliary, Display::Flex),
+            (1280, 390.0, left, right, Display::None),
         ] {
             app.world_mut()
                 .get_mut::<Window>(window)
@@ -3192,9 +3192,10 @@ mod tests {
                 PlayerPagePane::Lyrics
             );
             assert_eq!(app.world().get::<Visibility>(layer), Some(&Visibility::Hidden));
-            assert!(app.world().get::<ClassList>(lyrics).unwrap().contains("is-active"));
+            assert_eq!(app.world().get::<Node>(lyrics).unwrap().display, Display::Flex);
             assert!(app.world().get::<bevy::ui::InteractionDisabled>(show).is_some());
-            assert_eq!(app.world().get::<ChildOf>(left).unwrap().parent(), expected_parent);
+            assert_eq!(app.world().get::<ChildOf>(like).unwrap().parent(), track_parent);
+            assert_eq!(app.world().get::<ChildOf>(zone).unwrap().parent(), output_parent);
             assert_eq!(app.world().get::<Node>(auxiliary).unwrap().display, auxiliary_display);
             let transport_children = app.world().get::<Children>(transport).unwrap();
             assert_eq!(transport_children.first(), Some(&repeat));
@@ -3209,14 +3210,20 @@ mod tests {
                 PlayerPagePane::Cover
             );
             assert_eq!(app.world().get::<Visibility>(layer), Some(&Visibility::Inherited));
-            assert!(!app.world().get::<ClassList>(lyrics).unwrap().contains("is-active"));
+            assert_eq!(app.world().get::<Node>(lyrics).unwrap().display, Display::None);
+            assert!(
+                app.world()
+                    .get::<bevy::input_focus::tab_navigation::TabNavigationDisabled>(lyrics)
+                    .unwrap()
+                    .0
+            );
             assert!(app.world().get::<bevy::ui::InteractionDisabled>(show).is_none());
         }
     }
 
     #[test]
     fn player_page_pane_equivalent_frame_preserves_change_ticks() {
-        use bevy_flair::prelude::{ClassList, InlineStyle};
+        use bevy_flair::prelude::InlineStyle;
         let mut app = player_layout_test_app();
         app.world_mut().spawn((
             Window {
@@ -3228,7 +3235,7 @@ mod tests {
         apply_player_page_pane_visibility(app.world_mut(), PlayerPagePane::Lyrics);
         let root = named_entity(&mut app, "player_page");
         let lyrics = named_entity(&mut app, "player-lyrics-view");
-        let left = named_entity(&mut app, "player_page_track_actions_section");
+        let like = named_entity(&mut app, "player-like");
         let layer = app
             .world_mut()
             .query_filtered::<Entity, With<super::sections::CoverLayer>>()
@@ -3237,8 +3244,8 @@ mod tests {
         app.world_mut().clear_trackers();
         apply_player_page_pane_visibility(app.world_mut(), PlayerPagePane::Lyrics);
         assert!(!app.world().entity(root).get_ref::<InlineStyle>().unwrap().is_changed());
-        assert!(!app.world().entity(lyrics).get_ref::<ClassList>().unwrap().is_changed());
+        assert!(!app.world().entity(lyrics).get_ref::<Node>().unwrap().is_changed());
         assert!(!app.world().entity(layer).get_ref::<Visibility>().unwrap().is_changed());
-        assert!(!app.world().entity(left).get_ref::<ChildOf>().unwrap().is_changed());
+        assert!(!app.world().entity(like).get_ref::<ChildOf>().unwrap().is_changed());
     }
 }

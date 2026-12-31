@@ -660,45 +660,10 @@ impl SqliteStore {
                 let tracks = self.catalog_complete_refs(&scope, "artist", id, artist_name, None)?;
                 self.order_directory_tracks(tracks, &sort.field, &sort.order)
             }
-            CompleteSourceDescriptor::RemoteLibrary {
-                endpoint_id,
-                library_id,
-                include_children,
-                play_scope,
-                sort,
-                visible_tracks,
-                ..
-            } => {
-                let filter = crate::db::queue_source::remote_filter(
-                    endpoint_id,
-                    library_id,
-                    *include_children,
-                    *play_scope,
-                    sort,
-                );
-                if let Some(queue) = self.find_queue_by_source(
-                    &lianyin_share::structs::music_list::SourceType::RemoteLibraryWorkspaceSnapshot,
-                    &filter,
-                )? {
-                    return self.list_tracks(&queue.id);
-                }
-                anyhow::ensure!(
-                    !visible_tracks.is_empty(),
-                    "Remote library source is not materialized yet"
-                );
-                Ok(visible_tracks.clone())
+            CompleteSourceDescriptor::RemoteLibrary { .. } => {
+                anyhow::bail!("Remote library sources must be resolved by the handler")
             }
         }
-    }
-    pub(crate) fn list_tracks(&self, id: &str) -> Result<Vec<CatalogTrackRef>> {
-        Ok(self
-            .read_list_submission_entries(id)?
-            .into_iter()
-            .map(|(_, item)| CatalogTrackRef {
-                music_id: item.music_id,
-                member_id: item.local_member_id,
-            })
-            .collect())
     }
 }
 

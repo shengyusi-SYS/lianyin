@@ -26,10 +26,12 @@ pub(super) enum Action {
 pub(super) struct AuxiliaryLeft;
 #[derive(Component, Default, Clone)]
 pub(super) struct AuxiliaryRight;
+/// Portrait lays out the actual actions in one row. Hiding a button only
+/// changes display, so the split between the two desktop groups stays stable.
 #[derive(Component, Default, Clone)]
-pub(super) struct AuxiliaryRow;
-#[derive(Component, Default, Clone)]
-pub(super) struct ConsoleRow;
+pub(super) struct AuxiliaryRow {
+    pub track_count: usize,
+}
 #[derive(Component, Default, Clone)]
 pub(super) struct Dock;
 #[derive(Component, Default, Clone)]
@@ -270,9 +272,9 @@ pub(super) fn footer(icons: &SvgIconsArc, i18n: &I18n) -> impl Scene {
                 -- PlayerPageLiveStatus Node::default() Visibility::Hidden Pickable::IGNORE
                 ClassList::new("player-live-status")
                 Text::new(live_status) TextLayout::justify(Justify::Center)
-                -- ConsoleRow Node::default() ClassList::new("player-console-row")
+                -- Node::default() ClassList::new("player-console-row")
                 Children [
-                    AuxiliaryLeft PlayerPageActions Name::new("player_page_track_actions_section") Node::default() ClassList::new("player-track-actions") Children [
+                    AuxiliaryLeft Name::new("player_page_track_actions_section") Node::default() ClassList::new("player-track-actions") Children [
                         @ds::icon_button(i18n.t("player-like"), (), ButtonKind::Ghost)
                         PlayerPageLikeButton ~{shortcuts::Binding(KeyCode::KeyL)} like::CurrentMusicLikeButton Name::new("player-like")
                         Children [
@@ -289,10 +291,7 @@ pub(super) fn footer(icons: &SvgIconsArc, i18n: &I18n) -> impl Scene {
                     ]
                 ]
             ]
-            // One flexible gap inside the left group, one here, two on the right.
-            // Reparenting the groups keeps anchors and keyboard focus stable on rotation.
-            -- AuxiliaryRow Node::default() ClassList::new("player-auxiliary")
-            Children [ Node { flex_grow:1.0 } Pickable::IGNORE ]
+            -- AuxiliaryRow::default() Node { display:Display::None } ClassList::new("player-auxiliary")
         ]
     }
 }

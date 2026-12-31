@@ -244,6 +244,7 @@ pub(super) async fn dispatch(client: &InvokeClient, command: ZoneCommand, reques
         | ZoneCommand::Delete { zone }
         | ZoneCommand::AddOutput { zone, .. }
         | ZoneCommand::RemoveOutput { zone, .. }
+        | ZoneCommand::SetChannels { zone, .. }
         | ZoneCommand::SetTransport { zone, .. }
         | ZoneCommand::SetSource { zone, .. }
         | ZoneCommand::SetMixing { zone, .. } => zone,
@@ -346,9 +347,10 @@ pub(super) async fn dispatch(client: &InvokeClient, command: ZoneCommand, reques
                 .map_err(backend_error)?;
             return Ok(json!({"name": name, "zone_id": inputs.zone_id, "status": "updated", "mixing": inputs.mixing}));
         }
-        ZoneCommand::SetTransport { .. } | ZoneCommand::SetSource { .. } => {
+        ZoneCommand::SetChannels { .. } | ZoneCommand::SetTransport { .. } | ZoneCommand::SetSource { .. } => {
             use lianyin_share::structs::player_state::ZonePreference;
             let preference = match command {
+                ZoneCommand::SetChannels { changes, .. } => ZonePreference::Channels(changes),
                 ZoneCommand::SetTransport { preference, .. } => ZonePreference::Transport(preference),
                 ZoneCommand::SetSource { preference, .. } => ZonePreference::Source(preference),
                 _ => unreachable!(),

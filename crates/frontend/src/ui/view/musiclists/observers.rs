@@ -22,29 +22,22 @@ use lianyin_share::structs::emit::{FavoriteContentUpdateKind, MusiclistChangeKin
 use lianyin_share::structs::invoke::{
     CancelMusiclistImportDraftInvoke, CloneRemoteMusiclistInvoke, CreateMusiclistImportDraftInvoke,
     CreateMusiclistImportDraftReturn, CreateMusiclistInvoke, FavoriteRemoteMusiclistInvoke, InvokeSenderTrait,
+    RemoteBrowseReadFailure,
 };
 use lianyin_share::structs::musiclist_display::MusicListDisplayMeta;
 use lianyin_share::structs::sharing::SharedContentType;
-use ui_widget::{
-    TapActivate, ThemeBackgroundColor, ThemeBorderColor, ThemeTextColor, controls::toast::ShowToast, tokens,
-};
+use ui_widget::{TapActivate, controls::toast::ShowToast};
 
 use crate::{
-    plugin::{
-        AsyncTask,
-        back_navigation::PrivateBackReadiness,
-        svg_icon::{ResSvgIcons, SvgIconsArc},
-    },
+    plugin::{AsyncTask, back_navigation::PrivateBackReadiness, svg_icon::ResSvgIcons},
     router_setup::R_MUSICLIST_DETAIL,
     ui::{
         popup::PopupLayer,
-        ui_event::{FavoritedContentChanged, MusiclistChangedEvent, RemoteSharedMusiclistsChanged, WarningEvent},
+        ui_event::{FavoritedContentChanged, MusiclistChangedEvent, WarningEvent},
         view::content_actions::{
             MusiclistImportPathSelected, ReportMusiclistImportActionFailed, musiclist_import_origin_is_current,
         },
-        view::musiclist_detail_dialog::{
-            MusiclistDetailDialogTarget, OpenMusiclistDetailDialog, dialog_field_with_hint, remote_clone_notice,
-        },
+        view::musiclist_detail_dialog::{MusiclistDetailDialogTarget, OpenMusiclistDetailDialog, remote_clone_notice},
         widget::pooled_card_grid::RemoteCoverContext,
     },
 };
@@ -56,39 +49,9 @@ use super::{
         MusiclistCardControl, MusiclistCardTarget, RemoteMusiclistCardTarget,
         musiclist_card_display_data_with_remote_context, remote_musiclist_card_bundle,
     },
+    form,
     loaders::{load_favorited_musiclists_task, load_local_musiclists_task},
-    musiclist_grid,
 };
-
-pub(super) fn remote_musiclist_tab_cache_entries(
-    payload: &[lianyin_share::structs::emit::RemoteEndpointContent<
-        Vec<lianyin_share::structs::musiclist_display::MusicListDisplayMeta>,
-    >],
-) -> Vec<(
-    String,
-    String,
-    Vec<lianyin_share::structs::musiclist_display::MusicListDisplayMeta>,
-)> {
-    payload
-        .iter()
-        .map(|content| {
-            (
-                content.endpoint_id.clone(),
-                content.display_name.clone(),
-                content.items.clone(),
-            )
-        })
-        .collect()
-}
-
-#[derive(Component)]
-struct CreateMusiclistNameInput;
-
-#[derive(Component)]
-struct CreateMusiclistDescriptionInput;
-
-#[derive(Component)]
-struct CreateMusiclistNoteInput;
 
 #[derive(Component)]
 pub(super) struct CreateMusiclistDialogOverlay;
@@ -110,14 +73,16 @@ fn warning_event(key: &str) -> WarningEvent {
 }
 
 fn create_musiclist_submit_payload(
-    name: Option<&str>,
-    description: Option<&str>,
-    note: Option<&str>,
+    fields: form::Draft<&str>,
 ) -> Result<CreateMusiclistInvoke, lianyin_share::user_text::UserTextValidationError> {
+    let fields = fields.normalized()?;
     Ok(CreateMusiclistInvoke {
-        name: lianyin_share::user_text::normalize_required_name(name.unwrap_or_default())?,
-        description: lianyin_share::user_text::normalize_description(description.unwrap_or_default())?,
-        note: lianyin_share::user_text::normalize_note(note.unwrap_or_default())?,
+        name: fields
+            .name
+            .ok_or(lianyin_share::user_text::UserTextValidationError::Empty)?,
+        description: fields.description.unwrap_or_default(),
+        note: fields.note.unwrap_or_default(),
+        cover_upload_path: fields.cover,
     })
 }
 
@@ -141,9 +106,7 @@ fn finish_create_musiclist_failure(world: &mut World, submit_button: Entity) {
         let mut state = world.resource_mut::<CreateMusiclistDialogState>();
         state.submitting = false;
     }
-    if let Ok(mut entity) = world.get_entity_mut(submit_button) {
-        entity.remove::<InteractionDisabled>();
-    }
+    form::set_pending(world, submit_button, false);
     world.commands().trigger(warning_event("musiclist-create-failed"));
 }
 
@@ -422,20 +385,9 @@ pub(super) fn open_create_dialog(
     };
 
     let title = i18n.t("musiclist-new");
-    let field_name = i18n.t("musiclist-field-name");
-    let name_placeholder = i18n.t("musiclist-name-placeholder");
-    let field_desc = i18n.t("musiclist-field-description");
-    let desc_placeholder = i18n.t("musiclist-description-placeholder");
-    let field_note = i18n.t("musiclist-field-note");
-    let note_placeholder = i18n.t("musiclist-note-placeholder");
-    let desc_hint = i18n.t("musiclist-description-public-hint");
-    let note_hint = i18n.t("musiclist-note-private-hint");
-    let cover_label = i18n.t("musiclist-cover");
-    let select_image_label = i18n.t("musiclist-select-image");
     let cancel_label = i18n.t("cancel");
     let create_label = i18n.t("create");
     let close_icon = icons.icons.x();
-    let icons_c = icons.icons.clone();
 
     dialog_state.open = true;
 
@@ -461,107 +413,22 @@ pub(super) fn open_create_dialog(
             i18n.t("close"),
             close_icon,
         ));
-    commands.entity(slots.body).insert(children![
-        ui_widget::dialog_field(
-            field_name.as_str(),
-            (
-                CreateMusiclistNameInput,
-                ui_widget::dialog_input(ui_widget::TextInputProps {
-                    placeholder: name_placeholder,
-                    ..crate::ui::widget::user_text_input::required_name()
-                })
-            ),
-        ),
-        dialog_field_with_hint(
-            field_desc,
-            desc_hint,
-            (
-                CreateMusiclistDescriptionInput,
-                ui_widget::dialog_input(ui_widget::TextInputProps {
-                    placeholder: desc_placeholder,
-                    min_rows: Some(3),
-                    ..crate::ui::widget::user_text_input::description()
-                }),
-            ),
-        ),
-        dialog_field_with_hint(
-            field_note,
-            note_hint,
-            (
-                CreateMusiclistNoteInput,
-                ui_widget::dialog_input(ui_widget::TextInputProps {
-                    placeholder: note_placeholder,
-                    min_rows: Some(3),
-                    ..crate::ui::widget::user_text_input::note()
-                }),
-            ),
-        ),
-        (
-            Node {
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(6.0),
-                column_gap: Val::Px(6.0),
-                ..default()
-            },
-            children![
-                (
-                    Text::new(cover_label),
-                    TextFont {
-                        font_size: bevy::text::FontSize::Px(12.0),
-                        weight: bevy::text::FontWeight::SEMIBOLD,
-                        ..default()
-                    },
-                    ThemeTextColor(tokens::TEXT_SECONDARY),
-                ),
-                (
-                    Node {
-                        align_items: AlignItems::Center,
-                        row_gap: Val::Px(12.0),
-                        column_gap: Val::Px(12.0),
-                        ..default()
-                    },
-                    children![
-                        (
-                            Node {
-                                display: Display::Flex,
-                                width: Val::Px(64.0),
-                                height: Val::Px(64.0),
-                                border_radius: BorderRadius::all(Val::Px(8.0)),
-                                border: UiRect::all(Val::Px(1.0)),
-                                justify_content: JustifyContent::Center,
-                                align_items: AlignItems::Center,
-                                flex_shrink: 0.0,
-                                ..Default::default()
-                            },
-                            ThemeBackgroundColor(tokens::BG_TERTIARY),
-                            ThemeBorderColor(tokens::BORDER),
-                            children![(
-                                icons_c.heart(),
-                                Node {
-                                    width: Val::Px(24.0),
-                                    height: Val::Px(24.0),
-                                    ..default()
-                                },
-                                ThemeTextColor(tokens::TEXT_SECONDARY),
-                            )],
-                        ),
-                        ui_widget::design_system::labelled_button(
-                            (select_image_label).into(),
-                            ui_widget::design_system::ButtonKind::Secondary,
-                            None
-                        ),
-                    ],
-                ),
-            ],
-        ),
-    ]);
+    let owner = slots.body;
+    commands
+        .entity(owner)
+        .entry::<bevy_flair::prelude::ClassList>()
+        .and_modify(|mut classes| {
+            classes.add("ordinary-library-info-body");
+        });
+    commands.entity(owner).insert(children![form::local_editor(
+        Default::default(),
+        None,
+        i18n.as_ref().clone(),
+        icons.icons.clone()
+    )]);
     commands.entity(slots.footer).insert(children![
         (
-            ui_widget::design_system::labelled_button(
-                (cancel_label).into(),
-                ui_widget::design_system::ButtonKind::Secondary,
-                None
-            ),
+            ui_widget::design_system::labelled_button(cancel_label, ui_widget::design_system::ButtonKind::Ghost, None),
             bevy::ui_widgets::observe(
                 |_ev: On<Activate>, mut commands: Commands, dialog_state: Res<CreateMusiclistDialogState>| {
                     if dialog_state.submitting {
@@ -573,272 +440,192 @@ pub(super) fn open_create_dialog(
         ),
         (
             ui_widget::design_system::labelled_button(
-                (create_label).into(),
+                create_label,
                 ui_widget::design_system::ButtonKind::Primary,
                 None
             ),
-            bevy::ui_widgets::observe(
-                move |ev: On<Activate>,
-                      mut commands: Commands,
-                      mut dialog_state: ResMut<CreateMusiclistDialogState>,
-                      name_inputs: Query<&ui_widget::TextInputValue, With<CreateMusiclistNameInput>>,
-                      desc_inputs: Query<&ui_widget::TextInputValue, With<CreateMusiclistDescriptionInput>>,
-                      note_inputs: Query<&ui_widget::TextInputValue, With<CreateMusiclistNoteInput>>,
-                      i18n: Res<crate::i18n::I18n>| {
-                    if dialog_state.submitting {
-                        return;
-                    }
-
-                    let payload = create_musiclist_submit_payload(
-                        name_inputs.iter().next().map(|input| input.0.as_str()),
-                        desc_inputs.iter().next().map(|input| input.0.as_str()),
-                        note_inputs.iter().next().map(|input| input.0.as_str()),
-                    );
-                    let payload = match payload {
-                        Ok(payload) => payload,
-                        Err(_) => {
-                            crate::ui::widget::user_text_input::show_invalid_warning(&mut commands, &i18n);
-                            return;
-                        }
-                    };
-
-                    dialog_state.submitting = true;
-
-                    commands.entity(ev.entity).insert(InteractionDisabled);
-
-                    let submit_button = ev.entity;
-                    commands.trigger(AsyncTask::spawn(async move |ivk| {
-                        let mut cq = CommandQueue::default();
-                        match ivk.create_musiclist(payload).await {
-                            Ok(result) => {
-                                cq.push(move |world: &mut World| {
-                                    finish_create_musiclist_success(world, result.musiclist.name.clone());
-                                });
-                            }
-                            Err(error) => {
-                                tracing::warn!(error = %error, "Failed to create musiclist");
-                                cq.push(move |world: &mut World| {
-                                    finish_create_musiclist_failure(world, submit_button);
-                                });
-                            }
-                        }
-                        Ok(cq)
-                    }));
-                },
-            )
+            form::Submit {
+                blank: true,
+                ..default()
+            },
+            InteractionDisabled,
+            bevy::ui_widgets::observe(move |ev: On<Activate>, mut commands: Commands| {
+                let button = ev.entity;
+                commands.queue(move |world: &mut World| submit_create(world, owner, button));
+            })
         ),
     ]);
 }
 
-// ─── 远程歌单更新 Observer ─────────────────────────────────────────────────
-
-fn active_remote_musiclist_endpoint(
-    data: &RemoteMusiclistTabData,
-    import_state: &MusiclistImportState,
-) -> Option<String> {
-    import_state
-        .active_tab
-        .checked_sub(2)
-        .and_then(|remote_index| data.tabs.get(remote_index))
-        .map(|(endpoint_id, _, _)| endpoint_id.clone())
-}
-
-fn reconcile_remote_musiclist_active_tab(
-    data: &RemoteMusiclistTabData,
-    import_state: &mut MusiclistImportState,
-    previous_active_endpoint: Option<&str>,
-) -> bool {
-    let tab_count = data.tabs.len() + 2;
-    let active_index = if let Some(endpoint_id) = previous_active_endpoint {
-        data.tabs
-            .iter()
-            .position(|(candidate, _, _)| candidate == endpoint_id)
-            .map(|remote_index| remote_index + 2)
-            .unwrap_or(0)
-    } else {
-        import_state.active_tab.min(tab_count.saturating_sub(1))
+fn submit_create(world: &mut World, owner: Entity, submit_button: Entity) {
+    if world.resource::<CreateMusiclistDialogState>().submitting || world.get_entity(owner).is_err() {
+        return;
+    }
+    let Ok(payload) = create_musiclist_submit_payload(form::read(world, owner)) else {
+        let i18n = world.resource::<crate::i18n::I18n>().clone();
+        crate::ui::widget::user_text_input::show_invalid_warning(&mut world.commands(), &i18n);
+        return;
     };
-    let active_remote_disappeared = previous_active_endpoint.is_some() && active_index == 0;
-    import_state.active_tab = active_index;
-    active_remote_disappeared
+    world.resource_mut::<CreateMusiclistDialogState>().submitting = true;
+    form::set_pending(world, submit_button, true);
+    world.commands().trigger(AsyncTask::spawn(async move |ivk| {
+        let mut cq = CommandQueue::default();
+        match ivk.create_musiclist(payload).await {
+            Ok(result) => {
+                cq.push(move |world: &mut World| {
+                    finish_create_musiclist_success(world, result.musiclist.name.clone());
+                });
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "Failed to create musiclist");
+                cq.push(move |world: &mut World| {
+                    finish_create_musiclist_failure(world, submit_button);
+                });
+            }
+        }
+        Ok(cq)
+    }));
 }
 
-fn sync_remote_musiclist_tab_bar(
-    commands: &mut Commands,
-    tab_bar_entity: Entity,
-    i18n: &crate::i18n::I18n,
-    data: &RemoteMusiclistTabData,
-    active_index: usize,
-) {
-    let mut tab_labels = vec![i18n.t("library-tab-local"), i18n.t("musiclist-tab-favorites")];
-    tab_labels.extend(data.tabs.iter().map(|(_, display_name, _)| display_name.clone()));
-    commands.queue(move |world: &mut World| {
-        if world.get_entity(tab_bar_entity).is_err() {
-            return;
-        }
-        let bar = world.get::<Children>(tab_bar_entity).and_then(|children| {
-            children
-                .iter()
-                .find(|child| world.get::<ui_widget::TabBar>(*child).is_some())
-        });
-        if !bar.is_some_and(|bar| ui_widget::update_tab_labels(world, bar, &tab_labels, active_index)) {
-            let refs: Vec<_> = tab_labels.iter().map(String::as_str).collect();
-            world
-                .entity_mut(tab_bar_entity)
-                .despawn_children()
-                .insert(Children::spawn(Spawn(ui_widget::compact_tab_bar(&refs, active_index))));
-        }
-    });
-}
-
-pub(super) fn on_remote_musiclists_changed(
-    ev: On<RemoteSharedMusiclistsChanged>,
-    mut commands: Commands,
-    mut data: ResMut<RemoteMusiclistTabData>,
-    mut import_state: ResMut<MusiclistImportState>,
-    i18n: Res<crate::i18n::I18n>,
-    tab_bar_q: Query<Entity, With<MusiclistTabBar>>,
-    content_q: Query<(Entity, Option<&Children>), With<MusiclistTabContent>>,
-    sections: Query<&crate::ui::widget::section_tabs::RetainedSection<super::MusiclistSection>>,
-    icons: Option<Res<ResSvgIcons>>,
-    breakpoint: Option<Res<ViewportSize>>,
-) {
-    let active_remote_endpoint_id = active_remote_musiclist_endpoint(&data, &import_state);
-
-    let active_content_unchanged = active_remote_endpoint_id.as_deref().is_some_and(|endpoint| {
-        data.tabs
-            .iter()
-            .find(|(id, _, _)| id == endpoint)
-            .is_some_and(|(_, name, lists)| {
-                ev.0.iter()
-                    .find(|content| content.endpoint_id == endpoint)
-                    .is_some_and(|content| content.display_name == *name && content.items == *lists)
-            })
-    });
-    let all_unchanged = data.tabs.len() == ev.0.len()
-        && data.tabs.iter().zip(&ev.0).all(|((id, name, lists), content)| {
-            *id == content.endpoint_id && *name == content.display_name && *lists == content.items
-        });
-    if !all_unchanged {
-        data.tabs = remote_musiclist_tab_cache_entries(&ev.0);
-    }
-    let active_remote_disappeared =
-        reconcile_remote_musiclist_active_tab(&data, &mut import_state, active_remote_endpoint_id.as_deref());
-    let active_index = import_state.active_tab;
-
-    if let Ok(tab_bar_entity) = tab_bar_q.single() {
-        sync_remote_musiclist_tab_bar(&mut commands, tab_bar_entity, &i18n, &data, active_index);
-    }
-
-    if let Ok((content, _)) = content_q.single() {
-        if !all_unchanged {
-            let endpoints: HashSet<_> = data.tabs.iter().map(|(id, _, _)| id.clone()).collect();
-            commands.queue(move |world: &mut World| {
-                crate::ui::widget::section_tabs::prune_retained_sections(
-                    world,
-                    content,
-                    |key| !matches!(key, super::MusiclistSection::Remote(id) if !endpoints.contains(id)),
-                    content,
-                );
-            });
-        }
-        if active_remote_disappeared {
-            commands.queue(move |world: &mut World| {
-                crate::ui::catalog_refresh::reset_scroll_viewport(world, content);
-            });
-            select_local_musiclist_section(&mut commands, content, 0, content);
-            return;
-        }
-    }
-
-    if active_index >= 2 {
-        let Some((endpoint_id, display_name, lists)) = data.tabs.get(active_index - 2) else {
-            return;
-        };
-        let Ok((content_entity, children)) = content_q.single() else {
-            return;
-        };
-        if active_content_unchanged
-            && children.is_some_and(|children| {
-                children.iter().any(|child| {
-                    sections.get(child).is_ok_and(
-                        |section| matches!(&section.0, super::MusiclistSection::Remote(id) if id == endpoint_id),
-                    )
-                })
-            })
-        {
-            return;
-        }
-        let (Some(icons), Some(breakpoint)) = (icons, breakpoint) else {
-            return;
-        };
-        render_remote_musiclist_tab_content(
-            &mut commands,
-            content_entity,
-            endpoint_id.clone(),
-            display_name.clone(),
-            lists.clone(),
-            &i18n,
-            icons.icons.clone(),
-            *breakpoint < ViewportSize::Medium,
-        );
-    }
-}
-
-fn select_local_musiclist_section(commands: &mut Commands, content: Entity, index: usize, bar: Entity) {
-    commands.queue(move |world: &mut World| {
-        if world.get_entity(content).is_err() {
-            return;
-        }
-        let state = world.resource::<MusiclistImportState>();
-        if state.active_tab != index {
-            return;
-        }
-        let (key, version) = if index == 0 {
-            (super::MusiclistSection::Local, state.local_load_generation)
-        } else {
-            (super::MusiclistSection::Favorites, state.favorited_load_generation)
-        };
-        let focus = crate::ui::widget::section_tabs::indexed_tab_focus(world, bar, index);
-        let (section, _) = crate::ui::widget::section_tabs::show_retained_section(world, content, key, focus);
-        if world
-            .get::<super::LoadedMusiclistSection>(section)
-            .is_some_and(|loaded| loaded.0 == version)
-        {
-            return;
-        }
-        let scope = if index == 0 {
-            super::super::browse_refresh::LocalScope::Musiclists
-        } else {
-            super::super::browse_refresh::LocalScope::Favorites
-        };
-        let task = super::refresh_task(world, scope);
-        world.commands().trigger(task);
-    });
-}
-
-fn render_remote_musiclist_tab_content(
-    commands: &mut Commands,
-    content_entity: Entity,
-    endpoint_id: String,
-    display_name: String,
-    lists: Vec<MusicListDisplayMeta>,
-    i18n: &crate::i18n::I18n,
-    icons: SvgIconsArc,
-    is_mobile: bool,
-) {
-    let i18n = i18n.clone();
-    commands.queue(move |world: &mut World| {
-        if world.get_entity(content_entity).is_err() || super::remote_endpoint(world).as_ref() != Some(&endpoint_id) {
-            return;
-        }
-        let (section, _) = crate::ui::widget::section_tabs::show_retained_section(
+fn sync_remote_musiclist_tab_bar(world: &mut World, bar: Entity) {
+    let active = world.resource::<MusiclistImportState>().active_tab;
+    world.resource_scope(|world, data: Mut<RemoteMusiclistTabData>| {
+        ui_widget::sync_compact_tab_tail(
             world,
-            content_entity,
-            super::MusiclistSection::Remote(endpoint_id.clone()),
-            content_entity,
+            bar,
+            data.tabs.iter().map(|(id, name, _)| (id.as_str(), name.as_str())),
+            active,
         );
-        remote_cards::update(world, section, endpoint_id, display_name, lists, i18n, icons, is_mobile);
+    });
+}
+
+/// Device updates own membership, order and names. Keep the active source by
+/// identity so changes to other devices leave its cards and scroll untouched.
+pub(in crate::ui::view) fn sync_remote_sources(world: &mut World, sources: &[(&str, &str)]) {
+    let previous = world.resource::<MusiclistImportState>().active_tab;
+    let mut data = world.resource_mut::<RemoteMusiclistTabData>();
+    let selected = previous.checked_sub(2).and_then(|index| data.tabs.get(index));
+    let (active, renamed) = if let Some((id, name, _)) = selected {
+        sources
+            .iter()
+            .enumerate()
+            .find(|(_, (candidate, _))| candidate == id)
+            .map_or((0, false), |(index, (_, label))| (index + 2, label != name))
+    } else {
+        (previous.min(sources.len() + 1), false)
+    };
+    super::super::browse_refresh::reconcile_sources(&mut data.tabs, sources);
+    if active != previous {
+        world.resource_mut::<MusiclistImportState>().active_tab = active;
+    }
+
+    let bar = world
+        .query_filtered::<Entity, With<MusiclistTabBar>>()
+        .single(world)
+        .ok();
+    if let Some(bar) = bar {
+        sync_remote_musiclist_tab_bar(world, bar);
+    }
+    let Ok(content) = world
+        .query_filtered::<Entity, With<MusiclistTabContent>>()
+        .single(world)
+    else {
+        return;
+    };
+    let focus = bar.map_or(content, |bar| ui_widget::tab_focus(world, bar, active));
+    ui_widget::prune_retained_sections(
+        world,
+        content,
+        |key| !matches!(key, super::MusiclistSection::Remote(id) if !sources.iter().any(|&(candidate, _)| candidate == id)),
+        focus,
+    );
+    if active == 0 && previous >= 2 {
+        crate::ui::catalog_refresh::reset_scroll_viewport(world, content);
+        select_local_musiclist_section(world, content, 0, focus);
+    } else if active >= 2 {
+        let (endpoint, _) = sources[active - 2];
+        let mounted = ui_widget::retained::rows::<ui_widget::RetainedSection<super::MusiclistSection>>(world, content)
+            .any(|(_, section)| matches!(&section.0, super::MusiclistSection::Remote(id) if id == endpoint));
+        if renamed || !mounted {
+            render_remote_musiclist_tab_content(world, content, focus);
+        }
+    }
+}
+
+fn select_local_musiclist_section(world: &mut World, content: Entity, index: usize, focus: Entity) {
+    let state = world.resource::<MusiclistImportState>();
+    let (key, version) = if index == 0 {
+        (super::MusiclistSection::Local, state.local_load_generation)
+    } else {
+        (super::MusiclistSection::Favorites, state.favorited_load_generation)
+    };
+    let (section, _) = ui_widget::show_retained_section(world, content, key, focus);
+    if world
+        .get::<super::LoadedMusiclistSection>(section)
+        .is_some_and(|loaded| loaded.0 == version)
+    {
+        return;
+    }
+    let scope = if index == 0 {
+        super::super::browse_refresh::LocalScope::Musiclists
+    } else {
+        super::super::browse_refresh::LocalScope::Favorites
+    };
+    let task = super::refresh_task(world, scope);
+    world.commands().trigger(task);
+}
+
+pub(in crate::ui::view) fn apply_remote_read(
+    world: &mut World,
+    endpoint: &str,
+    reply: Result<Vec<MusicListDisplayMeta>, RemoteBrowseReadFailure>,
+) {
+    let Ok(lists) = reply else { return };
+    let mut data = world.resource_mut::<RemoteMusiclistTabData>();
+    let Some(index) = data.tabs.iter().position(|(id, _, _)| id == endpoint) else {
+        return;
+    };
+    if data.tabs[index].2 == lists {
+        return;
+    }
+    data.tabs[index].2 = lists;
+    if world.resource::<MusiclistImportState>().active_tab == index + 2
+        && let Ok(content) = world
+            .query_filtered::<Entity, With<MusiclistTabContent>>()
+            .single(world)
+    {
+        render_remote_musiclist_tab_content(world, content, content);
+    }
+}
+
+fn render_remote_musiclist_tab_content(world: &mut World, content: Entity, focus: Entity) {
+    let Some(index) = world.resource::<MusiclistImportState>().active_tab.checked_sub(2) else {
+        return;
+    };
+    let (Some(icons), Some(&size)) = (
+        world.get_resource::<ResSvgIcons>(),
+        world.get_resource::<ViewportSize>(),
+    ) else {
+        return;
+    };
+    let icons = icons.icons.clone();
+    let i18n = world.resource::<crate::i18n::I18n>().clone();
+    world.resource_scope(|world, data: Mut<RemoteMusiclistTabData>| {
+        let Some((id, name, lists)) = data.tabs.get(index) else {
+            return;
+        };
+        let (section, _) =
+            ui_widget::show_retained_section(world, content, super::MusiclistSection::Remote(id.clone()), focus);
+        remote_cards::update(
+            world,
+            section,
+            id,
+            name,
+            lists,
+            &i18n,
+            icons,
+            size < ViewportSize::Medium,
+        );
     });
 }
 
@@ -847,71 +634,42 @@ pub(super) fn on_musiclist_tab_changed(
     ev: On<ui_widget::TabChanged>,
     mut commands: Commands,
     mut import_state: ResMut<MusiclistImportState>,
-    tab_bar_q: Query<&Children, With<MusiclistTabBar>>,
+    tab_bar_q: Query<(), With<MusiclistTabBar>>,
     content_q: Query<Entity, With<MusiclistTabContent>>,
-    remote_data: Option<Res<RemoteMusiclistTabData>>,
-    i18n: Res<crate::i18n::I18n>,
-    icons: Res<ResSvgIcons>,
-    breakpoint: Res<ViewportSize>,
 ) {
-    let is_ours = tab_bar_q
-        .single()
-        .is_ok_and(|children| children.iter().any(|c| c == ev.tab_bar_entity));
-    if !is_ours {
+    let bar = ev.tab_bar_entity;
+    if !tab_bar_q.contains(bar) {
         return;
     }
-
-    let switched = import_state.active_tab != ev.index;
-    import_state.active_tab = ev.index;
-
-    let Ok(content_entity) = content_q.single() else {
-        return;
-    };
-
+    let index = ev.index;
+    let switched = import_state.active_tab != index;
     if switched {
-        commands.queue(move |world: &mut World| {
-            crate::ui::catalog_refresh::reset_scroll_viewport(world, content_entity);
+        import_state.active_tab = index;
+    }
+    let Ok(content) = content_q.single() else { return };
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(content).is_err() || world.resource::<MusiclistImportState>().active_tab != index {
+            return;
+        }
+        if switched {
+            crate::ui::catalog_refresh::reset_scroll_viewport(world, content);
             if let Some(owner) = world
-                .get::<super::super::browse_refresh::RefreshOwner>(content_entity)
+                .get::<super::super::browse_refresh::RefreshOwner>(content)
                 .map(|owner| owner.0)
             {
                 super::super::browse_refresh::selection_changed(world, owner);
+                if index >= 2 {
+                    super::super::browse_refresh::request_remote(world, owner);
+                }
             }
-        });
-    }
-    if switched && ev.index >= 2 {
-        commands.queue(move |world: &mut World| {
-            if let Some(owner) = world
-                .get::<super::super::browse_refresh::RefreshOwner>(content_entity)
-                .map(|owner| owner.0)
-            {
-                super::super::browse_refresh::request_remote(world, owner);
-            }
-        });
-    }
-
-    if ev.index < 2 {
-        select_local_musiclist_section(&mut commands, content_entity, ev.index, ev.tab_bar_entity);
-    } else {
-        let remote_index = ev.index - 2;
-        let Some(ref data) = remote_data else {
-            return;
-        };
-        let Some((endpoint_id, display_name, lists)) = data.tabs.get(remote_index) else {
-            return;
-        };
-
-        render_remote_musiclist_tab_content(
-            &mut commands,
-            content_entity,
-            endpoint_id.clone(),
-            display_name.clone(),
-            lists.clone(),
-            &i18n,
-            icons.icons.clone(),
-            *breakpoint < ViewportSize::Medium,
-        );
-    }
+        }
+        let focus = ui_widget::tab_focus(world, bar, index);
+        if index < 2 {
+            select_local_musiclist_section(world, content, index, focus);
+        } else {
+            render_remote_musiclist_tab_content(world, content, focus);
+        }
+    });
 }
 
 /// 收藏内容变更时刷新收藏 Tab
@@ -974,10 +732,7 @@ mod tests {
     use bevy::{asset::AssetPlugin, prelude::*, ui_widgets::Activate};
     use bevy_resvg::prelude::SvgPlugin;
     use lianyin_share::structs::{
-        emit::{
-            FavoriteContentUpdateKind, FavoritedContentUpdatedMsg, MusiclistChangeKind, MusiclistChangedMsg,
-            RemoteEndpointContent,
-        },
+        emit::{FavoriteContentUpdateKind, FavoritedContentUpdatedMsg, MusiclistChangeKind, MusiclistChangedMsg},
         invoke::{CreateMusiclistImportDraftReturn, Ivk, PlaylistImportFormat, PlaylistImportPreview},
         music_list::MusicList,
         musiclist_display::MusicListDisplayMeta,
@@ -986,12 +741,13 @@ mod tests {
     use ui_widget::controls::toast::{ShowToast, ToastLevel};
 
     use super::{
-        CreateMusiclistDialogOverlay, CreateMusiclistDialogState, CreateMusiclistNameInput,
-        DismissCreateMusiclistDialog, RemoteMusiclistCardAction, RemoteMusiclistCardActionKey,
-        RemoteMusiclistCardActionState, dismiss_create_dialog, finish_create_musiclist_failure,
-        finish_create_musiclist_success, finish_remote_musiclist_card_action, on_favorited_content_changed,
-        on_import_file_selected, on_musiclist_changed, on_remote_musiclists_changed, open_create_dialog,
-        try_begin_remote_musiclist_card_action,
+        CreateMusiclistDialogOverlay, CreateMusiclistDialogState, DismissCreateMusiclistDialog,
+        RemoteMusiclistCardAction, RemoteMusiclistCardActionKey, RemoteMusiclistCardActionState, apply_remote_read,
+        dismiss_create_dialog, finish_create_musiclist_failure, finish_create_musiclist_success,
+        finish_remote_musiclist_card_action,
+        form::{DetailNameInput, MusiclistCoverPreview, on_musiclist_cover_selected},
+        on_favorited_content_changed, on_import_file_selected, on_musiclist_changed, open_create_dialog,
+        sync_remote_sources, try_begin_remote_musiclist_card_action,
     };
     use crate::{
         i18n::build_i18n,
@@ -1001,7 +757,7 @@ mod tests {
             svg_icon::{Icons, ResSvgIcons},
         },
         ui::{
-            ui_event::{FavoritedContentChanged, MusiclistChangedEvent, RemoteSharedMusiclistsChanged, WarningEvent},
+            ui_event::{FavoritedContentChanged, MusiclistChangedEvent, WarningEvent},
             view::content_actions::{
                 ContentActionOrigin, ContentActionsPlugin, MusiclistImportPathSelected, RequestMusiclistImport,
             },
@@ -1030,8 +786,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn user_text_musiclist_submit_create_observer_rejects_invalid_input_without_async_task() {
+    fn create_dialog_app() -> App {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .add_plugins(AssetPlugin::default())
@@ -1043,6 +798,7 @@ mod tests {
             .insert_resource(build_i18n("en"))
             .add_plugins(ui_widget::DialogPlugin)
             .add_observer(open_create_dialog)
+            .add_observer(on_musiclist_cover_selected)
             .add_observer(dismiss_create_dialog)
             .add_observer(capture_async_task)
             .add_observer(|_: On<ShowToast>, mut count: ResMut<WarningCount>| count.0 += 1);
@@ -1053,6 +809,10 @@ mod tests {
         app.world_mut().spawn(crate::ui::popup::PopupLayer);
         app.world_mut().trigger(super::OpenCreateMusiclistDialog);
         app.update();
+        app
+    }
+
+    fn create_dialog_parts(app: &mut App) -> (Entity, Entity, Entity, Entity) {
         let overlay = app
             .world_mut()
             .query_filtered::<Entity, With<CreateMusiclistDialogOverlay>>()
@@ -1060,14 +820,14 @@ mod tests {
             .expect("create overlay");
         let name_input = app
             .world_mut()
-            .query_filtered::<Entity, With<CreateMusiclistNameInput>>()
+            .query_filtered::<Entity, With<DetailNameInput>>()
             .single(app.world())
             .expect("name input");
-        app.world_mut()
-            .entity_mut(name_input)
-            .get_mut::<ui_widget::TextInputValue>()
-            .expect("name value")
-            .0 = "invalid\nname".to_string();
+        let preview = app
+            .world_mut()
+            .query_filtered::<Entity, With<MusiclistCoverPreview>>()
+            .single(app.world())
+            .unwrap();
         let mut descendants_list = Vec::new();
         descendants(app.world(), overlay, &mut descendants_list);
         let submit = descendants_list
@@ -1081,6 +841,18 @@ mod tests {
             })
             .expect("submit button");
 
+        (overlay, name_input, preview, submit)
+    }
+
+    #[test]
+    fn user_text_musiclist_submit_create_observer_rejects_invalid_input_without_async_task() {
+        let mut app = create_dialog_app();
+        let (overlay, name_input, _, submit) = create_dialog_parts(&mut app);
+        app.world_mut()
+            .entity_mut(name_input)
+            .get_mut::<ui_widget::TextInputValue>()
+            .expect("name value")
+            .0 = "invalid\nname".to_string();
         app.world_mut().trigger(Activate { entity: submit });
         app.update();
         app.update();
@@ -1088,12 +860,61 @@ mod tests {
         assert!(app.world().resource::<CapturedAsyncTasks>().0.is_empty());
         assert_eq!(app.world().resource::<WarningCount>().0, 1);
         assert!(!app.world().resource::<CreateMusiclistDialogState>().submitting);
-        assert!(!app.world().entity(submit).contains::<InteractionDisabled>());
+        assert!(app.world().entity(submit).contains::<InteractionDisabled>());
 
         app.world_mut().trigger(Activate { entity: overlay });
         app.update();
         assert!(app.world().get_entity(overlay).is_err());
         assert!(!app.world().resource::<CreateMusiclistDialogState>().open);
+    }
+
+    #[tokio::test]
+    async fn create_submits_only_the_current_dialogs_cover() {
+        let mut app = create_dialog_app();
+        let (overlay, _, stale_preview, _) = create_dialog_parts(&mut app);
+        app.world_mut().trigger(Activate { entity: overlay });
+        app.update();
+        app.world_mut().trigger(super::OpenCreateMusiclistDialog);
+        app.update();
+        let (_, name, preview, submit) = create_dialog_parts(&mut app);
+        app.world_mut().get_mut::<ui_widget::TextInputValue>(name).unwrap().0 = "New list".into();
+        for (preview, path) in [(preview, "/fixture/new.png"), (stale_preview, "/fixture/old.png")] {
+            app.world_mut().trigger(BrowserSelected::File {
+                purpose: PathBrowserPurpose::MusiclistCover { preview },
+                path: path.into(),
+            });
+            app.update();
+        }
+        // The only task before submission is this editor's local preview.
+        let mut tasks = app.world_mut().resource_mut::<CapturedAsyncTasks>();
+        assert_eq!(tasks.0.len(), 1);
+        tasks.0.clear();
+        app.world_mut().trigger(Activate { entity: submit });
+        app.update();
+        let run = app
+            .world_mut()
+            .resource_mut::<CapturedAsyncTasks>()
+            .0
+            .pop()
+            .unwrap()
+            .0
+            .unwrap();
+        let (ivk_tx, mut ivk_rx) = tokio::sync::mpsc::channel(1);
+        let invocation = tokio::spawn(run(InvokeSender { ivk_tx }));
+        let Ivk::CreateMusiclist(reply, params) = ivk_rx.recv().await.unwrap() else {
+            panic!("expected create")
+        };
+        assert_eq!(params.name, "New list");
+        assert_eq!(params.cover_upload_path.as_deref(), Some("/fixture/new.png"));
+        reply
+            .send(Ok(lianyin_share::structs::invoke::CreateMusiclistReturn {
+                musiclist: MusicList {
+                    name: params.name,
+                    ..default()
+                },
+            }))
+            .unwrap();
+        let _ = invocation.await.unwrap().unwrap();
     }
 
     #[test]
@@ -1273,21 +1094,6 @@ mod tests {
         }
     }
 
-    fn remote_endpoint(endpoint_id: &str, display_name: &str) -> RemoteEndpointContent<Vec<MusicListDisplayMeta>> {
-        RemoteEndpointContent {
-            endpoint_id: endpoint_id.to_string(),
-            display_name: display_name.to_string(),
-            items: vec![sample_meta(
-                &format!("{endpoint_id}-musiclist"),
-                &format!("{display_name} Mix"),
-            )],
-        }
-    }
-
-    fn remote_musiclists_msg_with_one_source() -> Vec<RemoteEndpointContent<Vec<MusicListDisplayMeta>>> {
-        vec![remote_endpoint("endpoint-a", "Endpoint A")]
-    }
-
     fn favorited_musiclist_msg(update_kind: FavoriteContentUpdateKind) -> FavoritedContentChanged {
         FavoritedContentChanged(FavoritedContentUpdatedMsg {
             update_kind,
@@ -1310,15 +1116,14 @@ mod tests {
     }
 
     fn spawn_musiclist_tab_bar(world: &mut World, active_index: usize) -> Entity {
-        world
+        let bar = world
             .spawn((
                 super::MusiclistTabBar,
-                Children::spawn(Spawn(ui_widget::tab_bar(
-                    &["Local", "Favorites", "Endpoint A", "Endpoint B"],
-                    active_index,
-                ))),
+                ui_widget::compact_tab_bar(&["Local", "Favorites"], active_index),
             ))
-            .id()
+            .id();
+        super::sync_remote_musiclist_tab_bar(world, bar);
+        bar
     }
 
     fn spawn_musiclist_content(world: &mut World) -> Entity {
@@ -1337,16 +1142,16 @@ mod tests {
                     .clone(),
             ),
         };
-        let (section, _) = crate::ui::widget::section_tabs::show_retained_section(world, content, key, content);
+        let (section, _) = ui_widget::show_retained_section(world, content, key, content);
         let sentinel = world.spawn((Name::new("sentinel"), ChildOf(section))).id();
         (content, sentinel)
     }
 
-    fn child_tab_bar_active_index(world: &mut World) -> usize {
+    fn tab_bar_active_index(world: &mut World) -> usize {
         world
-            .query_filtered::<&ui_widget::TabBar, Without<super::MusiclistTabBar>>()
+            .query_filtered::<&ui_widget::TabBar, With<super::MusiclistTabBar>>()
             .single(world)
-            .expect("expected child ui_widget::TabBar")
+            .expect("expected musiclist tabs")
             .active_index
     }
 
@@ -1355,7 +1160,6 @@ mod tests {
         app.init_resource::<super::MusiclistImportState>()
             .init_resource::<super::RemoteMusiclistTabData>()
             .insert_resource(build_i18n("en"))
-            .add_observer(on_remote_musiclists_changed)
             .add_observer(on_musiclist_changed)
             .add_observer(on_favorited_content_changed);
         app
@@ -1379,18 +1183,16 @@ mod tests {
         spawn_musiclist_tab_bar(app.world_mut(), 2);
         spawn_musiclist_content(app.world_mut());
 
-        app.world_mut()
-            .trigger(RemoteSharedMusiclistsChanged(remote_musiclists_msg_with_one_source()));
+        sync_remote_sources(app.world_mut(), &[("endpoint-a", "Endpoint A")]);
         app.update();
 
         assert_eq!(app.world().resource::<super::MusiclistImportState>().active_tab, 2);
-        assert_eq!(child_tab_bar_active_index(app.world_mut()), 2);
+        assert_eq!(tab_bar_active_index(app.world_mut()), 2);
     }
 
-    // T2: real notification, builders, action tasks and CQ; synthetic backend
-    // notifications/replies only, without media cache or device access.
+    // T2: real source/list updates, builders and action tasks with synthetic backend replies.
     #[tokio::test]
-    async fn remote_musiclist_notifications_retain_tabs_cards_and_scroll() {
+    async fn remote_musiclist_reads_retain_tabs_cards_and_scroll() {
         #[derive(Resource, Default)]
         struct Details(Vec<super::MusiclistDetailDialogTarget>);
         let mut app = musiclists_observer_test_app();
@@ -1409,15 +1211,15 @@ mod tests {
         let icons = Icons::new(app.world().resource::<AssetServer>().clone());
         app.insert_resource(ResSvgIcons { icons });
         app.world_mut().resource_mut::<MusiclistImportState>().active_tab = 2;
-        let tabs = spawn_musiclist_tab_bar(app.world_mut(), 2);
+        let bar = spawn_musiclist_tab_bar(app.world_mut(), 2);
         let content = spawn_musiclist_content(app.world_mut());
-        let payload = vec![
-            remote_endpoint("endpoint-a", "Endpoint A"),
-            remote_endpoint("endpoint-b", "Endpoint B"),
-        ];
-        app.world_mut().trigger(RemoteSharedMusiclistsChanged(payload.clone()));
+        let mut active = sample_meta("endpoint-a-musiclist", "Endpoint A Mix");
+        sync_remote_sources(
+            app.world_mut(),
+            &[("endpoint-a", "Endpoint A"), ("endpoint-b", "Endpoint B")],
+        );
+        apply_remote_read(app.world_mut(), "endpoint-a", Ok(vec![active.clone()]));
         app.update();
-        let bar = app.world().get::<Children>(tabs).unwrap()[0];
         let card = app
             .world_mut()
             .query_filtered::<Entity, With<super::RemoteMusiclistCardTarget>>()
@@ -1440,37 +1242,42 @@ mod tests {
         assert!(app.world().get::<InteractionDisabled>(favorite).is_some());
         app.world_mut().get_mut::<ScrollPosition>(scroll).unwrap().y = 58.0;
         app.world_mut().clear_trackers();
-        app.world_mut().trigger(RemoteSharedMusiclistsChanged(payload.clone()));
+        apply_remote_read(app.world_mut(), "endpoint-a", Ok(vec![active.clone()]));
         app.world_mut().flush();
         assert!(
             !app.world_mut()
                 .query::<Ref<Text>>()
                 .iter(app.world())
                 .any(|text| text.is_changed()),
-            "equal notification leaves actual text unchanged"
+            "equal directory leaves actual text unchanged"
         );
         assert!(
             app.world().get_entity(bar).is_ok(),
-            "equal notification retains the actual Tab widget"
+            "equal directory retains the actual Tab widget"
         );
         assert!(
             app.world().get_entity(card).is_ok(),
-            "equal notification retains the remote card"
+            "equal directory retains the remote card"
         );
         assert_eq!(app.world().get::<ScrollPosition>(scroll).unwrap().y, 58.0);
-        let mut changed = payload;
-        changed[1].items[0].music_list.name = "Other source update".into();
-        app.world_mut().trigger(RemoteSharedMusiclistsChanged(changed.clone()));
+        apply_remote_read(
+            app.world_mut(),
+            "endpoint-b",
+            Ok(vec![sample_meta("endpoint-b-musiclist", "Other source update")]),
+        );
         app.update();
         assert!(app.world().get_entity(bar).is_ok());
         assert!(
             app.world().get_entity(card).is_ok(),
             "inactive source changes do not rebuild the active content"
         );
-        changed[0].display_name = "Renamed endpoint".into();
-        changed[0].items[0].music_list.name = "Updated active list".into();
-        changed[0].items[0].music_list.music_count = 7;
-        app.world_mut().trigger(RemoteSharedMusiclistsChanged(changed.clone()));
+        sync_remote_sources(
+            app.world_mut(),
+            &[("endpoint-a", "Renamed endpoint"), ("endpoint-b", "Endpoint B")],
+        );
+        active.music_list.name = "Updated active list".into();
+        active.music_list.music_count = 7;
+        apply_remote_read(app.world_mut(), "endpoint-a", Ok(vec![active]));
         app.update();
         assert!(
             app.world().get_entity(card).is_ok(),
@@ -1536,18 +1343,7 @@ mod tests {
         );
         assert!(app.world().get::<InteractionDisabled>(favorite).is_none());
         assert!(app.world().get::<InteractionDisabled>(clone).is_none());
-        // A new actual subtree still initializes even if the cached payload is equal.
-        app.world_mut().entity_mut(content).despawn_children();
-        app.world_mut().trigger(RemoteSharedMusiclistsChanged(changed.clone()));
-        app.update();
-        assert!(
-            app.world_mut()
-                .query::<&Text>()
-                .iter(app.world())
-                .any(|text| text.0 == "Updated active list")
-        );
-        changed[0].items.clear();
-        app.world_mut().trigger(RemoteSharedMusiclistsChanged(changed.clone()));
+        apply_remote_read(app.world_mut(), "endpoint-a", Ok(Vec::new()));
         app.update();
         assert!(
             app.world_mut()
@@ -1557,7 +1353,7 @@ mod tests {
                 .is_none()
         );
         let empty = app.world().get::<Children>(content).unwrap()[0];
-        app.world_mut().trigger(RemoteSharedMusiclistsChanged(changed));
+        apply_remote_read(app.world_mut(), "endpoint-a", Ok(Vec::new()));
         app.update();
         assert_eq!(app.world().get::<Children>(content).unwrap()[0], empty);
     }
@@ -1578,17 +1374,25 @@ mod tests {
                 vec![sample_meta("musiclist-b", "B")],
             ),
         ];
-        spawn_musiclist_tab_bar(app.world_mut(), 3);
+        use bevy::input_focus::{FocusCause, InputFocus};
+        let bar = spawn_musiclist_tab_bar(app.world_mut(), 3);
+        let device = ui_widget::tab_button(app.world(), bar, 3).unwrap();
+        app.init_resource::<InputFocus>();
+        app.world_mut()
+            .resource_mut::<InputFocus>()
+            .set(device, FocusCause::Navigated);
         spawn_musiclist_content(app.world_mut());
 
-        app.world_mut().trigger(RemoteSharedMusiclistsChanged(vec![
-            remote_endpoint("endpoint-b", "Endpoint B"),
-            remote_endpoint("endpoint-a", "Endpoint A"),
-        ]));
+        sync_remote_sources(
+            app.world_mut(),
+            &[("endpoint-b", "Endpoint B"), ("endpoint-a", "Endpoint A")],
+        );
         app.update();
 
         assert_eq!(app.world().resource::<super::MusiclistImportState>().active_tab, 2);
-        assert_eq!(child_tab_bar_active_index(app.world_mut()), 2);
+        assert_eq!(tab_bar_active_index(app.world_mut()), 2);
+        assert_eq!(ui_widget::tab_button(app.world(), bar, 2), Some(device));
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(device));
     }
 
     // T2: validates confirmed source loss -> observer -> Tab/UI event flow.
@@ -1619,7 +1423,7 @@ mod tests {
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[0].0, "endpoint-b");
         assert_eq!(app.world().resource::<super::MusiclistImportState>().active_tab, 2);
-        assert_eq!(child_tab_bar_active_index(app.world_mut()), 2);
+        assert_eq!(tab_bar_active_index(app.world_mut()), 2);
         assert!(
             app.world().get_entity(sentinel_child).is_ok(),
             "removing an inactive endpoint must preserve the active endpoint content"
@@ -1648,7 +1452,14 @@ mod tests {
                 vec![sample_meta("musiclist-b", "B")],
             ),
         ];
-        spawn_musiclist_tab_bar(app.world_mut(), 2);
+        use bevy::input_focus::{FocusCause, InputFocus};
+        let bar = spawn_musiclist_tab_bar(app.world_mut(), 2);
+        let device = ui_widget::tab_button(app.world(), bar, 2).unwrap();
+        let local = ui_widget::tab_button(app.world(), bar, 0).unwrap();
+        app.init_resource::<InputFocus>();
+        app.world_mut()
+            .resource_mut::<InputFocus>()
+            .set(device, FocusCause::Navigated);
         let (content, sentinel_child) = spawn_musiclist_content_with_sentinel(app.world_mut());
 
         app.world_mut().get_mut::<ScrollPosition>(content).unwrap().y = 91.0;
@@ -1661,7 +1472,8 @@ mod tests {
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[0].0, "endpoint-b");
         assert_eq!(app.world().resource::<super::MusiclistImportState>().active_tab, 0);
-        assert_eq!(child_tab_bar_active_index(app.world_mut()), 0);
+        assert_eq!(tab_bar_active_index(app.world_mut()), 0);
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(local));
         assert!(app.world().get_entity(sentinel_child).is_err());
         assert_eq!(app.world().get::<ScrollPosition>(content).unwrap().0, Vec2::ZERO);
         assert_eq!(
@@ -1692,7 +1504,7 @@ mod tests {
         let tabs = &app.world().resource::<super::RemoteMusiclistTabData>().tabs;
         assert!(tabs.is_empty());
         assert_eq!(app.world().resource::<super::MusiclistImportState>().active_tab, 0);
-        assert_eq!(child_tab_bar_active_index(app.world_mut()), 0);
+        assert_eq!(tab_bar_active_index(app.world_mut()), 0);
         assert_eq!(
             app.world()
                 .resource::<super::MusiclistImportState>()
@@ -1749,11 +1561,12 @@ mod tests {
 
     #[test]
     fn create_musiclist_submit_payload_normalizes_each_text_field() {
-        let payload = super::create_musiclist_submit_payload(
-            Some("  Focus Mix  "),
-            Some("  Public notes  "),
-            Some("  Private notes  "),
-        )
+        let payload = super::create_musiclist_submit_payload(super::form::Draft {
+            name: Some("  Focus Mix  "),
+            description: Some("  Public notes  "),
+            note: Some("  Private notes  "),
+            ..default()
+        })
         .expect("valid payload");
 
         assert_eq!(payload.name, "Focus Mix");
@@ -1764,7 +1577,10 @@ mod tests {
     #[test]
     fn create_musiclist_submit_payload_rejects_blank_name() {
         assert!(matches!(
-            super::create_musiclist_submit_payload(Some("  "), Some("description"), Some("note")),
+            super::create_musiclist_submit_payload(super::form::Draft {
+                name: Some("  "),
+                ..default()
+            }),
             Err(lianyin_share::user_text::UserTextValidationError::Empty)
         ));
     }

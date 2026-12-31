@@ -1,7 +1,5 @@
 //! One finite GStreamer input. A seek changes position within the same pipeline and download.
 
-#[cfg(target_os = "ios")]
-pub(super) mod ios;
 mod origin;
 mod session;
 
@@ -15,7 +13,7 @@ use std::{
 use anyhow::{Context, Result};
 use gst::prelude::*;
 use gstreamer as gst;
-use gstreamer_app::{AppSink, AppSrc, AppSrcCallbacks, AppStreamType};
+use gstreamer_app::{AppSrc, AppSrcCallbacks, AppStreamType};
 use gstreamer_audio::AudioInfo;
 use lianyin_share::structs::{
     request::{
@@ -37,7 +35,7 @@ use crate::music_player::{
 use super::{
     decode::AudioSourceError,
     file_source::{FileSource, open_local_media},
-    gst_pcm::{GstPcm, channel_mask, source_error},
+    gst_pcm::{self, GstPcm, channel_mask, source_error},
 };
 use origin::RangeOrigin;
 pub(super) use session::{FileLease, FileSession};
@@ -339,7 +337,7 @@ impl GstFile {
                 return Err(AudioSourceError::Join);
             }
             self.check_error()?;
-            // decodebin3 links its audio pad asynchronously. Until then appsink also reports EOS.
+            // decodebin links its audio pad asynchronously. Until then appsink also reports EOS.
             match self.pcm.pipeline.state(gst::ClockTime::from_mseconds(40)).0 {
                 Ok(gst::StateChangeSuccess::Async) => continue,
                 Ok(gst::StateChangeSuccess::Success) => {
@@ -442,78 +440,32 @@ fn failure(stage: Stage, scope: Scope, cause: Cause) -> Failure {
     Failure { stage, scope, cause }
 }
 
-pub(super) fn init_gstreamer() -> Result<()> {
-    #[cfg(target_os = "ios")]
-    ios::register_tls_module();
-    gst::init()?;
-    #[cfg(target_os = "ios")]
-    ios::register_plugins();
-    Ok(())
-}
-
 fn pipeline(
     local: Option<(File, u64)>,
     remote: Option<(&str, u64, Option<&tempfile::NamedTempFile>)>,
 ) -> Result<(GstPcm, gst::Pad, Option<gst::Element>)> {
-    init_gstreamer()?;
-    let caps = gst::Caps::builder("audio/x-raw")
-        .field("format", "F32LE")
-        .field("layout", "interleaved")
-        .build();
-    let sink = AppSink::builder()
-        .caps(&caps)
-        .sync(false)
-        .max_buffers(2)
-        .wait_on_eos(false)
-        .build();
-    let (decoder, remote_buffering) = if local.is_some() {
-        (gst::ElementFactory::make("decodebin3").build()?, None)
-    } else {
-        let (uri, file_size, scratch) = remote.context("file input origin")?;
-        (remote_file_decoder(uri, file_size, scratch)?, Some(remote_pcm_queue()?))
-    };
-    let converter = gst::ElementFactory::make("audioconvert").build()?;
-    let pipeline = gst::Pipeline::new();
-    pipeline.add_many([&decoder, &converter, sink.upcast_ref()])?;
-    let sink_pad = converter.static_pad("sink").context("file converter sink pad")?;
-    let audio = sink_pad.clone();
-    decoder.connect_pad_added(move |element, pad| {
-        let is_audio = pad.name().starts_with("audio_")
-            || pad.current_caps().is_some_and(|caps| {
-                caps.structure(0)
-                    .is_some_and(|format| format.name().as_str() == "audio/x-raw")
-            });
-        if is_audio
-            && !audio.is_linked()
-            && let Err(error) = pad.link(&audio)
-        {
-            gst::element_error!(
-                element,
-                gst::StreamError::Format,
-                ("audio decoder link failed: {error}")
-            );
-        }
-    });
     if let Some((file, length)) = local {
-        decoder.connect("select-stream", false, |args| {
-            let stream = args[2].get::<gst::Stream>().expect("decodebin3 selected stream");
-            let selection: i32 = if stream.stream_type().contains(gst::StreamType::AUDIO) {
-                -1
-            } else {
-                0
-            };
-            Some(selection.to_value())
-        });
-        converter.link(&sink)?;
+        // File inputs share the ordinary audio-only decoder. decodebin3 on
+        // Bookworm loses the audio pad behind APE / ID3 tag demuxers.
+        gst_pcm::init()?;
+        let decoder = gst::ElementFactory::make("decodebin")
+            .property("caps", gst::Caps::builder("audio/x-raw").build())
+            .property("expose-all-streams", false)
+            .build()?;
+        let (pcm, decoded_pad) = GstPcm::from_decoder(&decoder, None)?;
         let app = AppSrc::builder().build();
         setup_local_file(&app, Arc::new(Mutex::new(file)), i64::try_from(length)?);
-        pipeline.add(&app)?;
+        pcm.pipeline.add(&app)?;
         app.link(&decoder)?;
-    } else if let Some(queue) = &remote_buffering {
-        pipeline.add(queue)?;
-        gst::Element::link_many([&converter, queue, sink.upcast_ref()])?;
+        return Ok((pcm, decoded_pad, None));
     }
-    Ok((GstPcm { pipeline, sink }, sink_pad, remote_buffering))
+
+    let (uri, file_size, scratch) = remote.context("file input origin")?;
+    gst_pcm::init()?;
+    let decoder = remote_file_decoder(uri, file_size, scratch)?;
+    let queue = remote_pcm_queue()?;
+    let (pcm, decoded_pad) = GstPcm::from_decoder(&decoder, Some(&queue))?;
+    Ok((pcm, decoded_pad, Some(queue)))
 }
 
 fn relay_scratch_lease() -> Option<tempfile::NamedTempFile> {
@@ -617,7 +569,7 @@ fn remote_file_playback_waits_for_continuity_after_underrun() {
     });
 
     let source = AppSrc::builder().format(gst::Format::Time).build();
-    let sink = AppSink::builder().sync(false).build();
+    let sink = gstreamer_app::AppSink::builder().sync(false).build();
     let pcm = GstPcm {
         pipeline: gst::Pipeline::new(),
         sink,

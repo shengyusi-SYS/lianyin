@@ -174,10 +174,6 @@ pub(super) async fn execute(cli: Cli, ctx: output::Context) -> ExitCode {
         Some(Group::Commercial(args)) => args.wait_options(),
         _ => None,
     };
-    let (login_start_only, login_wait) = match &cli.group {
-        Some(Group::Commercial(args)) => (args.login_start_only(), args.login_wait().map(str::to_owned)),
-        _ => (false, None),
-    };
     let selection = interactive && matches!(&cli.group, Some(Group::Library(args)) if args.needs_source_selection());
     let guided = if interactive {
         match &cli.group {
@@ -237,29 +233,8 @@ pub(super) async fn execute(cli: Cli, ctx: output::Context) -> ExitCode {
         };
         return observe(target, options, request_id, &ctx, cli.json, interactive && !cli.no_wait).await;
     }
-    let mut response = if let Some(attempt_id) = login_wait {
-        wait_commercial_login(request_id.clone(), attempt_id, 0, None, None, false, send_cli_command).await
-    } else if matches!(&command, CliCommand::Service(ServiceCommand::Status)) {
+    let mut response = if matches!(&command, CliCommand::Service(ServiceCommand::Status)) {
         service_status(request_id.clone()).await
-    } else if matches!(&command, CliCommand::Commercial(CommercialCommand::LoginStart)) {
-        if login_start_only || cli.no_wait {
-            start_commercial_login(request_id.clone(), send_cli_command, |reminder| {
-                if reminder.is_some() {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "{}",
-                        ctx.locale.text(
-                            COMMERCIAL_ACCOUNT_SWITCH_REMINDER_EN,
-                            "切换账号将覆盖原账号授权，原账号的设备名额仍需在设备管理中释放。"
-                        )
-                    );
-                }
-            })
-            .await
-            .1
-        } else {
-            commercial_login(request_id.clone(), &ctx).await
-        }
     } else {
         send_cli_command(request_id.clone(), command.clone()).await
     };

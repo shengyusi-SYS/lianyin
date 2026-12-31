@@ -1,7 +1,9 @@
 //! 音乐库目录与本地、收藏及远端来源的列表生命周期。
 
 use crate::router_setup::*;
+use crate::ui::view::catalog_header;
 use crate::ui::viewport::{ViewportSize, ViewportWidthLayout, WidthLayout};
+use crate::ui::widget::empty_state;
 use crate::{
     plugin::AsyncTask,
     plugin::svg_icon::ResSvgIcons,
@@ -15,15 +17,16 @@ use bevy::{ecs::world::CommandQueue, prelude::*, ui::InteractionDisabled, ui_wid
 use bevy_flair::prelude::ClassList;
 use lianyin_share::structs::invoke::{
     AddLibraryInvoke, GetLibraryInvoke, GetLocalRootLibraryScanSnapshotsReturn, InvokeSenderTrait, ParentFilter,
-    RescanAllLibrariesInvoke,
+    RemoteBrowseReadFailure, RescanAllLibrariesInvoke,
 };
 use lianyin_share::structs::library::Library;
+use ui_widget::TapActivate;
 use ui_widget::design_system::{self as ds, ButtonKind};
-use ui_widget::{TapActivate, ThemeTextColor, tokens};
 
 #[cfg(target_os = "ios")]
 pub(crate) mod ios_import;
 
+pub(crate) mod feedback;
 mod overview;
 pub(super) mod shared_status;
 
@@ -59,8 +62,8 @@ pub(crate) mod tab_handlers;
 use tab_handlers::{
     RootLibraryStatsCache, build_scan_summary_warning_event, on_catalog_library_changed, on_confirm_delete_library,
     on_lib_scrape_ready_changed, on_library_scrape_stats_progress, on_library_tab_changed,
-    on_open_delete_library_dialog, on_open_local_library_actions_dialog, on_remote_libs_changed, refresh_scan_buttons,
-    replace_root_stats, root_stats_for_library,
+    on_open_delete_library_dialog, on_open_local_library_actions_dialog, refresh_scan_buttons, replace_root_stats,
+    root_stats_for_library,
 };
 
 pub struct LibraryPlugin;
@@ -74,7 +77,6 @@ impl Plugin for LibraryPlugin {
             .init_resource::<super::resources::SharedRadioCatalog>()
             .init_resource::<LocalLibraryWriteVersion>()
             .add_observer(on_folder_selected)
-            .add_observer(on_remote_libs_changed)
             .add_observer(on_library_tab_changed)
             .add_observer(on_lib_scrape_ready_changed)
             .add_observer(on_catalog_library_changed)
@@ -92,6 +94,13 @@ impl Plugin for LibraryPlugin {
             (select_requested_location, overview::sync_layout)
                 .chain()
                 .after(PageNavigationSet::Published),
+        )
+        .add_systems(
+            PostUpdate,
+            sync_sidebar
+                .after(crate::ui::viewport::update_viewport_size)
+                .before(bevy::ui::UiSystems::Prepare)
+                .run_if(resource_changed::<ViewportSize>),
         )
         .add_observer(overview::on_audio_sources_changed);
         info!("LibraryPlugin initialized");
@@ -121,6 +130,54 @@ pub(super) struct RemoteLibraryTabData {
     pub(super) read_failed: std::collections::HashSet<String>,
 }
 
+pub(super) fn sync_remote_sources(world: &mut World, sources: &[(&str, &str)]) {
+    let mut data = world.resource_mut::<RemoteLibraryTabData>();
+    super::browse_refresh::reconcile_sources(&mut data.tabs, sources);
+    let allowed: std::collections::HashSet<_> = sources.iter().map(|&(id, _)| id).collect();
+    data.confirmed_empty.retain(|id| allowed.contains(id.as_str()));
+    data.offline.retain(|id| allowed.contains(id.as_str()));
+    data.read_failed.retain(|id| allowed.contains(id.as_str()));
+}
+
+pub(super) fn apply_remote_read(
+    world: &mut World,
+    endpoint: &str,
+    reply: Result<Vec<Library>, RemoteBrowseReadFailure>,
+) {
+    let mut data = world.resource_mut::<RemoteLibraryTabData>();
+    let Some(index) = data.tabs.iter().position(|(id, _, _)| id == endpoint) else {
+        return;
+    };
+    match reply {
+        Ok(libraries) => {
+            if libraries.is_empty() != data.confirmed_empty.contains(endpoint) {
+                if libraries.is_empty() {
+                    data.confirmed_empty.insert(endpoint.to_owned());
+                } else {
+                    data.confirmed_empty.remove(endpoint);
+                }
+            }
+            if data.read_failed.contains(endpoint) {
+                data.read_failed.remove(endpoint);
+            }
+            if data.tabs[index].2 != libraries {
+                data.tabs[index].2 = libraries;
+            }
+        }
+        Err(RemoteBrowseReadFailure::AccessDenied) => {
+            data.tabs.remove(index);
+            data.confirmed_empty.remove(endpoint);
+            data.offline.remove(endpoint);
+            data.read_failed.remove(endpoint);
+        }
+        Err(RemoteBrowseReadFailure::Revalidating) => {}
+        Err(_) if !data.read_failed.contains(endpoint) => {
+            data.read_failed.insert(endpoint.to_owned());
+        }
+        Err(_) => {}
+    }
+}
+
 #[derive(Component)]
 struct LocalLibraryList;
 #[derive(Component)]
@@ -142,9 +199,6 @@ impl LibrarySection {
     }
 }
 
-#[derive(Component)]
-struct LocalLibraryEmpty;
-
 pub(crate) fn libs_command(mut cq: CommandQueue, libs: Vec<Library>) -> CommandQueue {
     cq.push(move |world: &mut World| {
         let i18n = world.resource::<crate::i18n::I18n>().clone();
@@ -164,68 +218,20 @@ pub(crate) fn libs_command(mut cq: CommandQueue, libs: Vec<Library>) -> CommandQ
         let roots: Vec<_> = world.query_filtered::<Entity, With<UiLibList>>().iter(world).collect();
         for root in roots {
             let viewport = ensure_viewport(world, root);
-            let (section, _) = crate::ui::widget::section_tabs::show_retained_section(
-                world,
-                viewport,
-                LibrarySection::saved(favorites),
-                root,
-            );
+            let (section, _) =
+                ui_widget::show_retained_section(world, viewport, LibrarySection::saved(favorites), root);
             let rows = library_rows(world, section, if favorites { FAVORITES_TAB } else { 0 });
             if libs.is_empty() {
-                if world.get::<LocalLibraryEmpty>(rows).is_some() {
-                    continue;
+                if favorites {
+                    empty_state::show_message(
+                        world,
+                        rows,
+                        "library-favorites-empty-title",
+                        Some("library-favorites-empty-hint"),
+                    );
+                } else {
+                    empty_state::show_message(world, rows, "library-empty-title", None);
                 }
-                let icons = world.resource::<ResSvgIcons>().icons.clone();
-                world.entity_mut(rows).despawn_children().insert((
-                    LocalLibraryEmpty,
-                    children![(
-                        Node {
-                            flex_direction: FlexDirection::Column,
-                            width: Val::Percent(100.0),
-                            justify_content: JustifyContent::Center,
-                            align_items: AlignItems::Center,
-                            row_gap: Val::Px(16.0),
-                            column_gap: Val::Px(16.0),
-                            padding: UiRect::axes(Val::Px(20.0), Val::Px(64.0),),
-                            ..default()
-                        },
-                        children![
-                            (
-                                icons.music(),
-                                Node {
-                                    width: Val::Px(56.0),
-                                    height: Val::Px(56.0),
-                                    ..default()
-                                },
-                                ThemeTextColor(tokens::TEXT_MUTED)
-                            ),
-                            (
-                                Text::new(i18n.t(if favorites {
-                                    "library-favorites-empty-title"
-                                } else {
-                                    "library-empty-title"
-                                })),
-                                TextFont {
-                                    font_size: bevy::text::FontSize::Px(14.0),
-                                    ..default()
-                                },
-                                ThemeTextColor(tokens::TEXT_MUTED)
-                            ),
-                            (
-                                Text::new(i18n.t(if favorites {
-                                    "library-favorites-empty-hint"
-                                } else {
-                                    "library-empty-hint"
-                                })),
-                                TextFont {
-                                    font_size: bevy::text::FontSize::Px(12.0),
-                                    ..default()
-                                },
-                                ThemeTextColor(tokens::TEXT_TERTIARY)
-                            ),
-                        ],
-                    )],
-                ));
                 continue;
             }
             sync_library_cards(world, rows, &libs, |world, lib, existing| {
@@ -261,33 +267,15 @@ fn sync_library_cards(
     libs: &[Library],
     mut render: impl FnMut(&mut World, &Library, Option<Entity>) -> Entity,
 ) {
-    if world.get::<LocalLibraryEmpty>(rows).is_some() {
-        world.entity_mut(rows).despawn_children().remove::<LocalLibraryEmpty>();
-    }
-    let mut existing: std::collections::HashMap<_, _> = world
-        .get::<Children>(rows)
-        .into_iter()
-        .flat_map(|children| children.iter())
-        .filter_map(|child| {
-            world
-                .get::<crate::ui::widget::lib_item::UiLibraryItem>(child)
-                .map(|item| (item.meta.id.clone(), child))
-        })
-        .collect();
+    let mut existing = ui_widget::retained::by_key(world, rows, |item: &crate::ui::widget::lib_item::UiLibraryItem| {
+        item.meta.id.clone()
+    });
     let mut ordered = Vec::with_capacity(libs.len());
     for lib in libs {
         let card = render(world, lib, existing.remove(&lib.meta.id));
         ordered.push(card);
     }
-    for card in existing.into_values() {
-        world.entity_mut(card).despawn();
-    }
-    if world
-        .get::<Children>(rows)
-        .is_none_or(|children| children.as_ref() != ordered.as_slice())
-    {
-        world.entity_mut(rows).replace_children(&ordered);
-    }
+    ui_widget::retained::sync(world, rows, &ordered, rows);
 }
 
 /// 打开文件夹浏览器 overlay（跨平台统一入口）
@@ -826,7 +814,7 @@ pub(super) fn library_content_insets() -> ViewportWidthLayout {
         } else {
             (width * 0.02).clamp(16.0, 32.0) + 8.0
         });
-        node.padding.right = px(inset + 10.0);
+        node.padding.right = px(inset);
     })
 }
 
@@ -948,6 +936,10 @@ fn tab_index(view: Option<&str>) -> usize {
     }
 }
 
+fn show_file_add(index: usize, narrow: bool) -> bool {
+    index == 0 || (index == FAVORITES_TAB && !narrow)
+}
+
 pub(super) fn refresh_version(world: &World) -> u64 {
     world
         .get_resource::<LocalLibraryWriteVersion>()
@@ -968,6 +960,9 @@ pub fn build(world: &mut World, parent: Entity, params: &PageArgs) -> Entity {
     let icons = world.resource::<ResSvgIcons>().icons.clone();
     let i18n = world.resource::<crate::i18n::I18n>().clone();
     let index = tab_index(params.raw("view"));
+    let narrow = world
+        .get_resource::<ViewportSize>()
+        .is_some_and(|size| *size < ViewportSize::Medium);
     world.resource_mut::<ActiveLibraryTab>().index = index;
     let container_id = world
         .spawn((
@@ -976,46 +971,38 @@ pub fn build(world: &mut World, parent: Entity, params: &PageArgs) -> Entity {
             super::music::catalog_workspace(),
         ))
         .id();
-    world.spawn((
-        ChildOf(container_id),
-        Name::new("library_page_header"),
-        super::music::catalog_header(),
-        children![
-            super::music::catalog_back(&i18n, &icons),
-            (
-                super::music::catalog_heading(),
-                children![(
-                    overview::LocationTitle,
-                    super::music::catalog_title(i18n.t("library-title"))
-                )],
-            ),
-            (
-                overview::Layout::FileAdd,
-                ClassList::new("ordinary-catalog-toolbar"),
-                Node {
-                    display: if index == LIVE_TAB {
-                        Display::None
-                    } else {
-                        Display::Flex
-                    },
-                    ..default()
-                },
-                children![(
-                    ds::labelled_button(i18n.t("library-add"), ButtonKind::Primary, Some(icons.plus())),
-                    observe(select_folder),
-                ),],
-            ),
-            (
-                overview::Layout::LiveAdd,
-                ClassList::new("ordinary-catalog-toolbar"),
-                Node {
-                    display: Display::None,
-                    ..default()
-                },
-                children![super::resources::live_add_button(&i18n, icons.plus())],
-            ),
-        ],
-    ));
+    let back = world.spawn(catalog_header::back(&i18n, &icons)).id();
+    world
+        .spawn((
+            ChildOf(container_id),
+            Name::new("library_page_header"),
+            catalog_header::toolbar(),
+            children![
+                (
+                    catalog_header::heading(),
+                    children![(
+                        overview::LocationTitle,
+                        catalog_header::toolbar_title(i18n.t("library-title"))
+                    )],
+                ),
+                (
+                    overview::Layout::FileAdd,
+                    ClassList::new("ordinary-catalog-toolbar"),
+                    ui_widget::focus::flex_node(Node::default(), show_file_add(index, narrow)),
+                    children![(
+                        ds::labelled_button(i18n.t("library-add"), ButtonKind::Primary, Some(icons.plus())),
+                        observe(select_folder),
+                    ),],
+                ),
+                (
+                    overview::Layout::LiveAdd,
+                    ClassList::new("ordinary-catalog-toolbar"),
+                    ui_widget::focus::flex_node(Node::default(), index == LIVE_TAB),
+                    children![super::resources::live_add_button(&i18n, icons.plus())],
+                ),
+            ],
+        ))
+        .insert_children(0, &[back]);
     let layout = world
         .spawn((
             ChildOf(container_id),
@@ -1035,7 +1022,7 @@ pub fn build(world: &mut World, parent: Entity, params: &PageArgs) -> Entity {
             }),
         ))
         .id();
-    let tabs = spawn_sidebar(world, layout, index, &i18n, &icons);
+    let tabs = spawn_sidebar(world, layout, back, index, &i18n, &icons);
     world.entity_mut(tabs).insert(LibraryTabBar);
     let frame = world
         .spawn((
@@ -1054,7 +1041,7 @@ pub fn build(world: &mut World, parent: Entity, params: &PageArgs) -> Entity {
             }),
         ))
         .id();
-    overview::spawn(world, container_id, layout, &icons, &i18n);
+    overview::spawn(world, container_id, layout, back, &icons, &i18n);
     let viewport = ensure_viewport(world, frame);
     world
         .entity_mut(viewport)
@@ -1062,17 +1049,12 @@ pub fn build(world: &mut World, parent: Entity, params: &PageArgs) -> Entity {
     super::browse_refresh::indicator(world, container_id, frame, viewport);
     super::browse_refresh::attach(world, container_id, super::browse_refresh::BrowseKind::Library);
     if index == LIVE_TAB {
-        let (section, _) =
-            crate::ui::widget::section_tabs::show_retained_section(world, viewport, LibrarySection::Live, frame);
+        let (section, _) = ui_widget::show_retained_section(world, viewport, LibrarySection::Live, frame);
         super::resources::mount_live(world, section);
     } else if index < SHARED_TAB {
         world.entity_mut(frame).insert(UiLibList);
-        let (section, _) = crate::ui::widget::section_tabs::show_retained_section(
-            world,
-            viewport,
-            LibrarySection::saved(index == FAVORITES_TAB),
-            frame,
-        );
+        let (section, _) =
+            ui_widget::show_retained_section(world, viewport, LibrarySection::saved(index == FAVORITES_TAB), frame);
         library_rows(world, section, index);
     }
     container_id
@@ -1115,7 +1097,7 @@ fn select_requested_location(
     commands.queue(move |world: &mut World| {
         tab_handlers::display_location(world, frame, bar, index, route_changed);
         if route_changed {
-            let shared_tab = crate::ui::widget::section_tabs::indexed_tab_focus(world, bar, SHARED_TAB);
+            let shared_tab = ui_widget::tab_focus(world, bar, SHARED_TAB);
             if peer_view(active_view(world)).is_some() {
                 world.entity_mut(shared_tab).insert(PageLink::replace(page_location(
                     R_LIBRARY,
@@ -1142,28 +1124,50 @@ fn select_requested_location(
     });
 }
 
+#[derive(Component)]
+struct LibrarySidebar(Entity);
+
+// Also used by the cache route. Apply the breakpoint in the same layout pass
+// as the viewport insets, even when no library overview is mounted.
+fn sync_sidebar(
+    viewport: Res<ViewportSize>,
+    sidebars: Query<(Entity, &LibrarySidebar, &Node)>,
+    mut commands: Commands,
+) {
+    for (sidebar, target, node) in &sidebars {
+        ui_widget::focus::sync_flex(
+            &mut commands,
+            sidebar,
+            node,
+            *viewport >= ViewportSize::Medium,
+            target.0,
+        );
+    }
+}
+
 pub(super) fn spawn_sidebar(
     world: &mut World,
     layout: Entity,
+    back: Entity,
     index: usize,
     i18n: &crate::i18n::I18n,
     icons: &crate::plugin::svg_icon::SvgIconsArc,
 ) -> Entity {
+    let visible = *world.resource::<ViewportSize>() >= ViewportSize::Medium;
     let tabs = world
         .spawn((
             ChildOf(layout),
-            Node {
-                flex_direction: FlexDirection::Column,
-                flex_shrink: 0.0,
-                row_gap: px(8),
-                ..default()
-            },
+            LibrarySidebar(back),
+            ui_widget::focus::flex_node(
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    flex_shrink: 0.0,
+                    row_gap: px(8),
+                    ..default()
+                },
+                visible,
+            ),
             ViewportWidthLayout(|node, width, size| {
-                node.display = if size < ViewportSize::Medium {
-                    Display::None
-                } else {
-                    Display::Flex
-                };
                 let inset = crate::ui::layout::ordinary_page_inset(width, size);
                 node.width = px(inset + (width * 0.16).clamp(154.0, 192.0));
                 node.padding.left = px(inset);

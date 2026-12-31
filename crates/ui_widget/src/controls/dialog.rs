@@ -40,10 +40,10 @@ use bevy::{
         observer::On,
         query::With,
         spawn::{Spawn, SpawnRelated, SpawnWith, SpawnableList},
-        system::{Commands, Query},
+        system::{Commands, Query, SystemParam},
     },
     picking::events::{PointerClick, PointerPress, PointerRelease},
-    prelude::{Children, Name, Text},
+    prelude::{Children, Name, Text, World},
     text::{FontSize, FontWeight},
     ui::{
         AlignItems, BorderRadius, Display, FlexDirection, FlexWrap, GlobalZIndex, JustifyContent, Node, Overflow,
@@ -57,9 +57,43 @@ use bevy_resvg::prelude::UiSvg;
 use crate::{
     Elevation, ThemeBoxShadow,
     font_styles::ui_text_font,
-    theme::{ThemeBackgroundColor, ThemeBorderColor, ThemeFontColor, ThemeTextColor, ThemedText},
+    theme::{ThemeBackgroundColor, ThemeBorderColor, ThemeFontColor, ThemeTextColor},
     tokens,
 };
+
+/// Scope input and action lookup to the nearest dialog. For multi-field forms
+/// identify each field explicitly instead of taking the first text box.
+#[derive(SystemParam)]
+pub struct DialogForm<'w, 's> {
+    parents: Query<'w, 's, &'static ChildOf>,
+    children: Query<'w, 's, &'static Children>,
+    overlays: Query<'w, 's, (), With<DialogOverlay>>,
+    inputs: Query<'w, 's, &'static crate::TextInputValue>,
+}
+
+impl DialogForm<'_, '_> {
+    pub fn field(&self, button: Entity, matches: impl FnMut(&Entity) -> bool) -> Option<Entity> {
+        let overlay = self.overlay(button)?;
+        self.children.iter_descendants(overlay).find(matches)
+    }
+
+    pub fn overlay(&self, control: Entity) -> Option<Entity> {
+        self.parents
+            .iter_ancestors(control)
+            .find(|entity| self.overlays.contains(*entity))
+    }
+
+    /// Single-input dialogs only.
+    pub fn text(&self, button: Entity) -> Option<&str> {
+        self.text_input(button).map(|(_, text)| text)
+    }
+
+    /// Return the editor with the value so validation can target the same field.
+    pub fn text_input(&self, button: Entity) -> Option<(Entity, &str)> {
+        let entity = self.field(button, |entity| self.inputs.contains(*entity))?;
+        Some((entity, self.inputs.get(entity).ok()?.0.as_str()))
+    }
+}
 
 // ─── 组件标记 ────────────────────────────────────────────
 
@@ -98,7 +132,6 @@ pub struct RequestDialogClose {
 #[derive(Component)]
 // The design system already owns the modal tab group and initial focus.
 // Bevy's ModalDialog would select the last control again after 100 ms.
-#[cfg_attr(not(feature = "design-system"), require(bevy::ui_widgets::ModalDialog))]
 pub struct DialogContainer;
 
 /// 对话框标题栏标记
@@ -206,20 +239,18 @@ pub fn task_dialog_panel_bundle(width: f32, height: f32) -> impl Bundle {
 
 /// 构建弹窗容器 Bundle
 ///
-/// 圆角卡片样式，限制最大高度 80%，内容溢出裁剪。
+/// 普通窗口使用遮罩扣除安全区、外边距与键盘后的空间。任务窗口由宿主设置断点尺寸。
 /// 通过全局 Observer 阻止 Pointer 事件冒泡到遮罩层。
 fn container_bundle(width: f32) -> impl Bundle {
     (
         Name::new("DialogContainer"),
         DialogContainer,
-        #[cfg(feature = "design-system")]
         crate::design_system::modal_accessibility(None),
-        #[cfg(feature = "design-system")]
         bevy::input_focus::tab_navigation::TabIndex(-1),
         Node {
             width: Val::Px(width),
             max_width: Val::Percent(92.0),
-            max_height: Val::Percent(80.0),
+            max_height: Val::Percent(100.0),
             border_radius: BorderRadius::all(Val::Px(14.0)),
             border: UiRect::all(Val::Px(1.0)),
             ..shell_node()
@@ -245,16 +276,13 @@ pub fn dialog_heading_copy(title: String, description: Option<String>) -> impl B
         Children::spawn(SpawnWith(move |header: &mut bevy::ecs::hierarchy::ChildSpawner| {
             header.spawn((
                 Text::new(title),
-                #[cfg(feature = "design-system")]
                 bevy_flair::prelude::ClassList::new("ly-dialog-title"),
                 ui_text_font(FontSize::Px(18.0)).with_font_weight(FontWeight::SEMIBOLD),
                 bevy::text::LineHeight::RelativeToFont(1.35),
-                ThemedText,
             ));
             if let Some(description) = description {
                 header.spawn((
                     Text::new(description),
-                    #[cfg(feature = "design-system")]
                     bevy_flair::prelude::ClassList::new("ly-dialog-description"),
                     ui_text_font(FontSize::Px(13.0)),
                     bevy::text::LineHeight::RelativeToFont(1.55),
@@ -268,7 +296,7 @@ pub fn dialog_heading_copy(title: String, description: Option<String>) -> impl B
 /// 构建标题栏 Bundle
 ///
 /// 包含标题文字和可选的关闭按钮，底部带分割线。
-fn header_bundle(title: String, description: Option<String>, close_icon: Option<UiSvg>) -> impl Bundle {
+fn header_bundle(title: String, description: Option<String>, close_button: Option<(String, UiSvg)>) -> impl Bundle {
     (
         Name::new("DialogHeader"),
         DialogHeader,
@@ -281,52 +309,11 @@ fn header_bundle(title: String, description: Option<String>, close_icon: Option<
         Children::spawn((
             Spawn(dialog_heading_copy(title, description)),
             SpawnWith(move |header: &mut bevy::ecs::hierarchy::ChildSpawner| {
-                if let Some(icon) = close_icon {
-                    header.spawn(close_button(None, icon));
+                if let Some((label, icon)) = close_button {
+                    header.spawn(crate::design_system::dialog_close_button(label, icon));
                 }
             }),
         )),
-    )
-}
-
-#[cfg(feature = "design-system")]
-fn close_button(label: Option<String>, icon: UiSvg) -> impl Bundle {
-    crate::design_system::dialog_close_button(label, icon)
-}
-
-#[cfg(not(feature = "design-system"))]
-fn close_button(label: Option<String>, icon: UiSvg) -> impl Bundle {
-    let mut accessible = accesskit::Node::new(accesskit::Role::Button);
-    if let Some(label) = label {
-        accessible.set_label(label);
-    }
-    (
-        bevy::ui_widgets::Button,
-        bevy::input_focus::tab_navigation::TabIndex(0),
-        bevy::a11y::AccessibilityNode(accessible),
-        bevy::picking::hover::Hovered::default(),
-        crate::ThemeHoverBackgroundColor::new(tokens::TRANSPARENT, tokens::SURFACE_HOVER),
-        Node {
-            width: Val::Px(44.0),
-            height: Val::Px(44.0),
-            align_items: AlignItems::Center,
-            justify_content: JustifyContent::Center,
-            border_radius: BorderRadius::all(Val::Px(8.0)),
-            ..Default::default()
-        },
-        children![(
-            icon,
-            Node {
-                width: Val::Px(16.0),
-                height: Val::Px(16.0),
-                ..Default::default()
-            },
-            ThemeTextColor(tokens::TEXT_PRIMARY),
-            bevy::picking::Pickable::IGNORE,
-        )],
-        bevy::ui_widgets::observe(|event: On<bevy::ui_widgets::Activate>, mut commands: Commands| {
-            commands.trigger(RequestDialogClose { entity: event.entity });
-        }),
     )
 }
 
@@ -378,17 +365,17 @@ fn footer_bundle<C: SpawnableList<ChildOf> + Send + Sync + 'static>(footer: C) -
 /// * `parent`      — 挂载对话框的父实体
 /// * `title`       — 标题栏文字
 /// * `width`       — 弹窗宽度（px）
-/// * `close_icon`  — 关闭按钮的 SVG 图标
+/// * `close_button`  — 关闭按钮的可访问名称和 SVG 图标
 /// * `body`        — 内容区域子组件
 pub fn spawn_dialog(
     commands: &mut Commands,
     parent: Entity,
     title: &str,
     width: f32,
-    close_icon: UiSvg,
+    close_button: (String, UiSvg),
     body: impl SpawnableList<ChildOf> + Send + Sync + 'static,
 ) {
-    spawn_dialog_with_footer_at_z(commands, parent, title, width, close_icon, body, None::<()>, 100);
+    spawn_dialog_with_footer_at_z(commands, parent, title, width, close_button, body, None::<()>, 100);
 }
 
 /// 在指定父节点下创建带底部操作栏的对话框
@@ -400,7 +387,7 @@ pub fn spawn_dialog(
 /// * `parent`         — 挂载对话框的父实体
 /// * `title`          — 标题栏文字
 /// * `width`          — 弹窗宽度（px）
-/// * `close_icon`     — 关闭按钮的 SVG 图标
+/// * `close_button`     — 关闭按钮的可访问名称和 SVG 图标
 /// * `body_builder`   — 内容区域构建闭包
 /// * `footer_builder` — 底部操作栏构建闭包（`None` 则不创建）
 ///
@@ -412,14 +399,14 @@ pub fn spawn_dialog_with_footer<Body, Footer>(
     parent: Entity,
     title: &str,
     width: f32,
-    close_icon: UiSvg,
+    close_button: (String, UiSvg),
     body: Body,
     footer: Option<Footer>,
 ) where
     Body: SpawnableList<ChildOf> + Send + Sync + 'static,
     Footer: SpawnableList<ChildOf> + Send + Sync + 'static,
 {
-    spawn_dialog_with_footer_at_z(commands, parent, title, width, close_icon, body, footer, 100);
+    spawn_dialog_with_footer_at_z(commands, parent, title, width, close_button, body, footer, 100);
 }
 
 /// A standard form dialog with a description placed below its title.
@@ -429,7 +416,7 @@ pub fn spawn_form_dialog<Body, Footer>(
     title: &str,
     description: String,
     width: f32,
-    close_icon: impl Into<Option<UiSvg>>,
+    close_button: impl Into<Option<(String, UiSvg)>>,
     body: Body,
     footer: Footer,
 ) where
@@ -442,7 +429,7 @@ pub fn spawn_form_dialog<Body, Footer>(
         title,
         Some(description),
         width,
-        close_icon.into(),
+        close_button.into(),
         body,
         Some(footer),
         100,
@@ -460,7 +447,7 @@ pub fn spawn_dialog_with_footer_at_z<Body, Footer>(
     parent: Entity,
     title: &str,
     width: f32,
-    close_icon: UiSvg,
+    close_button: (String, UiSvg),
     body: Body,
     footer: Option<Footer>,
     z_index: i32,
@@ -474,7 +461,7 @@ pub fn spawn_dialog_with_footer_at_z<Body, Footer>(
         title,
         None,
         width,
-        Some(close_icon),
+        Some(close_button),
         body,
         footer,
         z_index,
@@ -487,7 +474,7 @@ fn mount_dialog<Body, Footer>(
     title: &str,
     description: Option<String>,
     width: f32,
-    close_icon: Option<UiSvg>,
+    close_button: Option<(String, UiSvg)>,
     body: Body,
     footer: Option<Footer>,
     z_index: i32,
@@ -504,7 +491,7 @@ fn mount_dialog<Body, Footer>(
         commands,
         root,
         dialog,
-        header_bundle(title.to_owned(), description, close_icon),
+        header_bundle(title.to_owned(), description, close_button),
         body_bundle(body),
         footer.map(footer_bundle),
     );
@@ -523,35 +510,29 @@ fn mount_dialog_contents(
     let header = commands.spawn((header, ChildOf(dialog))).id();
     let body = commands.spawn((body, ChildOf(dialog))).id();
     let footer = footer.map(|footer| commands.spawn((footer, ChildOf(dialog))).id());
-    #[cfg(feature = "design-system")]
-    {
-        use crate::design_system::{DialogShell, ModalFocusScope, ModalParts};
-        use bevy_flair::prelude::ClassList;
+    use crate::design_system::{DialogShell, ModalFocusScope, ModalParts};
+    use bevy_flair::prelude::ClassList;
 
-        commands.entity(root).insert((
-            ModalFocusScope,
-            ModalParts { dialog },
-            ClassList::new("ly-standard-dialog-overlay"),
-        ));
-        commands.entity(dialog).insert(ClassList::new("ly-standard-dialog"));
+    commands.entity(root).insert((
+        ModalFocusScope,
+        ModalParts { dialog },
+        ClassList::new("ly-standard-dialog-overlay"),
+    ));
+    commands.entity(dialog).insert(ClassList::new("ly-standard-dialog"));
+    commands
+        .entity(header)
+        .insert(ClassList::new("ly-standard-dialog-header"));
+    commands.entity(body).insert(ClassList::new("ly-standard-dialog-body"));
+    if let Some(footer) = footer {
         commands
-            .entity(header)
-            .insert(ClassList::new("ly-standard-dialog-header"));
-        commands.entity(body).insert(ClassList::new("ly-standard-dialog-body"));
-        if let Some(footer) = footer {
-            commands
-                .entity(footer)
-                .insert(ClassList::new("ly-standard-dialog-footer"));
-            commands.entity(dialog).insert(DialogShell { header, body, footer });
-        }
+            .entity(footer)
+            .insert(ClassList::new("ly-standard-dialog-footer"));
+        commands.entity(dialog).insert(DialogShell { header, body, footer });
     }
-    #[cfg(not(feature = "design-system"))]
-    let _ = root;
     (header, body, footer)
 }
 
 /// Open an ordinary dialog whose caller fills the standard slots in stages.
-#[cfg(feature = "design-system")]
 pub fn spawn_dialog_slots(
     commands: &mut Commands,
     parent: Entity,
@@ -583,7 +564,6 @@ pub fn spawn_dialog_slots(
 }
 
 /// The same dialog slots with the application's adaptive task-window geometry.
-#[cfg(feature = "design-system")]
 pub fn spawn_task_dialog_slots(
     commands: &mut Commands,
     parent: Entity,
@@ -608,7 +588,7 @@ pub fn spawn_task_dialog_with_footer<Body, Footer>(
     title: &str,
     width: f32,
     height: f32,
-    close_icon: UiSvg,
+    close_button: (String, UiSvg),
     body: Body,
     footer: Footer,
 ) -> Entity
@@ -626,7 +606,7 @@ where
         commands,
         root,
         dialog,
-        header_bundle(title.to_owned(), None, Some(close_icon)),
+        header_bundle(title.to_owned(), None, Some(close_button)),
         body_bundle(body),
         Some(footer_bundle(footer)),
     );
@@ -639,40 +619,139 @@ where
 ///
 /// # 参数
 /// * `label` — 字段标签文字
-/// * `input` — 输入控件 Bundle（如 `text_input("...")` 或 `textarea("...", 3)`）
+/// * `input` — 输入控件 Bundle（如 `dialog_input(props)` 或 `design_system::search_field(props, icon)`）
 ///
 /// # 使用示例
 /// ```ignore
-/// body.spawn(dialog_field("歌单名称", text_input("输入歌单名称")));
+/// body.spawn(dialog_field("歌单名称", dialog_input(props)));
 /// ```
 pub fn dialog_field(label: &str, input: impl Bundle) -> impl Bundle {
-    let label_text = label.to_string();
+    (
+        dialog_field_group(8.0),
+        children![dialog_field_label(label.to_owned()), input],
+    )
+}
 
+/// 自定义字段也复用相同的列布局和响应式操作按钮。
+pub fn dialog_field_group(gap: f32) -> impl Bundle {
     (
         Name::new("DialogField"),
+        bevy_flair::prelude::ClassList::new("ly-dialog-field"),
         Node {
-            display: Display::Flex,
             flex_direction: FlexDirection::Column,
-            row_gap: Val::Px(8.0),
+            row_gap: Val::Px(gap),
             ..Default::default()
         },
+    )
+}
+
+/// 组合字段（如图片选择）与普通表单共享同一套标题。
+pub fn dialog_field_label(label: String) -> impl Bundle {
+    (
+        Node::default(),
+        ThemeFontColor(tokens::TEXT_PRIMARY),
+        children![(
+            Text::new(label),
+            bevy_flair::prelude::ClassList::new("ly-dialog-field-label"),
+            ui_text_font(FontSize::Px(14.0)).with_font_weight(FontWeight::MEDIUM),
+        )],
+    )
+}
+
+/// 编辑器决定采用普通字段还是紧凑的多行说明排版，业务只提供标记和交互。
+pub fn dialog_field_with_hint(
+    label: String,
+    hint: String,
+    props: crate::TextInputProps,
+    bindings: impl Bundle,
+) -> impl Bundle {
+    let (gap, line_height) = if props.multiline { (6., 20. / 14.) } else { (8., 1.65) };
+    (
+        dialog_field_group(gap),
         children![
-            // 字段标签
+            dialog_field_label(label),
+            (crate::dialog_input(props), bindings),
             (
-                Node::default(),
-                ThemeFontColor(tokens::TEXT_PRIMARY),
-                children![(
-                    Text::new(label_text),
-                    #[cfg(feature = "design-system")]
-                    bevy_flair::prelude::ClassList::new("ly-dialog-field-label"),
-                    ui_text_font(FontSize::Px(14.0)).with_font_weight(FontWeight::MEDIUM),
-                    ThemedText,
-                )],
+                Text::new(hint),
+                bevy_flair::prelude::ClassList::new("ly-dialog-field-hint"),
+                ui_text_font(FontSize::Px(13.0)),
+                bevy::text::LineHeight::RelativeToFont(line_height),
+                ThemeFontColor(tokens::TEXT_SECONDARY),
             ),
-            // 输入控件（由调用方提供）
-            input,
         ],
     )
+}
+
+/// 校验不通过时标出输入框。保存失败只在原位置提示，保留输入与当前焦点。
+pub enum FieldError {
+    Invalid(String),
+    SaveFailed(String),
+}
+
+#[derive(Component)]
+struct FieldErrorText(Entity);
+
+/// 用户提交了不合法的值，保留草稿并回到当前字段修正。
+pub fn reject_input(input: Entity, message: String) -> impl FnOnce(&mut World) {
+    move |world| set_field_error(world, input, Some(FieldError::Invalid(message)))
+}
+
+/// 只在报错时创建字段内的反馈，放在原有说明之后。直接替换输入值的调用方可显式清除。
+pub fn set_field_error(world: &mut World, input: Entity, error: Option<FieldError>) {
+    let Some(parent) = world.get::<ChildOf>(input).map(ChildOf::parent) else {
+        return;
+    };
+    let existing = world.get::<FieldErrorText>(input).map(|text| text.0);
+    if existing.is_none() && error.is_none() {
+        return;
+    }
+    let invalid = matches!(error, Some(FieldError::Invalid(_)));
+    if let Some(mut classes) = world.get_mut::<bevy_flair::prelude::ClassList>(input) {
+        crate::design_system::set_class(&mut classes, "is-invalid", invalid);
+    }
+    if let Some(mut node) = world.get_mut::<bevy::a11y::AccessibilityNode>(input) {
+        if invalid {
+            node.set_invalid(accesskit::Invalid::True);
+        } else {
+            node.clear_invalid();
+        }
+    }
+    let Some(FieldError::Invalid(message) | FieldError::SaveFailed(message)) = error else {
+        if let Some(text) = existing {
+            world.entity_mut(input).remove::<FieldErrorText>();
+            world.despawn(text);
+        }
+        return;
+    };
+    if invalid && let Some(mut focus) = world.get_resource_mut::<bevy::input_focus::InputFocus>() {
+        focus.set(input, bevy::input_focus::FocusCause::Pressed);
+    }
+    if let Some(mut text) = existing.and_then(|id| world.get_mut::<Text>(id)) {
+        text.0 = message;
+    } else {
+        let text = world
+            .spawn((
+                ChildOf(parent),
+                Text::new(message),
+                bevy::text::LineHeight::Px(20.0),
+                ui_text_font(13.0),
+                ThemeTextColor(tokens::COLOR_DANGER),
+                bevy::a11y::AccessibilityNode(accesskit::Node::new(accesskit::Role::Alert)),
+            ))
+            .id();
+        world.entity_mut(input).insert(FieldErrorText(text));
+    }
+}
+
+fn clear_edited_field_error(
+    event: On<crate::TextInputEdited>,
+    errors: Query<(), With<FieldErrorText>>,
+    mut commands: Commands,
+) {
+    let input = event.entity;
+    if errors.contains(input) {
+        commands.queue(move |world: &mut World| set_field_error(world, input, None));
+    }
 }
 
 // ─── 内部系统（Observer） ────────────────────────────────
@@ -742,7 +821,8 @@ impl Plugin for DialogPlugin {
             .add_observer(container_block_press)
             .add_observer(container_block_click)
             .add_observer(container_block_release)
-            .add_observer(handle_targeted_close);
+            .add_observer(handle_targeted_close)
+            .add_observer(clear_edited_field_error);
     }
 }
 
@@ -754,6 +834,30 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn heading_keeps_muted_description_on_mount_and_theme_change() {
+        use crate::{ThemeId, ThemePlugin, UiTheme};
+        use bevy::{app::HierarchyPropagatePlugin, prelude::*};
+        let mut app = App::new();
+        app.insert_resource(UiTheme::from_id(ThemeId::LightFlat))
+            .add_plugins((ThemePlugin, HierarchyPropagatePlugin::<TextColor>::new(PostUpdate)));
+        app.world_mut()
+            .spawn(dialog_heading_copy("Title".into(), Some("Details".into())));
+        let mut labels = app.world_mut().query::<(&Text, &TextColor)>();
+        for id in [ThemeId::LightFlat, ThemeId::DarkFlat] {
+            app.insert_resource(UiTheme::from_id(id));
+            app.update();
+            for (copy, token) in [("Title", tokens::TEXT_PRIMARY), ("Details", tokens::TEXT_MUTED)] {
+                let (_, color) = labels.iter(app.world()).find(|(text, _)| text.0 == copy).unwrap();
+                assert_eq!(
+                    color.0,
+                    app.world().resource::<UiTheme>().color(&token),
+                    "{id:?} {copy}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn close_request_from_child_header_only_closes_its_own_dialog() {
@@ -776,13 +880,20 @@ mod tests {
         app.world_mut()
             .run_system_once(|mut commands: Commands| {
                 let layer = commands.spawn(Node::default()).id();
-                spawn_dialog(&mut commands, layer, "Parent", 520.0, UiSvg::default(), Spawn(()));
+                spawn_dialog(
+                    &mut commands,
+                    layer,
+                    "Parent",
+                    520.0,
+                    ("Close".to_owned(), UiSvg::default()),
+                    Spawn(()),
+                );
                 spawn_dialog_with_footer_at_z(
                     &mut commands,
                     layer,
                     "Child",
                     520.0,
-                    UiSvg::default(),
+                    ("Close".to_owned(), UiSvg::default()),
                     Spawn(()),
                     None::<()>,
                     101,
@@ -807,7 +918,7 @@ mod tests {
                         layer,
                         "Picker",
                         520.0,
-                        UiSvg::default(),
+                        ("Close".to_owned(), UiSvg::default()),
                         Spawn(()),
                         None::<()>,
                         z,
@@ -822,7 +933,18 @@ mod tests {
             .find(|(_, z)| z.0 == 102)
             .unwrap()
             .0;
-        app.world_mut().trigger(RequestDialogClose { entity: top });
+        let close = app
+            .world_mut()
+            .run_system_once(
+                move |children: Query<&Children>, buttons: Query<&bevy::a11y::AccessibilityNode, With<Button>>| {
+                    children
+                        .iter_descendants(top)
+                        .find(|&id| buttons.get(id).is_ok_and(|node| node.0.label() == Some("Close")))
+                },
+            )
+            .unwrap()
+            .expect("the top dialog exposes a named close action");
+        app.world_mut().trigger(bevy::ui_widgets::Activate { entity: close });
         app.update();
         assert!(app.world().get_entity(top).is_err());
         assert!(app.world().get_entity(child).is_ok());

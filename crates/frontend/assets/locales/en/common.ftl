@@ -4,6 +4,7 @@ startup-pending = Starting…
 cancel = Cancel
 save = Save
 close = Close
+toast-close = Dismiss notification
 delete = Delete
 create = Create
 input-validation-invalid = Invalid input. Check the content and try again.
@@ -13,6 +14,8 @@ play-all = Play all
 
 # === T06: Search & Sort ===
 search-no-results = No matching music found
+search-empty-local-hint = Try a different keyword in your collection.
+search-empty-source-hint = Searching “{ $source }”. Switch sources above to look elsewhere.
 search-results-count = { $count } results
 search-tab-local = Indexed
 search-exact-label = Exact search
@@ -38,7 +41,7 @@ playback-action-unconfirmed = Action result not confirmed.
 playback-source-connection-failed = Cannot connect to the audio source device. Check your network and whether the device is online.
 playback-source-access-denied = Cannot access this audio source. Check its sharing permissions.
 playback-source-unavailable = This audio source is no longer available.
-playback-source-service-unavailable = The audio source service is temporarily unavailable. Please try again later.
+playback-source-service-unavailable = The audio source service is temporarily unavailable.
 playback-runtime-failed = Playback stopped because of an error. Please try again
 sort-dialog-title = Sort
 sort-title-asc = Title ascending

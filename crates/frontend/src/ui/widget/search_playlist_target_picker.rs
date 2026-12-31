@@ -12,11 +12,12 @@ use lianyin_share::structs::{
         RemoteZonePlaybackAuthority, ZoneQueueAddSource,
     },
     player_state::ZoneControlAuthorityState,
-    zone_control::{ZoneQueueInfo, ZoneQueueRef, ZoneTarget},
+    zone_control::{JoinedZoneTarget, ZoneQueueInfo, ZoneQueueRef, ZoneTarget},
 };
 use ui_widget::controls::toast::ShowToast;
 
 use crate::{
+    invoke_sender::InvokeSender,
     plugin::{AsyncTask, DeferredTask},
     ui::{player_state_cache::PlayerStateCache, popup::PopupLayer},
 };
@@ -37,9 +38,6 @@ struct PlayNextPending(bool, Option<SearchRow>);
 struct SearchPlaylistTargetOverlay {
     generation: u64,
 }
-
-#[derive(Component)]
-struct SearchPlaylistTargetDialog;
 
 #[derive(Component)]
 struct SearchPlaylistTargetLoading;
@@ -63,21 +61,10 @@ struct SearchPlaylistTargetCancel {
     generation: u64,
 }
 
-#[derive(Component, Clone, Debug, PartialEq, Eq)]
+#[derive(Component)]
 struct SearchPlaylistTargetChoice {
     generation: u64,
-    zone_target: ZoneTarget,
-    remote: Option<RemoteZonePlaybackAuthority>,
-    zone_name: String,
-    queue_id: String,
-    queue_name: String,
-}
-
-#[derive(Component)]
-struct SearchPlaylistTargetCheck {
-    generation: u64,
-    zone_target: ZoneTarget,
-    queue_id: String,
+    target: SelectedPlaylistTarget,
 }
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +88,6 @@ struct SearchPlaylistTargetSession {
     overlay: Entity,
     selected: Option<SelectedPlaylistTarget>,
     submitting: bool,
-    initial_position: QueueInsertPosition,
 }
 
 #[derive(Resource, Default)]
@@ -141,10 +127,10 @@ fn session_matches(state: &SearchPlaylistTargetState, generation: u64, overlay: 
         .is_some_and(|session| session.generation == generation && session.overlay == overlay)
 }
 
-fn active_authority_zone_id(cache: Option<&PlayerStateCache>) -> Option<ZoneTarget> {
+fn active_authority_zone_id(cache: Option<&PlayerStateCache>) -> Option<&ZoneTarget> {
     let snapshot = cache?.control_authority_snapshot.as_ref()?;
     match &snapshot.authority {
-        ZoneControlAuthorityState::Active { target } => Some(target.clone()),
+        ZoneControlAuthorityState::Active { target } => Some(target),
         _ => None,
     }
 }
@@ -176,19 +162,15 @@ fn open_search_playlist_target_picker(
     popup_layers: Query<Entity, With<PopupLayer>>,
     existing: Query<Entity, (With<SearchPlaylistTargetOverlay>, Without<SearchPlaylistTargetClosing>)>,
     mut state: ResMut<SearchPlaylistTargetState>,
-    cache: Option<Res<PlayerStateCache>>,
-    i18n: Res<crate::i18n::I18n>,
 ) {
     let Ok(popup_layer) = popup_layers.single() else { return };
     for overlay in &existing {
         defer_close(&mut commands, overlay);
     }
 
-    let authority_zone_id = active_authority_zone_id(cache.as_deref());
-    state.current = None;
     state.generation = state.generation.wrapping_add(1);
     let generation = state.generation;
-    let target = ev.0.clone();
+    let position = ev.1;
     let overlay = commands
         .spawn((
             ChildOf(popup_layer),
@@ -202,112 +184,114 @@ fn open_search_playlist_target_picker(
         .id();
     state.current = Some(SearchPlaylistTargetSession {
         generation,
-        target: target.clone(),
+        target: ev.0.clone(),
         overlay,
         selected: None,
         submitting: false,
-        initial_position: ev.1,
     });
-    let title = i18n.t("search-playlist-target-picker-title");
-    let loading = i18n.t("search-playlist-target-loading");
     commands.queue(move |world: &mut World| {
         if world
             .get_resource::<SearchPlaylistTargetState>()
             .is_some_and(|state| session_matches(state, generation, overlay))
         {
-            presentation::mount_loading(world, overlay, title, loading);
+            presentation::mount(world, overlay, generation, position);
         }
     });
 
     commands.trigger(AsyncTask::spawn(async move |ivk| {
-        let result = async {
-            let directory = ivk
-                .get_zone_directory(GetZoneDirectoryInvoke { endpoint_id: None })
-                .await?;
-            let joined = ivk.get_joined_zones().await?;
-            let mut zones = directory
-                .zones
-                .into_iter()
-                .map(|zone| (zone.target, zone.name, None))
-                .collect::<Vec<_>>();
-            for zone in joined {
-                if zones.iter().any(|(target, _, _)| target == &zone.target) {
-                    continue;
-                }
-                let Ok(snapshot) = ivk
-                    .get_zone_playback_snapshot(GetZonePlaybackSnapshotInvoke {
-                        target: zone.target.clone(),
-                    })
-                    .await
-                else {
-                    continue;
-                };
-                if snapshot.target != zone.target
-                    || !snapshot
-                        .members
-                        .iter()
-                        .any(|member| member.membership_id == zone.membership_id)
-                    || !snapshot
-                        .caller_capabilities
-                        .allows(lianyin_share::structs::permission::Permissions::ZONE_QUEUE_EDIT)
-                {
-                    continue;
-                }
-                zones.push((
-                    zone.target,
-                    snapshot.name,
-                    Some(RemoteZonePlaybackAuthority {
-                        host_runtime_epoch: snapshot.host_runtime_epoch,
-                        membership_id: zone.membership_id,
-                    }),
-                ));
-            }
-            let mut loaded = Vec::with_capacity(zones.len());
-            for (zone_target, zone_name, remote) in zones {
-                let snapshot = ivk
-                    .get_zone_queues(GetZoneQueuesInvoke {
-                        target: zone_target.clone(),
-                    })
-                    .await?;
-                anyhow::ensure!(
-                    snapshot.directory.target == zone_target,
-                    "Queue directory target mismatch"
-                );
-                loaded.push(ZonePlaylistTargets {
-                    zone_target,
-                    remote,
-                    zone_name,
-                    browse_queue_id: snapshot.browse_queue_id,
-                    queues: snapshot.directory.queues,
-                });
-            }
-            Ok::<_, anyhow::Error>(loaded)
-        }
-        .await;
+        let result = local_targets(&ivk).await;
         let mut cq = CommandQueue::default();
-        cq.push(move |world: &mut World| {
-            if !world
-                .get_resource::<SearchPlaylistTargetState>()
-                .is_some_and(|state| session_matches(state, generation, overlay))
-            {
-                return;
-            }
-            match result {
-                Ok(zones) => {
-                    populate_search_playlist_target_picker(world, overlay, generation, zones, authority_zone_id)
+        cq.push(move |world: &mut World| match result {
+            Ok((zones, joined)) => {
+                if !append_targets(world, overlay, generation, zones, joined.len()) {
+                    return;
                 }
-                Err(_) => {
-                    if close_current_in_world(world, generation, overlay) {
-                        let message = world
-                            .resource::<crate::i18n::I18n>()
-                            .t("search-playlist-target-load-failed");
-                        world.commands().trigger(ShowToast::warning(message).duration_ms(5000));
-                    }
+                for zone in joined {
+                    world.trigger(AsyncTask::spawn(async move |ivk| {
+                        let result = joined_target(&ivk, zone).await;
+                        let mut queue = CommandQueue::default();
+                        queue.push(move |world: &mut World| {
+                            append_targets(world, overlay, generation, result.into_iter().collect(), 0);
+                        });
+                        Ok(queue)
+                    }));
                 }
             }
+            Err(_) if close_current_in_world(world, generation, overlay) => {
+                let message = world
+                    .resource::<crate::i18n::I18n>()
+                    .t("search-playlist-target-load-failed");
+                world.trigger(ShowToast::warning(message).duration_ms(5000));
+            }
+            Err(_) => {}
         });
         Ok(cq)
     }));
+}
+
+// Both directories are local. A joined host may be offline, so never wait on it
+// before presenting the queues owned by this device.
+async fn local_targets(ivk: &InvokeSender) -> anyhow::Result<(Vec<ZonePlaylistTargets>, Vec<JoinedZoneTarget>)> {
+    let directory = ivk
+        .get_zone_directory(GetZoneDirectoryInvoke { endpoint_id: None })
+        .await?;
+    let mut joined = ivk.get_joined_zones().await?;
+    joined.retain(|remote| !directory.zones.iter().any(|local| local.target == remote.target));
+    let mut zones = Vec::with_capacity(directory.zones.len());
+    for zone in directory.zones {
+        zones.push(load_queues(ivk, zone.target, zone.name, None).await?);
+    }
+    Ok((zones, joined))
+}
+
+async fn joined_target(ivk: &InvokeSender, zone: JoinedZoneTarget) -> Option<ZonePlaylistTargets> {
+    let snapshot = ivk
+        .get_zone_playback_snapshot(GetZonePlaybackSnapshotInvoke {
+            target: zone.target.clone(),
+        })
+        .await
+        .ok()?;
+    if snapshot.target != zone.target
+        || !snapshot
+            .members
+            .iter()
+            .any(|member| member.membership_id == zone.membership_id)
+        || !snapshot
+            .caller_capabilities
+            .allows(lianyin_share::structs::permission::Permissions::ZONE_QUEUE_EDIT)
+    {
+        return None;
+    }
+    let authority = RemoteZonePlaybackAuthority {
+        host_runtime_epoch: snapshot.host_runtime_epoch,
+        membership_id: zone.membership_id,
+    };
+    load_queues(ivk, zone.target, snapshot.name, Some(authority)).await.ok()
+}
+
+async fn load_queues(
+    ivk: &InvokeSender,
+    zone_target: ZoneTarget,
+    zone_name: String,
+    remote: Option<RemoteZonePlaybackAuthority>,
+) -> anyhow::Result<ZonePlaylistTargets> {
+    // The host snapshot doesn't contain this user's browsing selection.
+    let snapshot = ivk
+        .get_zone_queues(GetZoneQueuesInvoke {
+            target: zone_target.clone(),
+        })
+        .await?;
+    anyhow::ensure!(
+        snapshot.directory.target == zone_target,
+        "Queue directory target mismatch"
+    );
+    Ok(ZonePlaylistTargets {
+        zone_target,
+        remote,
+        zone_name,
+        browse_queue_id: snapshot.browse_queue_id,
+        queues: snapshot.directory.queues,
+    })
 }
 
 fn default_target(
@@ -327,12 +311,6 @@ fn default_target(
     })
 }
 
-fn apply_initial_default(session: &mut SearchPlaylistTargetSession, initial_default: Option<SelectedPlaylistTarget>) {
-    if session.selected.is_none() {
-        session.selected = initial_default;
-    }
-}
-
 fn summary_text(i18n: &crate::i18n::I18n, selected: Option<&SelectedPlaylistTarget>) -> String {
     let Some(selected) = selected else {
         return i18n.t("search-playlist-target-unselected");
@@ -343,44 +321,32 @@ fn summary_text(i18n: &crate::i18n::I18n, selected: Option<&SelectedPlaylistTarg
     i18n.t_args("search-playlist-target-summary", &args)
 }
 
-fn populate_search_playlist_target_picker(
+fn append_targets(
     world: &mut World,
     overlay: Entity,
     generation: u64,
     zones: Vec<ZonePlaylistTargets>,
-    authority_zone_id: Option<ZoneTarget>,
-) {
-    if world
-        .get::<SearchPlaylistTargetOverlay>(overlay)
-        .is_none_or(|marker| marker.generation != generation)
-    {
-        return;
-    }
-    let initial_default = default_target(&zones, authority_zone_id.as_ref());
-    let selected = world
-        .resource_mut::<SearchPlaylistTargetState>()
-        .current
-        .as_mut()
-        .and_then(|session| {
-            apply_initial_default(session, initial_default);
-            session.selected.clone()
-        });
-    let initial_position = world
-        .resource::<SearchPlaylistTargetState>()
-        .current
-        .as_ref()
-        .map(|session| session.initial_position)
-        .unwrap_or(QueueInsertPosition::End);
-    presentation::mount_choices(world, overlay, generation, zones, selected, initial_position);
+    additional: usize,
+) -> bool {
+    world.resource_scope(|world, mut state: Mut<SearchPlaylistTargetState>| {
+        let Some(session) = state.current.as_mut() else {
+            return false;
+        };
+        if session.generation != generation || session.overlay != overlay {
+            return false;
+        }
+        // Resolve against the current controller without replacing a user's selection.
+        if session.selected.is_none() {
+            session.selected = default_target(&zones, active_authority_zone_id(world.get_resource()));
+        }
+        presentation::append(world, session, zones, additional);
+        true
+    })
 }
 
 fn select_search_playlist_target(
     ev: On<Activate>,
     choices: Query<&SearchPlaylistTargetChoice>,
-    all_choices: Query<(Entity, &SearchPlaylistTargetChoice)>,
-    checks: Query<(Entity, &SearchPlaylistTargetCheck)>,
-    summaries: Query<Entity, With<SearchPlaylistTargetSummary>>,
-    confirms: Query<(Entity, &SearchPlaylistTargetConfirm)>,
     mut state: ResMut<SearchPlaylistTargetState>,
     i18n: Res<crate::i18n::I18n>,
     mut commands: Commands,
@@ -390,64 +356,17 @@ fn select_search_playlist_target(
     if session.generation != choice.generation || session.submitting {
         return;
     }
-    let selected = SelectedPlaylistTarget {
-        zone_target: choice.zone_target.clone(),
-        remote: choice.remote,
-        zone_name: choice.zone_name.clone(),
-        queue_id: choice.queue_id.clone(),
-        queue_name: choice.queue_name.clone(),
-    };
-    session.selected = Some(selected.clone());
+    session.selected = Some(choice.target.clone());
     let overlay = session.overlay;
-    commands.queue(move |world: &mut World| presentation::submission(world, overlay, presentation::Submission::Ready));
-    for (entity, other) in &all_choices {
-        if other.generation != choice.generation {
-            continue;
-        }
-        let is_selected = other.zone_target == selected.zone_target && other.queue_id == selected.queue_id;
-        commands.entity(entity).insert(presentation::choice_accessibility(
-            other.queue_name.clone(),
-            is_selected,
-        ));
-        if is_selected {
-            commands
-                .entity(entity)
-                .insert((Checked, presentation::choice_classes(true)));
-        } else {
-            commands
-                .entity(entity)
-                .remove::<Checked>()
-                .insert(presentation::choice_classes(false));
-        }
-    }
-    for (entity, check) in &checks {
-        if check.generation != choice.generation {
-            continue;
-        }
-        let visibility = if check.zone_target == selected.zone_target && check.queue_id == selected.queue_id {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-        commands.entity(entity).insert(visibility);
-    }
-    for entity in &summaries {
-        commands
-            .entity(entity)
-            .insert(Text::new(summary_text(&i18n, Some(&selected))));
-    }
-    for (entity, confirm) in &confirms {
-        if confirm.generation == choice.generation {
-            commands.entity(entity).remove::<InteractionDisabled>();
-        }
-    }
+    let row = ev.entity;
+    let summary = summary_text(&i18n, Some(&choice.target));
+    commands.queue(move |world: &mut World| presentation::select(world, overlay, row, summary));
 }
 
 fn submit_search_playlist_target(
     ev: On<Activate>,
     confirms: Query<&SearchPlaylistTargetConfirm>,
     positions: Query<(&SearchPlaylistPositionChoice, Has<Checked>)>,
-    inputs: Query<Entity, Or<(With<SearchPlaylistTargetChoice>, With<SearchPlaylistPositionChoice>)>>,
     mut state: ResMut<SearchPlaylistTargetState>,
     mut commands: Commands,
 ) {
@@ -467,13 +386,8 @@ fn submit_search_playlist_target(
     session.submitting = true;
     let overlay = session.overlay;
     let target = session.target.clone();
-    commands.entity(ev.entity).insert(InteractionDisabled);
-    for entity in &inputs {
-        commands.entity(entity).insert(InteractionDisabled);
-    }
-
     commands.queue(move |world: &mut World| {
-        presentation::submission(world, overlay, presentation::Submission::Pending);
+        presentation::submitting(world, overlay, true);
         submit_queue_add(world, target, selected, position, Some((generation, overlay)));
     });
 }
@@ -505,18 +419,7 @@ fn finish_queue_add(
             if let Some(session) = world.resource_mut::<SearchPlaylistTargetState>().current.as_mut() {
                 session.submitting = false;
             }
-            presentation::submission(world, overlay, presentation::Submission::Failed);
-            let controls: Vec<_> = world
-                .query_filtered::<Entity, Or<(
-                    With<SearchPlaylistTargetChoice>,
-                    With<SearchPlaylistPositionChoice>,
-                    With<SearchPlaylistTargetConfirm>,
-                )>>()
-                .iter(world)
-                .collect();
-            for entity in controls {
-                world.commands().entity(entity).remove::<InteractionDisabled>();
-            }
+            presentation::submitting(world, overlay, false);
         }
     } else {
         world.resource_mut::<PlayNextPending>().0 = false;
@@ -718,7 +621,6 @@ fn close_search_playlist_target_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::invoke_sender::InvokeSender;
     use lianyin_share::structs::{
         invoke::GetZoneQueuesReturn,
         invoke::Ivk,
@@ -842,7 +744,20 @@ mod tests {
         app.insert_resource(crate::plugin::svg_icon::ResSvgIcons { icons });
     }
 
-    fn picker_app(authority_zone_id: Option<&str>) -> (App, Entity) {
+    fn control_zone(world: &mut World, zone: &str, revision: u64) {
+        let target = crate::zone_test_support::target(zone);
+        world.init_resource::<PlayerStateCache>();
+        world
+            .resource_mut::<PlayerStateCache>()
+            .apply_control_authority_snapshot(&lianyin_share::structs::player_state::ZoneControlAuthoritySnapshot {
+                local_endpoint_id: Some(target.host_endpoint_id),
+                control_authority_revision: revision,
+                authority: ZoneControlAuthorityState::Active { target },
+                summaries: Vec::new(),
+            });
+    }
+
+    fn picker_base() -> App {
         let mut app = App::new();
         app.add_plugins((
             MinimalPlugins,
@@ -861,6 +776,21 @@ mod tests {
         .add_observer(capture_task)
         .add_observer(capture_toast);
         install_test_icons(&mut app);
+        app
+    }
+
+    fn picker_app(authority_zone_id: Option<&str>) -> (App, Entity) {
+        let (mut app, overlay) = picker_shell(QueueInsertPosition::End);
+        if let Some(zone) = authority_zone_id {
+            control_zone(app.world_mut(), zone, 1);
+        }
+        append_targets(app.world_mut(), overlay, 1, zones(), 0);
+        app.world_mut().flush();
+        (app, overlay)
+    }
+
+    fn picker_shell(position: QueueInsertPosition) -> (App, Entity) {
+        let mut app = picker_base();
         let overlay = app
             .world_mut()
             .spawn((
@@ -879,15 +809,8 @@ mod tests {
             overlay,
             selected: None,
             submitting: false,
-            initial_position: QueueInsertPosition::End,
         });
-        populate_search_playlist_target_picker(
-            app.world_mut(),
-            overlay,
-            1,
-            zones(),
-            authority_zone_id.map(crate::zone_test_support::target),
-        );
+        presentation::mount(app.world_mut(), overlay, 1, position);
         app.world_mut().flush();
         (app, overlay)
     }
@@ -903,24 +826,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn search_playlist_add_ui_loading_dialog_exists_before_snapshot() {
-        let mut app = App::new();
-        app.add_plugins((
-            MinimalPlugins,
-            AssetPlugin::default(),
-            bevy::scene::ScenePlugin,
-            bevy_resvg::prelude::SvgPlugin,
-        ))
-        .add_plugins(bevy::input_focus::InputFocusPlugin)
-        .add_plugins(bevy::ui_widgets::ButtonPlugin)
-        .add_plugins(bevy::ui_widgets::RadioGroupPlugin)
-        .add_plugins((ui_widget::DialogPlugin, ui_widget::design_system::OverlayPlugin))
-        .add_plugins(SearchPlaylistTargetPickerPlugin)
-        .insert_resource(crate::i18n::build_i18n("en"))
-        .init_resource::<CapturedTasks>()
-        .add_observer(capture_task);
-
-        install_test_icons(&mut app);
+    async fn search_playlist_add_ui_shows_local_queues_before_remote_reply_and_keeps_focus() {
+        let mut app = picker_base();
         let target = ZoneQueueAddSource::Music {
             selection: None,
             music_id: MusicId::from(uuid::Uuid::from_u128(7)),
@@ -940,6 +847,7 @@ mod tests {
         assert!(app.world().resource::<CapturedTasks>().0.is_empty());
 
         let popup_layer = app.world_mut().spawn(PopupLayer).id();
+        control_zone(app.world_mut(), "zone-b", 1);
         app.world_mut()
             .trigger(OpenSearchPlaylistTargetPicker(target, QueueInsertPosition::End));
         app.world_mut().flush();
@@ -950,11 +858,6 @@ mod tests {
             .single(app.world())
             .expect("real open entry creates one overlay");
 
-        let dialog = app
-            .world_mut()
-            .query_filtered::<Entity, With<SearchPlaylistTargetDialog>>()
-            .single(app.world())
-            .expect("loading dialog");
         let loading = app
             .world_mut()
             .query_filtered::<Entity, With<SearchPlaylistTargetLoading>>()
@@ -964,13 +867,13 @@ mod tests {
             app.world().get::<ChildOf>(overlay).map(ChildOf::parent),
             Some(popup_layer)
         );
-        assert!(is_descendant_of(app.world(), dialog, overlay));
-        assert!(is_descendant_of(app.world(), loading, dialog));
         let panel_before_load = app
             .world()
             .get::<ui_widget::design_system::ModalParts>(overlay)
             .expect("managed picker supplies its modal panel")
             .dialog;
+        assert!(is_descendant_of(app.world(), panel_before_load, overlay));
+        assert!(is_descendant_of(app.world(), loading, panel_before_load));
         app.world_mut()
             .resource_mut::<bevy::input_focus::InputFocus>()
             .set(panel_before_load, bevy::input_focus::FocusCause::Navigated);
@@ -1004,15 +907,37 @@ mod tests {
         let Ivk::GetJoinedZones(reply) = ivk_rx.recv().await.unwrap() else {
             panic!("joined zones");
         };
-        reply.send(Ok(vec![])).unwrap();
+        let mut remote = crate::zone_test_support::target("remote");
+        remote.host_endpoint_id = "22".repeat(32).parse().unwrap();
+        reply
+            .send(Ok(vec![JoinedZoneTarget {
+                target: remote,
+                relationship_epoch: 1,
+                name: "Bedroom".into(),
+                membership_id: uuid::Uuid::from_u128(13),
+                status: JoinedZoneStatus::Joined,
+            }]))
+            .unwrap();
         let Ivk::GetZoneQueues(snapshot_reply, params) = ivk_rx.recv().await.unwrap() else {
             panic!("queues");
         };
         assert_eq!(params.target, crate::zone_test_support::target("zone-a"));
         snapshot_reply.send(Ok(queue_directory(Some("queue-a")))).unwrap();
         let mut cq = invocation.await.expect("task joins").expect("task returns CQ");
+        control_zone(app.world_mut(), "zone-a", 2);
         cq.apply(app.world_mut());
         app.world_mut().flush();
+        let session = app
+            .world()
+            .resource::<SearchPlaylistTargetState>()
+            .current
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            session.selected.as_ref().map(|target| target.queue_id.as_str()),
+            Some("queue-a"),
+            "the initial selection follows the zone controlled when loading finishes"
+        );
         assert_eq!(
             app.world()
                 .get::<ui_widget::design_system::ModalParts>(overlay)
@@ -1025,14 +950,26 @@ mod tests {
             app.world().resource::<bevy::input_focus::InputFocus>().get(),
             Some(panel_before_load)
         );
-        assert!(app.world().entities().contains(panel_before_load));
-        assert!(
-            app.world_mut()
-                .query_filtered::<Entity, With<SearchPlaylistTargetLoading>>()
-                .iter(app.world())
-                .next()
-                .is_none()
-        );
+        let local_row = app
+            .world_mut()
+            .query_filtered::<Entity, (With<SearchPlaylistTargetChoice>, With<Checked>)>()
+            .single(app.world())
+            .expect("local queue is usable before any remote reply");
+        let mut remote = app
+            .world_mut()
+            .resource_mut::<CapturedTasks>()
+            .0
+            .pop()
+            .expect("joined zones load independently");
+        let (ivk_tx, mut ivk_rx) = mpsc::channel(1);
+        let invocation = tokio::spawn(remote.0.take().unwrap()(InvokeSender { ivk_tx }));
+        let Ivk::GetZonePlaybackSnapshot(reply, _) = ivk_rx.recv().await.unwrap() else {
+            panic!("remote access check");
+        };
+        reply.send(Err(anyhow::anyhow!("offline"))).unwrap();
+        invocation.await.unwrap().unwrap().apply(app.world_mut());
+        assert!(!app.world().entities().contains(loading));
+        assert!(app.world().get::<Checked>(local_row).is_some());
         assert_eq!(
             app.world_mut()
                 .query_filtered::<Entity, With<SearchPlaylistTargetScrollBody>>()
@@ -1046,7 +983,7 @@ mod tests {
             .single(app.world())
             .expect("loaded target choice");
         assert_eq!(
-            (choice.zone_name.as_str(), choice.queue_name.as_str()),
+            (choice.target.zone_name.as_str(), choice.target.queue_name.as_str()),
             ("Living room", "Road trip")
         );
     }
@@ -1106,53 +1043,30 @@ mod tests {
 
     #[test]
     fn search_playlist_add_ui_default_uses_only_active_authority_and_never_overwrites_user_target() {
-        let mut cache = PlayerStateCache::default();
+        let (mut app, overlay) = picker_shell(QueueInsertPosition::End);
+        let world = app.world_mut();
+        let mut zones = zones();
+        let b = zones.pop().unwrap();
+        append_targets(world, overlay, 1, vec![b], 1);
+        let first = world
+            .query_filtered::<Entity, With<SearchPlaylistTargetChoice>>()
+            .single(world)
+            .unwrap();
+        world.trigger(Activate { entity: first });
+        world.flush();
+        control_zone(world, "zone-a", 2);
+        append_targets(world, overlay, 1, zones, 0);
+        assert!(world.get::<Checked>(first).is_some());
+        let session = world.resource::<SearchPlaylistTargetState>().current.as_ref().unwrap();
+        assert_eq!(session.selected.as_ref().unwrap().queue_id, "queue-b");
+
+        let mut cache = world.resource_mut::<PlayerStateCache>();
         crate::zone_test_support::edit_facts(&mut cache, |facts| {
-            facts.control_authority_snapshot =
-                Some(lianyin_share::structs::player_state::ZoneControlAuthoritySnapshot {
-                    local_endpoint_id: Some(crate::zone_test_support::target("").host_endpoint_id),
-                    control_authority_revision: 1,
-                    authority: ZoneControlAuthorityState::Active {
-                        target: crate::zone_test_support::target("zone-a"),
-                    },
-                    summaries: Vec::new(),
-                });
-        });
-        assert_eq!(
-            active_authority_zone_id(Some(&cache)),
-            Some(crate::zone_test_support::target("zone-a"))
-        );
-        crate::zone_test_support::edit_facts(&mut cache, |facts| {
-            facts.control_authority_snapshot =
-                Some(lianyin_share::structs::player_state::ZoneControlAuthoritySnapshot {
-                    local_endpoint_id: Some(crate::zone_test_support::target("").host_endpoint_id),
-                    control_authority_revision: 2,
-                    authority: ZoneControlAuthorityState::Frozen {
-                        last_target: Some(crate::zone_test_support::target("zone-a")),
-                    },
-                    summaries: Vec::new(),
-                });
+            facts.control_authority_snapshot.as_mut().unwrap().authority = ZoneControlAuthorityState::Frozen {
+                last_target: Some(crate::zone_test_support::target("zone-a")),
+            };
         });
         assert_eq!(active_authority_zone_id(Some(&cache)), None);
-
-        let mut session = SearchPlaylistTargetSession {
-            generation: 1,
-            target: ZoneQueueAddSource::Music {
-                selection: None,
-                music_id: MusicId::from(uuid::Uuid::from_u128(1)),
-                endpoint_id: None,
-            },
-            overlay: Entity::PLACEHOLDER,
-            selected: default_target(&zones(), Some(&crate::zone_test_support::target("zone-b"))),
-            submitting: false,
-            initial_position: QueueInsertPosition::End,
-        };
-        let user_target = session.selected.clone();
-        apply_initial_default(
-            &mut session,
-            default_target(&zones(), Some(&crate::zone_test_support::target("zone-a"))),
-        );
-        assert_eq!(session.selected, user_target);
     }
 
     #[test]
@@ -1192,13 +1106,12 @@ mod tests {
                 .iter()
                 .all(|entity| is_descendant_of(app.world(), *entity, body))
         );
-        let visible_checks: Vec<_> = app
+        let checked = app
             .world_mut()
-            .query::<(&SearchPlaylistTargetCheck, &Visibility)>()
-            .iter(app.world())
-            .filter_map(|(check, visibility)| (*visibility == Visibility::Inherited).then_some(check.queue_id.as_str()))
-            .collect();
-        assert_eq!(visible_checks, ["queue-a"]);
+            .query_filtered::<&SearchPlaylistTargetChoice, With<Checked>>()
+            .single(app.world())
+            .expect("one default queue");
+        assert_eq!(checked.target.queue_id, "queue-a");
     }
 
     #[test]
@@ -1226,7 +1139,7 @@ mod tests {
             .world_mut()
             .query::<(Entity, &SearchPlaylistTargetChoice)>()
             .iter(app.world())
-            .find_map(|(entity, choice)| (choice.queue_id == "queue-b").then_some(entity))
+            .find_map(|(entity, choice)| (choice.target.queue_id == "queue-b").then_some(entity))
             .expect("queue-b choice");
         app.world_mut().trigger(Activate { entity: queue_b });
         app.world_mut().flush();
@@ -1242,14 +1155,12 @@ mod tests {
             (selected.zone_target.zone_id.as_str(), selected.queue_id.as_str()),
             ("zone-b", "queue-b")
         );
-        assert!(app.world().get::<Checked>(queue_b).is_some());
-        let visible_check = app
+        let checked = app
             .world_mut()
-            .query::<(&SearchPlaylistTargetCheck, &Visibility)>()
-            .iter(app.world())
-            .find_map(|(check, visibility)| (*visibility == Visibility::Inherited).then_some(check.queue_id.clone()))
-            .expect("one selected check");
-        assert_eq!(visible_check, "queue-b");
+            .query_filtered::<Entity, (With<SearchPlaylistTargetChoice>, With<Checked>)>()
+            .single(app.world())
+            .expect("selection moves to one queue");
+        assert_eq!(checked, queue_b);
         let summary = app
             .world_mut()
             .query_filtered::<&Text, With<SearchPlaylistTargetSummary>>()
@@ -1573,15 +1484,7 @@ mod tests {
 
     #[test]
     fn play_next_picker_defaults_to_next_without_changing_normal_entry() {
-        let (mut app, overlay) = picker_app(None);
-        app.world_mut()
-            .resource_mut::<SearchPlaylistTargetState>()
-            .current
-            .as_mut()
-            .unwrap()
-            .initial_position = QueueInsertPosition::Next;
-        populate_search_playlist_target_picker(app.world_mut(), overlay, 1, zones(), None);
-        app.world_mut().flush();
+        let (mut app, _) = picker_shell(QueueInsertPosition::Next);
         let checked: Vec<_> = app
             .world_mut()
             .query::<(&SearchPlaylistPositionChoice, Has<Checked>)>()

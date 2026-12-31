@@ -7,6 +7,7 @@ use collection_load::*;
 mod album_shelf;
 mod search_catalog;
 pub(crate) mod search_dialog;
+mod search_panels;
 mod search_results;
 use search_dialog::{HomeSearchInput, SearchBody};
 
@@ -19,6 +20,7 @@ use search_results::fire_search_task;
 use search_results::{queue_search_task, refresh_home_search};
 
 use crate::router_setup::*;
+use crate::ui::view::catalog_sort;
 use crate::{
     plugin::{
         AsyncTask,
@@ -28,13 +30,9 @@ use crate::{
     router_setup::{R_LIBRARY, R_SETTINGS},
     ui::widget::{
         external_library_dialog::ChooseLibrarySource,
-        pooled_card_grid::{
-            AlbumCardItem, CardItem, LocalCardItems, PooledCardClickPolicy, PooledCardGridBundle, PooledCardGridInner,
-            calculate_columns, card_grid_content_height, create_pooled_card, initial_card_visible_range,
-        },
+        pooled_card_grid::CardItem,
         pooled_music_list::{MUSIC_ITEM_GAP, MUSIC_ITEM_HEIGHT, MusicListDataSource},
         sort_dialog::{OpenSortDialog, SortDialogOption, SortSelected},
-        statistics::Statistics,
         track_filter::{SearchDebounceTimer, SearchLoadingContent},
     },
     ui::{
@@ -72,35 +70,6 @@ use uuid::Uuid;
 const HOME_SEARCH_SORT_PAGE_TAG: &str = "home-search";
 const HOME_SEARCH_WINDOW_LIMIT: u32 = SEARCH_WINDOW_DESCRIPTOR_LIMIT as u32;
 const HOME_SEARCH_INPUT_REDRAW_REASON: &str = "home-search-input";
-
-const SEARCH_MUSIC_SORT_OPTIONS: &[(SortField, SortOrder, &str)] = &[
-    (SortField::Title, SortOrder::Asc, "sort-title-asc"),
-    (SortField::Title, SortOrder::Desc, "sort-title-desc"),
-    (SortField::Artist, SortOrder::Asc, "sort-artist-asc"),
-    (SortField::Artist, SortOrder::Desc, "sort-artist-desc"),
-    (SortField::Album, SortOrder::Asc, "sort-album-asc"),
-    (SortField::Album, SortOrder::Desc, "sort-album-desc"),
-    (SortField::Duration, SortOrder::Asc, "sort-duration-asc"),
-    (SortField::Duration, SortOrder::Desc, "sort-duration-desc"),
-    (SortField::DateAdded, SortOrder::Asc, "sort-date-added-asc"),
-    (SortField::DateAdded, SortOrder::Desc, "sort-date-added-desc"),
-];
-
-const SEARCH_ALBUM_SORT_OPTIONS: &[(AlbumSortField, SortOrder, &str)] = &[
-    (AlbumSortField::Name, SortOrder::Asc, "sort-name-asc"),
-    (AlbumSortField::Name, SortOrder::Desc, "sort-name-desc"),
-    (AlbumSortField::Artist, SortOrder::Asc, "sort-artist-asc"),
-    (AlbumSortField::Artist, SortOrder::Desc, "sort-artist-desc"),
-    (AlbumSortField::TrackCount, SortOrder::Asc, "sort-track-count-asc"),
-    (AlbumSortField::TrackCount, SortOrder::Desc, "sort-track-count-desc"),
-];
-
-const SEARCH_ARTIST_SORT_OPTIONS: &[(ArtistSortField, SortOrder, &str)] = &[
-    (ArtistSortField::Name, SortOrder::Asc, "sort-name-asc"),
-    (ArtistSortField::Name, SortOrder::Desc, "sort-name-desc"),
-    (ArtistSortField::TrackCount, SortOrder::Asc, "sort-track-count-asc"),
-    (ArtistSortField::TrackCount, SortOrder::Desc, "sort-track-count-desc"),
-];
 
 fn collection_heading<A: Bundle>(
     title: String,
@@ -281,27 +250,21 @@ fn home_search_sort_options(state: &SearchState, i18n: &crate::i18n::I18n) -> Op
     }
 
     let options = match state.target {
-        SearchTarget::Music => SEARCH_MUSIC_SORT_OPTIONS
-            .iter()
-            .map(|(field, order, key)| SortDialogOption {
-                label: i18n.t(key),
-                is_current: state.music_sort_by == *field && state.music_sort_order == *order,
-            })
-            .collect(),
-        SearchTarget::Album => SEARCH_ALBUM_SORT_OPTIONS
-            .iter()
-            .map(|(field, order, key)| SortDialogOption {
-                label: i18n.t(key),
-                is_current: state.album_sort_by == *field && state.album_sort_order == *order,
-            })
-            .collect(),
-        SearchTarget::Artist => SEARCH_ARTIST_SORT_OPTIONS
-            .iter()
-            .map(|(field, order, key)| SortDialogOption {
-                label: i18n.t(key),
-                is_current: state.artist_sort_by == *field && state.artist_sort_order == *order,
-            })
-            .collect(),
+        SearchTarget::Music => catalog_sort::options(
+            i18n,
+            catalog_sort::songs(),
+            (state.music_sort_by, state.music_sort_order),
+        ),
+        SearchTarget::Album => catalog_sort::options(
+            i18n,
+            catalog_sort::albums(),
+            (state.album_sort_by, state.album_sort_order),
+        ),
+        SearchTarget::Artist => catalog_sort::options(
+            i18n,
+            catalog_sort::artists(),
+            (state.artist_sort_by, state.artist_sort_order),
+        ),
     };
     Some(options)
 }
@@ -313,25 +276,25 @@ fn apply_home_search_sort_selection(state: &mut SearchState, index: usize) -> bo
 
     match state.target {
         SearchTarget::Music => {
-            let Some((field, order, _)) = SEARCH_MUSIC_SORT_OPTIONS.get(index) else {
+            let Some((field, order, _)) = catalog_sort::songs().nth(index) else {
                 return false;
             };
-            state.music_sort_by = *field;
-            state.music_sort_order = *order;
+            state.music_sort_by = field;
+            state.music_sort_order = order;
         }
         SearchTarget::Album => {
-            let Some((field, order, _)) = SEARCH_ALBUM_SORT_OPTIONS.get(index) else {
+            let Some((field, order, _)) = catalog_sort::albums().nth(index) else {
                 return false;
             };
-            state.album_sort_by = *field;
-            state.album_sort_order = *order;
+            state.album_sort_by = field;
+            state.album_sort_order = order;
         }
         SearchTarget::Artist => {
-            let Some((field, order, _)) = SEARCH_ARTIST_SORT_OPTIONS.get(index) else {
+            let Some((field, order, _)) = catalog_sort::artists().nth(index) else {
                 return false;
             };
-            state.artist_sort_by = *field;
-            state.artist_sort_order = *order;
+            state.artist_sort_by = field;
+            state.artist_sort_order = order;
         }
     }
     true
@@ -371,14 +334,6 @@ fn search_request_snapshot(page_entity: Entity, state: &SearchState) -> SearchRe
 
 #[derive(Component)]
 struct HomeSearchTabs(Entity);
-
-/// 搜索结果容器标记
-#[derive(Component)]
-#[require(Node)]
-struct SearchResultContainer;
-
-#[derive(Component)]
-struct SearchResultsHost;
 
 #[derive(Component)]
 pub(crate) struct CompletedSearch {
@@ -470,7 +425,6 @@ impl Plugin for HomeSearchPlugin {
                     search_dialog::shortcut,
                     watch_search_input,
                     tick_search_debounce.after(watch_search_input),
-                    sync_disabled_search_cards,
                 ),
             )
             .add_systems(
@@ -585,19 +539,6 @@ fn ready_home_scroll_restore(
         }
         if ready == (true, true, true) {
             commands.ready_route_scroll(restore.id());
-        }
-    }
-}
-
-fn sync_disabled_search_cards(
-    mut commands: Commands,
-    cards: Query<(Entity, &PooledCardClickPolicy, Has<InteractionDisabled>), Changed<PooledCardClickPolicy>>,
-) {
-    for (entity, policy, disabled) in &cards {
-        if policy.disabled && !disabled {
-            commands.entity(entity).insert(InteractionDisabled);
-        } else if !policy.disabled && disabled {
-            commands.entity(entity).remove::<InteractionDisabled>();
         }
     }
 }
@@ -1068,7 +1009,6 @@ fn watch_search_input(
     mut commands: Commands,
     mut search_states: Query<(&mut SearchState, &mut SearchDebounceTimer, &SearchBody)>,
     inputs: Query<(&TextInputValue, &HomeSearchInput), Changed<TextInputValue>>,
-    mut nodes: Query<&mut Node>,
     i18n: Res<crate::i18n::I18n>,
     mut redraw_burst: ResMut<UiRedrawBurst>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -1078,16 +1018,6 @@ fn watch_search_input(
         let Ok((mut state, mut timer, body)) = search_states.get_mut(page) else {
             continue;
         };
-        if let Ok(mut node) = nodes.get_mut(input.clear) {
-            let display = if value.0.is_empty() {
-                Display::None
-            } else {
-                Display::Flex
-            };
-            if node.display != display {
-                node.display = display;
-            }
-        }
         let keyword = lianyin_share::user_text::normalize_search(&value.0).unwrap_or_else(|_| {
             crate::ui::widget::user_text_input::show_invalid_warning(&mut commands, &i18n);
             String::new()
@@ -1136,82 +1066,8 @@ fn tick_search_debounce(
     }
 }
 
-fn search_results_host(world: &World, page: Entity) -> Option<Entity> {
-    world
-        .get::<Children>(world.get::<SearchBody>(page)?.0)?
-        .iter()
-        .find(|entity| world.get::<SearchResultsHost>(*entity).is_some())
-}
-
-fn show_search_results(world: &mut World, page: Entity, endpoint: Option<String>) -> Option<Entity> {
-    if let Some(host) = search_results_host(world, page) {
-        let (section, created) = crate::ui::widget::section_tabs::show_retained_section(world, host, endpoint, host);
-        if created {
-            world
-                .entity_mut(section)
-                .insert((SearchResultContainer, search_results_node()));
-        }
-        Some(section)
-    } else {
-        crate::ui::catalog_refresh::descendants(world, page)
-            .into_iter()
-            .find(|entity| world.get::<SearchResultContainer>(*entity).is_some())
-    }
-}
-
-fn render_search_loading_in_world(world: &mut World, page: Entity) {
-    let endpoint = world.get::<SearchState>(page).and_then(search_endpoint_id_from_state);
-    let Some(container) = show_search_results(world, page, endpoint) else {
-        return;
-    };
-    if let Some(reason) = world.get::<SearchState>(page).and_then(SearchState::blocked_source) {
-        search_results::show_unavailable(world, container, reason);
-        return;
-    }
-    if SearchLoadingContent::shown(world, container) {
-        return;
-    }
-    if let Some(cached) = world.get::<CompletedSearch>(container)
-        && let Some(state) = world.get::<SearchState>(page)
-        && cached.query.same_query(&search_request_snapshot(page, state))
-    {
-        return;
-    }
-    world.entity_mut(container).remove::<CompletedSearch>();
-    let loading = world.resource::<crate::i18n::I18n>().t("search-loading");
-    clear_search_results(world, container, true, Val::ZERO);
-    world.entity_mut(container).with_child((
-        SearchLoadingContent,
-        Text::new(loading),
-        TextFont {
-            font_size: bevy::text::FontSize::Px(14.0),
-            ..default()
-        },
-        ThemeTextColor(tokens::TEXT_MUTED),
-    ));
-}
-
-fn clear_search_results(world: &mut World, container: Entity, centered: bool, gap: Val) {
-    let mut container = world.entity_mut(container);
-    container.despawn_children().remove::<MusicListDataSource>();
-    let mut node = container
-        .get_mut::<Node>()
-        .expect("search result container requires Node");
-    node.align_items = if centered {
-        AlignItems::Center
-    } else {
-        AlignItems::Stretch
-    };
-    node.justify_content = if centered {
-        JustifyContent::Center
-    } else {
-        JustifyContent::Start
-    };
-    node.row_gap = gap;
-}
-
 fn queue_search_loading(commands: &mut Commands, page: Entity) {
-    commands.queue(move |world: &mut World| render_search_loading_in_world(world, page));
+    commands.queue(move |world: &mut World| search_panels::show_pending(world, page));
 }
 
 fn on_search_retry(
@@ -1237,18 +1093,16 @@ fn on_search_retry(
     }
 }
 
-/// 切换到搜索内容区
-fn home_search_tab_labels(state: &SearchState, i18n: &crate::i18n::I18n) -> Vec<String> {
-    let mut tab_labels = vec![i18n.t("search-tab-local")];
-    for (_eid, name) in &state.discovered_clients {
-        tab_labels.push(name.clone());
-    }
-    tab_labels
-}
-
-fn mount_home_search_tabs(world: &mut World, parent: Entity, page: Entity, labels: &[String], active: usize) {
-    let labels = labels.iter().map(String::as_str).collect::<Vec<_>>();
-    world.spawn((ChildOf(parent), HomeSearchTabs(page), compact_tab_bar(&labels, active)));
+fn sync_search_tabs(world: &mut World, bar: Entity, state: &SearchState) {
+    ui_widget::sync_compact_tab_tail(
+        world,
+        bar,
+        state
+            .discovered_clients
+            .iter()
+            .map(|(id, name)| (id.as_str(), name.as_str())),
+        state.active_tab,
+    );
 }
 
 fn switch_to_search_content(
@@ -1279,7 +1133,6 @@ fn switch_to_search_content(
             current.discovered_clients.clone_from(&state.discovered_clients);
             current.unavailable = state.unavailable;
         }
-        let labels = home_search_tab_labels(&state, &i18n);
         let Ok(mut body) = world.get_entity_mut(workspace) else {
             return;
         };
@@ -1295,36 +1148,17 @@ fn switch_to_search_content(
                 },
             ))
             .id();
-        mount_home_search_tabs(world, tabs, page_entity, &labels, state.active_tab);
-        search_catalog::mount(world, workspace, page_entity, &state, &i18n);
-        let host = world
-            .spawn((ChildOf(workspace), SearchResultsHost, search_results_node()))
+        let bar = world
+            .spawn((
+                ChildOf(tabs),
+                HomeSearchTabs(page_entity),
+                compact_tab_bar(&[&i18n.t("search-tab-local")], state.active_tab),
+            ))
             .id();
-        let (section, _) = crate::ui::widget::section_tabs::show_retained_section(
-            world,
-            host,
-            search_endpoint_id_from_state(&state),
-            host,
-        );
-        world
-            .entity_mut(section)
-            .insert((SearchResultContainer, search_results_node()));
+        sync_search_tabs(world, bar, &state);
+        search_catalog::mount(world, workspace, page_entity, &state, &i18n);
+        search_panels::mount(world, workspace);
     });
-}
-
-fn search_results_node() -> Node {
-    Node {
-        width: Val::Percent(100.0),
-        flex_direction: FlexDirection::Column,
-        flex_grow: 1.0,
-        flex_shrink: 1.0,
-        flex_basis: Val::Percent(0.0),
-        min_height: Val::ZERO,
-        align_items: AlignItems::Center,
-        justify_content: JustifyContent::Center,
-        overflow: Overflow::hidden(),
-        ..default()
-    }
 }
 
 /// Tab 切换 observer：更新 active_tab 并重新搜索
@@ -1333,7 +1167,7 @@ fn on_search_tab_changed(
     mut commands: Commands,
     tabs: Query<&HomeSearchTabs>,
     targets: Query<&search_catalog::TargetTabs>,
-    mut exact: Query<(&mut Node, Has<bevy::ui::Checked>)>,
+    exact: Query<Has<bevy::ui::Checked>, With<Node>>,
     mut search_states: Query<(Entity, &mut SearchState, &mut SearchDebounceTimer)>,
 ) {
     let target = targets.get(ev.tab_bar_entity).ok();
@@ -1356,14 +1190,12 @@ fn on_search_tab_changed(
         if state.target == next {
             return;
         }
-        let Ok((mut node, checked)) = exact.get_mut(owner.exact) else {
-            return;
-        };
-        node.display = if next == SearchTarget::Music {
-            Display::Flex
-        } else {
-            Display::None
-        };
+        let Ok(checked) = exact.get(owner.exact) else { return };
+        let (exact, bar, index) = (owner.exact, ev.tab_bar_entity, ev.index);
+        commands.queue(move |world: &mut World| {
+            let target = ui_widget::tab_focus(world, bar, index);
+            ui_widget::focus::set_flex(world, exact, next == SearchTarget::Music, target);
+        });
         state.target = next;
         state.match_mode = if next == SearchTarget::Music && !checked {
             SearchMatchMode::Fuzzy
@@ -1461,45 +1293,23 @@ fn update_search_clients<'a>(world: &mut World, page: Entity, clients: impl Iter
     let Some(mut state) = world.get_mut::<SearchState>(page).filter(|state| state.is_searching) else {
         return;
     };
-    let mut next = state.clone();
-    search_catalog::update_sources(&mut next, clients);
-    let availability_changed = state.blocked_source() != next.blocked_source();
-    if state.discovered_clients == next.discovered_clients && state.unavailable == next.unavailable {
+    let previous_blocked = state.blocked_source();
+    if !search_catalog::update_sources(state.bypass_change_detection(), clients) {
         return;
     }
-    let same_sources = state
-        .discovered_clients
-        .iter()
-        .map(|(id, _)| id)
-        .eq(next.discovered_clients.iter().map(|(id, _)| id));
-    *state = next;
-    let search = availability_changed.then(|| {
+    state.set_changed();
+    let search = (state.blocked_source() != previous_blocked).then(|| {
         state.generation += 1;
         search_request_snapshot(page, &state)
     });
     let state = state.clone();
-    if !same_sources && let Some(host) = search_results_host(world, page) {
-        crate::ui::widget::section_tabs::prune_retained_sections(
-            world,
-            host,
-            |key: &Option<String>| {
-                key.as_ref()
-                    .is_none_or(|endpoint| state.discovered_clients.iter().any(|(id, _)| id == endpoint))
-            },
-            host,
-        );
-    }
-    let old_tabs = world
-        .query::<(Entity, &HomeSearchTabs, &ChildOf)>()
+    search_panels::prune(world, page, &state);
+    let bar = world
+        .query::<(Entity, &HomeSearchTabs)>()
         .iter(world)
-        .find(|(_, owner, _)| owner.0 == page)
-        .map(|(entity, _, relation)| (entity, relation.parent()));
-    if let Some((entity, parent)) = old_tabs {
-        let labels = home_search_tab_labels(&state, world.resource::<crate::i18n::I18n>());
-        if !same_sources || !ui_widget::update_tab_labels(world, entity, &labels, state.active_tab) {
-            world.despawn(entity);
-            mount_home_search_tabs(world, parent, page, &labels, state.active_tab);
-        }
+        .find_map(|(entity, owner)| (owner.0 == page).then_some(entity));
+    if let Some(bar) = bar {
+        sync_search_tabs(world, bar, &state);
     }
     if let Some(search) = search {
         if let Some(mut timer) = world.get_mut::<SearchDebounceTimer>(page) {
@@ -1508,6 +1318,8 @@ fn update_search_clients<'a>(world: &mut World, page: Entity, clients: impl Iter
         let mut commands = world.commands();
         queue_search_loading(&mut commands, page);
         queue_search_task(&mut commands, search);
+    } else if let Some(container) = search_panels::current(world, page) {
+        search_results::refresh_empty_hint(world, page, container);
     }
 }
 
@@ -1555,7 +1367,7 @@ fn home_musiclist_change_requires_refresh(kind: &MusiclistChangeKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::router_setup::{PageLink, TestNavigationPlugin, handle_page_link};
+    use crate::router_setup::{PageLink, TestNavigationPlugin};
     use crate::ui::viewport::ViewportPlugin;
     use bevy::asset::AssetPlugin;
     use bevy::ui_widgets::Activate;
@@ -1564,8 +1376,14 @@ mod tests {
     use crate::invoke_sender::InvokeSender;
     use crate::router_setup::test_support::settle_navigation;
     use crate::{
-        i18n::build_i18n, plugin::svg_icon::Icons, ui::view::content_actions::RequestMusiclistImport,
-        ui::widget::music_item_menu::music_item_menu_target, ui::widget::pooled_card_grid::PooledCardData,
+        i18n::build_i18n,
+        plugin::svg_icon::Icons,
+        ui::view::content_actions::RequestMusiclistImport,
+        ui::widget::music_item_menu::music_item_menu_target,
+        ui::widget::pooled_card_grid::{
+            LocalCardItems, PooledCardData,
+            tests::{mount_grid_rows, settle_grid},
+        },
     };
     use lianyin_share::structs::{
         invoke::Ivk,
@@ -1608,12 +1426,7 @@ mod tests {
             })
             .add_observer(|ev: On<RequestMusiclistImport>, mut owners: ResMut<HomeActionOwners>| {
                 owners.import_musiclist = Some(ev.owner);
-            })
-            .add_observer(
-                |ev: On<TapActivate>, links: Query<&PageLink>, mut router: PageNavigator| {
-                    handle_page_link(ev.event_target(), &links, &mut router);
-                },
-            );
+            });
         app.update();
         register_page_fixture(
             &mut app,
@@ -2090,11 +1903,17 @@ mod tests {
         app.update();
         assert_eq!(app.world().get::<Node>(panel).unwrap().width, Val::Px(800.));
         let page = app.world().get::<HomeSearchInput>(input).unwrap().page;
-        assert!(search_results_host(app.world(), page).is_some());
-        let clear = app.world().get::<HomeSearchInput>(input).unwrap().clear;
+        assert!(search_panels::host(app.world(), page).is_some());
+        let clear = app
+            .world_mut()
+            .query::<(Entity, &Name)>()
+            .iter(app.world())
+            .find(|(_, name)| name.as_str() == "search-field-clear")
+            .unwrap()
+            .0;
         app.world_mut().trigger(TapActivate { entity: clear });
         app.update();
-        assert!(search_results_host(app.world(), page).is_none());
+        assert!(search_panels::host(app.world(), page).is_none());
         assert!(app.world().get::<TextInputValue>(input).unwrap().0.is_empty());
         app.world_mut().get_mut::<TextInputValue>(input).unwrap().0 = "jay".into();
         app.update();
@@ -2156,11 +1975,7 @@ mod tests {
         let i18n = app.world().resource::<crate::i18n::I18n>().clone();
         switch_to_search_content(&mut app.world_mut().commands(), page, &state, &i18n);
         app.world_mut().flush();
-        let container = app
-            .world_mut()
-            .query_filtered::<Entity, With<SearchResultContainer>>()
-            .single(app.world())
-            .unwrap();
+        let container = search_panels::show_results(app.world_mut(), page, Some("b".into())).unwrap();
         let result = app
             .world_mut()
             .spawn((ChildOf(container), Text::new("current result")))
@@ -2171,6 +1986,7 @@ mod tests {
             .query_filtered::<Entity, With<HomeSearchTabs>>()
             .single(app.world())
             .unwrap();
+        let provider = ui_widget::tab_button(app.world(), bar, 2).unwrap();
         let mut renamed = crate::ui::ui_event::browse_snapshot(&["a", "b"]);
         renamed.clients_mut()[1].nickname = "Renamed B".into();
         app.world_mut().trigger(renamed);
@@ -2190,6 +2006,7 @@ mod tests {
         let current = app.world().get::<SearchState>(page).unwrap();
         assert_eq!(current.active_tab, 1);
         assert_eq!(search_endpoint_id_from_state(current).as_deref(), Some("b"));
+        assert_eq!(ui_widget::tab_button(app.world(), bar, 1), Some(provider));
         assert!(app.world().get_entity(result).is_ok());
         assert!(app.world().resource::<CapturedHomeSearchTasks>().0.is_empty());
 
@@ -2321,46 +2138,9 @@ mod tests {
         assert_eq!(app.world().resource::<CapturedHomeSearchTasks>().0.len(), 4);
     }
 
-    #[test]
-    fn home_search_ux_loading_replaces_old_interactive_results() {
-        let mut world = World::new();
-        world.insert_resource(crate::i18n::build_i18n("en"));
-        let page = world.spawn_empty().id();
-        let container = world.spawn((ChildOf(page), SearchResultContainer)).id();
-        let old_row = world.spawn((ChildOf(container), HeadlessButton)).id();
-
-        render_search_loading_in_world(&mut world, page);
-
-        assert!(world.get_entity(old_row).is_err());
-        let loading = world
-            .query_filtered::<Entity, With<SearchLoadingContent>>()
-            .single(&world)
-            .expect("visible loading content");
-        render_search_loading_in_world(&mut world, page);
-        assert_eq!(world.get::<Children>(container).unwrap().as_ref(), &[loading]);
-        assert!(world.get::<HeadlessButton>(loading).is_none());
-        assert_eq!(
-            world.get::<Text>(loading).map(|text| text.0.as_str()),
-            Some("Searching…")
-        );
-    }
-
-    #[test]
-    fn home_search_ux_unavailable_card_policy_disables_and_reenables_interaction() {
-        let mut app = App::new();
-        app.add_systems(Update, sync_disabled_search_cards);
-        let remote = app.world_mut().spawn(PooledCardClickPolicy { disabled: true }).id();
-        let local = app.world_mut().spawn(PooledCardClickPolicy { disabled: false }).id();
-
-        app.update();
-
-        assert!(app.world().get::<InteractionDisabled>(remote).is_some());
-        assert!(app.world().get::<InteractionDisabled>(local).is_none());
-        app.world_mut()
-            .entity_mut(remote)
-            .insert(PooledCardClickPolicy { disabled: false });
-        app.update();
-        assert!(app.world().get::<InteractionDisabled>(remote).is_none());
+    fn mount_search_results(world: &mut World, page: Entity) {
+        world.entity_mut(page).insert(SearchBody(page));
+        search_panels::mount(world, page);
     }
 
     #[test]
@@ -2403,7 +2183,7 @@ mod tests {
                 SearchDebounceTimer::default(),
             ))
             .id();
-        let results = app.world_mut().spawn((ChildOf(page), SearchResultContainer)).id();
+        mount_search_results(app.world_mut(), page);
         let mut task = fire_search_task(search_request_snapshot(page, &state));
         let run = task.0.take().expect("remote search task has a body");
         let (ivk_tx, mut ivk_rx) = mpsc::channel(1);
@@ -2434,7 +2214,7 @@ mod tests {
         cq.apply(app.world_mut());
         app.world_mut().flush();
 
-        (results, music_id)
+        (search_panels::current(app.world(), page).unwrap(), music_id)
     }
 
     #[tokio::test]
@@ -2549,7 +2329,7 @@ mod tests {
     #[tokio::test]
     async fn home_search_ux_remote_album_results_open_object_details() {
         let mut app = home_conversion_test_app();
-        app.add_systems(Update, sync_disabled_search_cards);
+        mount_grid_rows(&mut app);
         let mut state = search_state_for_test(SearchMatchMode::Exact, SearchTarget::Album);
         state.generation = 12;
         state.active_tab = 1;
@@ -2557,8 +2337,7 @@ mod tests {
             .discovered_clients
             .push(("endpoint-a".to_string(), "Remote".to_string()));
         let page = app.world_mut().spawn(state.clone()).id();
-        app.world_mut().entity_mut(page).insert(SearchBody(page));
-        app.world_mut().spawn((ChildOf(page), SearchResultsHost));
+        mount_search_results(app.world_mut(), page);
         let mut task = fire_search_task(search_request_snapshot(page, &state));
         let run = task.0.take().expect("remote album task body");
         let (ivk_tx, mut ivk_rx) = mpsc::channel(1);
@@ -2603,7 +2382,7 @@ mod tests {
         cq.apply(app.world_mut());
         app.world_mut().flush();
 
-        app.update();
+        settle_grid(&mut app);
 
         assert_eq!(
             app.world_mut()
@@ -2624,7 +2403,7 @@ mod tests {
         };
         assert_eq!(album_card.artist, "Remote artist · Deluxe edition");
         assert_eq!(album_card.album_artist, "Remote artist");
-        let (_, params) = crate::ui::widget::pooled_card_grid::detail_route_for_card(&card.0);
+        let (_, params) = card.0.route();
         assert_eq!(params.raw("object_id"), Some("remote-object"));
         assert_eq!(params.raw("endpoint_id"), Some("endpoint-a"));
         assert_eq!(params.raw("library_id"), Some("remote-root"));
@@ -2636,17 +2415,10 @@ mod tests {
                 .iter(app.world())
                 .any(|text| text.0 == "Remote artist · Deluxe edition")
         );
-        let remote_cards: Vec<_> = app
-            .world_mut()
-            .query::<(Entity, &PooledCardData, &PooledCardClickPolicy)>()
-            .iter(app.world())
-            .map(|(entity, data, policy)| (entity, policy.disabled, data.0.remote_detail_unavailable()))
-            .collect();
-        assert!(remote_cards.iter().any(|(_, _, unavailable)| *unavailable));
-        assert!(remote_cards.iter().any(|(_, _, unavailable)| !*unavailable));
-        for (entity, disabled, unavailable) in remote_cards {
-            assert_eq!(disabled, unavailable);
-            assert_eq!(app.world().get::<InteractionDisabled>(entity).is_some(), unavailable);
+        let mut cards = app.world_mut().query::<(&PooledCardData, Has<InteractionDisabled>)>();
+        assert_eq!(cards.iter(app.world()).count(), 2);
+        for (card, disabled) in cards.iter(app.world()) {
+            assert_eq!(disabled, card.0.remote_detail_unavailable());
         }
 
         let remote_grid = app
@@ -2685,22 +2457,15 @@ mod tests {
         let mut local_cq = local_invocation.await.expect("task joins").expect("task returns CQ");
         local_cq.apply(app.world_mut());
         app.world_mut().flush();
-        app.update();
-        let local_cards: Vec<_> = app
-            .world_mut()
-            .query::<(Entity, &PooledCardData, &PooledCardClickPolicy)>()
-            .iter(app.world())
-            .filter(|(_, data, _)| data.0.name() == "Local album")
-            .map(|(entity, _, policy)| (entity, policy.disabled))
-            .collect();
-        assert!(!local_cards.is_empty());
+        settle_grid(&mut app);
         assert!(
-            local_cards
-                .iter()
-                .all(|(entity, disabled)| { !*disabled && app.world().get::<InteractionDisabled>(*entity).is_none() })
+            app.world_mut()
+                .query_filtered::<&PooledCardData, Without<InteractionDisabled>>()
+                .iter(app.world())
+                .any(|data| data.0.name() == "Local album")
         );
         // Local results must not replace the data used when the retained remote grid rebinds.
-        show_search_results(app.world_mut(), page, Some("endpoint-a".into())).unwrap();
+        search_panels::show_results(app.world_mut(), page, Some("endpoint-a".into())).unwrap();
         assert_eq!(
             app.world()
                 .get::<LocalCardItems>(remote_grid)
@@ -2715,7 +2480,7 @@ mod tests {
     #[tokio::test]
     async fn home_search_ux_remote_artist_results_open_object_details() {
         let mut app = home_conversion_test_app();
-        app.add_systems(Update, sync_disabled_search_cards);
+        mount_grid_rows(&mut app);
         let mut state = search_state_for_test(SearchMatchMode::Exact, SearchTarget::Artist);
         state.generation = 13;
         state.active_tab = 1;
@@ -2723,7 +2488,7 @@ mod tests {
             .discovered_clients
             .push(("endpoint-a".to_string(), "Remote".to_string()));
         let page = app.world_mut().spawn(state.clone()).id();
-        app.world_mut().spawn((ChildOf(page), SearchResultContainer));
+        mount_search_results(app.world_mut(), page);
         let mut task = fire_search_task(search_request_snapshot(page, &state));
         let run = task.0.take().expect("remote artist task body");
         let (ivk_tx, mut ivk_rx) = mpsc::channel(1);
@@ -2757,7 +2522,7 @@ mod tests {
         cq.apply(app.world_mut());
         app.world_mut().flush();
 
-        app.update();
+        settle_grid(&mut app);
         assert_eq!(
             app.world_mut()
                 .query_filtered::<&Node, With<RemoteSearchDetailNotice>>()
@@ -2772,22 +2537,17 @@ mod tests {
             .iter(app.world())
             .next()
             .unwrap();
-        let (_, params) = crate::ui::widget::pooled_card_grid::detail_route_for_card(&card.0);
+        let (_, params) = card.0.route();
         assert_eq!(params.raw("object_id"), Some("remote-object"));
         assert_eq!(params.raw("endpoint_id"), Some("endpoint-a"));
         assert_eq!(params.raw("library_id"), Some("remote-root"));
         assert_eq!(params.raw("has_file"), Some("false"));
-        let remote_cards: Vec<_> = app
-            .world_mut()
-            .query::<(Entity, &PooledCardData, &PooledCardClickPolicy)>()
-            .iter(app.world())
-            .map(|(entity, _, policy)| (entity, policy.disabled))
-            .collect();
-        assert!(!remote_cards.is_empty());
-        assert!(
-            remote_cards
-                .iter()
-                .all(|(entity, disabled)| { !*disabled && app.world().get::<InteractionDisabled>(*entity).is_none() })
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, (With<PooledCardData>, Without<InteractionDisabled>)>()
+                .iter(app.world())
+                .count(),
+            1
         );
     }
 
@@ -2797,8 +2557,8 @@ mod tests {
         let mut state = search_state_for_test(SearchMatchMode::Fuzzy, SearchTarget::Music);
         state.generation = 7;
         let page = app.world_mut().spawn(state.clone()).id();
-        let container = app.world_mut().spawn((ChildOf(page), SearchResultContainer)).id();
-        render_search_loading_in_world(app.world_mut(), page);
+        mount_search_results(app.world_mut(), page);
+        search_panels::show_pending(app.world_mut(), page);
         let loading = app
             .world_mut()
             .query_filtered::<Entity, With<SearchLoadingContent>>()
@@ -2817,8 +2577,7 @@ mod tests {
         cq.apply(app.world_mut());
         app.world_mut().flush();
 
-        assert!(app.world().get_entity(loading).is_ok());
-        assert!(app.world().get::<Children>(container).is_some());
+        assert!(ui_widget::focus::is_displayed(app.world(), loading));
         assert_eq!(
             app.world_mut()
                 .query_filtered::<Entity, With<SearchRetry>>()
@@ -2844,7 +2603,7 @@ mod tests {
                 SearchDebounceTimer::default(),
             ))
             .id();
-        app.world_mut().spawn((ChildOf(page), SearchResultContainer));
+        mount_search_results(app.world_mut(), page);
         let mut task = fire_search_task(search_request_snapshot(page, &state));
         let run = task.0.take().expect("search task body");
         let (ivk_tx, mut ivk_rx) = mpsc::channel(1);
@@ -2958,7 +2717,8 @@ mod tests {
         let Ivk::SearchMusics(reply, params) = ivk_rx.recv().await.expect("local search query") else {
             panic!("metadata refresh must use the current local search");
         };
-        assert_eq!(params.query.keyword, "jay");
+        let current = app.world_mut().query::<&SearchState>().single(app.world()).unwrap();
+        assert_eq!(params.query.keyword, current.keyword);
         assert_eq!(params.query.offset, 0);
         reply.send(result).expect("search reply");
         pending.await.unwrap().unwrap().apply(app.world_mut());
@@ -2988,7 +2748,7 @@ mod tests {
                 ))
                 .id();
             world.spawn((ChildOf(page), Name::new("retained-search-toolbar")));
-            world.spawn((ChildOf(page), SearchResultContainer));
+            mount_search_results(world, page);
             page
         });
         push_page_fixture(app.world_mut(), R_HOME, PageArgs::default());
@@ -3017,15 +2777,15 @@ mod tests {
         apply_home_music_reply(&mut app, tasks.pop().unwrap(), Ok(PaginatedMusics::default())).await;
         let list = app
             .world_mut()
-            .query::<(Entity, &Name)>()
-            .iter(app.world())
-            .find_map(|(entity, name)| (name.as_str() == "search_list").then_some(entity))
-            .unwrap();
-        let results = app
-            .world_mut()
-            .query_filtered::<Entity, With<SearchResultContainer>>()
+            .query_filtered::<Entity, With<ui_widget::PooledList>>()
             .single(app.world())
             .unwrap();
+        let count = app
+            .world_mut()
+            .query_filtered::<Entity, With<crate::ui::catalog_refresh::CatalogCountText>>()
+            .single(app.world())
+            .unwrap();
+        let results = search_panels::current(app.world(), page).unwrap();
         let toolbar = app
             .world_mut()
             .query::<(Entity, &Name)>()
@@ -3050,6 +2810,10 @@ mod tests {
         assert!(app.world().get_entity(list).is_ok());
         assert!(app.world().get_entity(toolbar).is_ok());
         assert_eq!(app.world().get::<ui_widget::PooledList>(list).unwrap().total_count, 1);
+        assert_eq!(
+            app.world().get::<Text>(count).unwrap().0,
+            crate::ui::view::music::track_count(app.world().resource::<crate::i18n::I18n>(), 1)
+        );
         assert_eq!(
             app.world().get::<CompletedSearch>(results).unwrap().tracks,
             vec![(&track).into()]
@@ -3092,6 +2856,44 @@ mod tests {
         assert_eq!(app.world().get::<ui_widget::PooledList>(list).unwrap().total_count, 0);
         assert!(app.world().get::<CompletedSearch>(results).unwrap().tracks.is_empty());
         assert!(app.world().get_entity(toolbar).is_ok());
+
+        // A new query temporarily isolates the old controls. Reuse the same
+        // viewport, but never inherit the previous query's scroll position.
+        app.world_mut()
+            .entity_mut(list)
+            .insert(ScrollPosition(Vec2::new(0., 180.)));
+        let mut state = app.world_mut().get_mut::<SearchState>(page).unwrap();
+        state.keyword = "new".into();
+        state.generation += 1;
+        let next = search_request_snapshot(page, &state);
+        search_panels::show_pending(app.world_mut(), page);
+        let loading = app
+            .world_mut()
+            .query_filtered::<Entity, With<SearchLoadingContent>>()
+            .single(app.world())
+            .unwrap();
+        search_panels::show_pending(app.world_mut(), page);
+        assert!(ui_widget::focus::is_displayed(app.world(), loading));
+        assert!(search_panels::current(app.world(), page).is_none());
+        let task = fire_search_task(next);
+        apply_home_music_reply(
+            &mut app,
+            task,
+            Ok(PaginatedMusics {
+                items: vec![track.clone()],
+                total: 1,
+                ..default()
+            }),
+        )
+        .await;
+        assert!(ui_widget::focus::is_displayed(app.world(), list));
+        assert!(!ui_widget::focus::is_displayed(app.world(), loading));
+        assert_eq!(app.world().get::<ScrollPosition>(list).unwrap().0, Vec2::ZERO);
+        assert_eq!(
+            app.world().get::<CompletedSearch>(results).unwrap().query.keyword,
+            "new"
+        );
+
         let mut state = app.world_mut().get_mut::<SearchState>(page).unwrap();
         state.discovered_clients.push(("remote".into(), "Remote".into()));
         state.active_tab = 1;

@@ -1,19 +1,15 @@
-use crate::router_setup::*;
+use crate::ui::view::library::feedback::{LibraryLink, library_result, open_local_library};
 use bevy::{
     ecs::world::CommandQueue,
     prelude::*,
     ui::InteractionDisabled,
     ui_widgets::{RequestClose, observe},
 };
-use lianyin_share::structs::invoke::{FavoriteRemoteLibraryInvoke, GetLibraryInvoke, InvokeSenderTrait};
+use lianyin_share::structs::invoke::{FavoriteRemoteLibraryInvoke, InvokeSenderTrait};
 use ui_widget::TapActivate;
 use ui_widget::design_system::{self as ds, ButtonKind};
 
-use crate::{
-    i18n::I18n,
-    plugin::AsyncTask,
-    router_setup::{R_LIBRARY_DETAIL, ResLibraryDetailContext},
-};
+use crate::{i18n::I18n, plugin::AsyncTask};
 
 #[derive(Component, Clone)]
 pub(crate) struct AcquireCatalogLibrary {
@@ -180,7 +176,7 @@ pub(super) fn on_acquire(
         return;
     }
     if let Some(id) = control.existing.clone() {
-        commands.trigger(open_created_library(id));
+        commands.trigger(open_local_library(id));
         commands.trigger(RequestClose { source: event.entity });
         return;
     }
@@ -212,7 +208,17 @@ pub(super) fn on_acquire(
                     if !update_deferred {
                         super::present_initial_update(world, created.initial_update);
                     }
-                    subscription_toast(world, created.library_id.clone(), update_deferred);
+                    library_result(
+                        world,
+                        created.library_id.clone(),
+                        if update_deferred {
+                            "catalog-update-subscribed-deferred"
+                        } else {
+                            "catalog-update-subscribed"
+                        },
+                        LibraryLink::OpenLocal,
+                        ui_widget::controls::toast::ToastLevel::Info,
+                    );
                     if control_matches(world, entity, &request) {
                         super::library_dialog::subscription_saved(world, entity, created.library_id);
                     }
@@ -233,83 +239,6 @@ fn control_matches(world: &World, entity: Entity, request: &AcquireCatalogLibrar
         .is_some_and(|control| control.endpoint_id == request.endpoint_id && control.remote_id == request.remote_id)
 }
 
-fn open_created_library(library_id: String) -> AsyncTask {
-    AsyncTask::spawn(async move |ivk| {
-        let library = ivk
-            .get_library(GetLibraryInvoke {
-                ids: Some(vec![library_id]),
-                ..Default::default()
-            })
-            .await
-            .and_then(|libraries| {
-                libraries
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("created catalog scope disappeared"))
-            });
-        let mut cq = CommandQueue::default();
-        cq.push(move |world: &mut World| match library {
-            Ok(library) => {
-                let Some(mut context) = world.get_resource_mut::<ResLibraryDetailContext>() else {
-                    return;
-                };
-                let params = library_detail_args(&library.meta, None);
-                context.meta = Some(library.meta);
-                context.endpoint_id = None;
-                with_page_navigation(world, |router| {
-                    if let Err(error) = router.push(page_location(R_LIBRARY_DETAIL, params)) {
-                        tracing::warn!(error = ?error, "created catalog library could not be opened");
-                    }
-                });
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "catalog library created but navigation read failed");
-                super::warn_ui(world);
-            }
-        });
-        Ok(cq)
-    })
-}
-
-fn subscription_toast(world: &mut World, library_id: String, update_deferred: bool) {
-    use ui_widget::controls::toast::{ToastContainer, ToastLevel, toast_item_bundle};
-    let Ok(container) = world.query_filtered::<Entity, With<ToastContainer>>().single(world) else {
-        return;
-    };
-    let i18n = world.resource::<I18n>();
-    let message = i18n.t(if update_deferred {
-        "catalog-update-subscribed-deferred"
-    } else {
-        "catalog-update-subscribed"
-    });
-    let label = i18n.t("catalog-update-open-local");
-    let notification = world
-        .spawn((
-            toast_item_bundle(&message, &ToastLevel::Info, 10000),
-            crate::ui::layout::OrdinarySkinScope,
-            ChildOf(container),
-        ))
-        .id();
-    world.entity_mut(notification).with_children(|parent| {
-        parent.spawn((
-            ui_widget::design_system::labelled_button(
-                (label).into(),
-                ui_widget::design_system::ButtonKind::Secondary,
-                None,
-            ),
-            observe(move |_: On<TapActivate>, mut commands: Commands| {
-                commands.trigger(open_created_library(library_id.clone()));
-                commands
-                    .entity(notification)
-                    .insert((Visibility::Hidden, InteractionDisabled));
-                commands.trigger(crate::plugin::DeferredTask::next(move |commands| {
-                    commands.entity(notification).try_despawn();
-                }));
-            }),
-        ));
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::{
@@ -317,6 +246,7 @@ mod tests {
         tests::{Tasks, app, view},
     };
     use super::*;
+    use crate::router_setup::*;
     use lianyin_share::structs::{
         catalog_metadata::CatalogUpdateTarget,
         sharing::{ContentSource, SharedContentMode},
@@ -450,7 +380,7 @@ mod tests {
             },
             ..default()
         };
-        let mut task = open_created_library(created.meta.id.clone());
+        let mut task = open_local_library(created.meta.id.clone());
         let (ivk_tx, mut rx) = tokio::sync::mpsc::channel(1);
         let run = task.0.take().unwrap()(crate::invoke_sender::InvokeSender { ivk_tx });
         let respond = async {
@@ -639,7 +569,8 @@ mod tests {
     #[tokio::test]
     async fn catalog_update_root_existing_opens_local_and_pooled_child_uses_current_binding() {
         use crate::ui::widget::pooled_card_grid::{
-            CardDimensions, CardItem, LibraryFolderCardItem, PooledCardData, RemoteCoverContext, create_pooled_card,
+            CardItem, LibraryFolderCardItem, PooledCardGrid, RemoteCoverContext, replace_card_items,
+            tests::{mount_grid_rows, settle_grid},
         };
         use lianyin_share::structs::library::Library;
         for pooled in [false, true] {
@@ -665,22 +596,28 @@ mod tests {
                     children_count: 0,
                     remote_context: None,
                 };
-                let card = app
+                mount_grid_rows(&mut app);
+                let owner = app
                     .world_mut()
-                    .spawn(create_pooled_card(
-                        0,
-                        &CardItem::LibraryFolder(placeholder.clone()),
-                        1,
-                        &CardDimensions {
-                            width: 300.0,
-                            height: 64.0,
-                            gap: 10.0,
-                            row_gap: 10.0,
+                    .spawn((
+                        Node::default(),
+                        ScrollPosition::default(),
+                        ComputedNode {
+                            size: Vec2::new(550., 480.),
+                            inverse_scale_factor: 1.,
+                            ..default()
                         },
-                        &icons,
-                        &i18n,
                     ))
                     .id();
+                let grid = app
+                    .world_mut()
+                    .spawn((
+                        ChildOf(owner),
+                        Node::default(),
+                        PooledCardGrid::folders(vec![CardItem::LibraryFolder(placeholder.clone())], owner),
+                    ))
+                    .id();
+                settle_grid(&mut app);
                 let current = LibraryFolderCardItem {
                     library_id: remote_id.into(),
                     name: "Current child".into(),
@@ -690,9 +627,8 @@ mod tests {
                     }),
                     ..placeholder
                 };
-                app.world_mut()
-                    .entity_mut(card)
-                    .insert(PooledCardData(CardItem::LibraryFolder(current)));
+                replace_card_items(app.world_mut(), grid, vec![CardItem::LibraryFolder(current)]);
+                settle_grid(&mut app);
             } else {
                 app.world_mut()
                     .spawn(crate::ui::view::library::tab_handlers::remote_library_card(

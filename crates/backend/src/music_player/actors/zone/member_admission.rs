@@ -3,19 +3,17 @@
 use super::precise_admission::{PreciseAdmissionOutputs, PreciseOutputContext, PreciseOutputTermination};
 use super::*;
 use crate::music_player::sync::lifecycle_clock::PreciseLifecycleInstant;
-use crate::music_player::sync::queue_depth::PRECISE_PREPARE_BUDGET_MS;
+use crate::music_player::types::PreciseExecutionMapping;
 use crate::music_player::zone_audio_hub::PreciseSourceTerminalScope;
-use lianyin_share::structs::request::ExecutionLivenessAck;
+use lianyin_share::structs::{player_state::OutputFeedback, request::ExecutionLivenessAck};
 use statig::prelude::*;
 use std::sync::atomic::Ordering;
 
-type MemberAcknowledgements = Vec<(DeviceId, ExecutionLivenessAck, PreciseLifecycleInstant)>;
+mod device_delay;
 
 /// Private owner-issued permission. It contains no replacement grant or proof.
 struct PreciseMemberAdmissionPermit {
     id: uuid::Uuid,
-    zone_id: ZoneId,
-    lifetime: crate::music_player::types::ZoneLifetimeId,
     device_id: DeviceId,
     actor: ActorRef<LocalDeviceMessage>,
     identity: RuntimeBindingIdentity,
@@ -23,7 +21,7 @@ struct PreciseMemberAdmissionPermit {
     old_scope: Option<ExecutionLivenessScope>,
     track_id: uuid::Uuid,
     queue_candidate: Option<super::queue_deletion::QueueCandidateIdentity>,
-    mapping: crate::music_player::types::PreciseExecutionMapping,
+    mapping: PreciseExecutionMapping,
     context: PreciseOutputContext,
 }
 
@@ -37,43 +35,28 @@ enum Event {
     Returned,
 }
 #[derive(Default)]
-struct Effects {
-    attach: bool,
-    schedule: bool,
-    commit: bool,
-}
-#[derive(Default)]
 struct Admission;
 
 #[state_machine(initial = "State::reserving()")]
 impl Admission {
     #[state(superstate = "active")]
-    fn reserving(event: &Event, context: &mut Effects) -> Outcome<State> {
+    fn reserving(event: &Event) -> Outcome<State> {
         match event {
-            Event::Reserved => {
-                context.attach = true;
-                Transition(State::preparing())
-            }
+            Event::Reserved => Transition(State::preparing()),
             _ => Super,
         }
     }
     #[state(superstate = "active")]
-    fn preparing(event: &Event, context: &mut Effects) -> Outcome<State> {
+    fn preparing(event: &Event) -> Outcome<State> {
         match event {
-            Event::Attached => {
-                context.schedule = true;
-                Transition(State::scheduling())
-            }
+            Event::Attached => Transition(State::scheduling()),
             _ => Super,
         }
     }
     #[state(superstate = "active")]
-    fn scheduling(event: &Event, context: &mut Effects) -> Outcome<State> {
+    fn scheduling(event: &Event) -> Outcome<State> {
         match event {
-            Event::Scheduled => {
-                context.commit = true;
-                Transition(State::finished())
-            }
+            Event::Scheduled => Transition(State::finished()),
             _ => Super,
         }
     }
@@ -102,37 +85,29 @@ pub(super) struct PreciseMemberAdmission {
     permit: PreciseMemberAdmissionPermit,
     machine: StateMachine<Admission>,
     result: tokio::sync::oneshot::Receiver<MemberResult>,
-    bindings: Vec<PreciseOutputBinding>,
+    binding: PreciseOutputBinding,
     terminated: Vec<PreciseOutputTermination>,
     binding_recovered: bool,
-    pub(super) previous_preparation: Option<PreciseAdmissionOutputs>,
-    worker: Option<tokio::task::JoinHandle<()>>,
+    previous_preparation: Option<PreciseAdmissionOutputs>,
+    worker: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for PreciseMemberAdmission {
     fn drop(&mut self) {
         self.permit.context.cancelled.cancel();
-        if let Some(worker) = &self.worker {
-            worker.abort();
-        }
+        self.worker.abort();
     }
 }
 
 enum Progress {
     Reserved,
     Attached,
-    Scheduled(MemberAcknowledgements),
+    Scheduled(ExecutionLivenessAck, PreciseLifecycleInstant),
 }
 struct MemberResult {
     outputs: Option<PreciseAdmissionOutputs>,
     progress: Result<Progress, PreciseCommitError>,
 }
-enum Effect {
-    Reserve,
-    Attach,
-    Schedule,
-}
-
 // Installed before spawn. Aborting an effect drops its borrow, then returns
 // these same outputs; the original cleanup ledger receives them at the owner.
 struct MemberReturn {
@@ -151,81 +126,70 @@ impl Drop for MemberReturn {
 }
 
 impl PreciseMemberAdmission {
-    fn send(&mut self, event: Event) -> Effects {
-        let mut effects = Effects::default();
-        self.machine.handle_with_context(&event, &mut effects);
-        effects
-    }
     fn cancel(&mut self) {
         self.permit.context.cancelled.cancel();
-        self.send(Event::Cancel);
-        if let Some(worker) = &self.worker {
-            worker.abort();
-        }
+        self.machine.handle(&Event::Cancel);
+        self.worker.abort();
     }
-    fn spawn(&mut self, outputs: Option<PreciseAdmissionOutputs>, effect: Effect) {
-        if let Some(outputs) = &outputs {
-            self.bindings = outputs.bindings().collect();
-        }
+
+    /// Re-evaluate only after the old worker and its reservation have returned.
+    pub(super) fn supersede(&mut self, reassess: &mut HashSet<DeviceId>) {
+        self.cancel();
+        reassess.insert(self.permit.device_id.clone());
+    }
+}
+
+impl MemberReturn {
+    /// Construct the return path before spawning. Even an unpolled worker
+    /// returns the original reservation if the Zone cancels it.
+    fn spawn(
+        permit: &PreciseMemberAdmissionPermit,
+        stage: &State,
+        outputs: Option<PreciseAdmissionOutputs>,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::oneshot::Receiver<MemberResult>,
+    ) {
         let (sender, result) = tokio::sync::oneshot::channel();
-        self.result = result;
-        let context = self.permit.context.clone();
-        let scope = self.permit.scope;
-        let mapping = self.permit.mapping.clone();
-        let mut returned = MemberReturn {
+        let ticket = Self {
             value: Some(MemberResult {
                 outputs,
                 progress: Err(PreciseCommitError::StaleExecution),
             }),
             sender: Some(sender),
-            zone: context.zone.clone(),
-            id: self.permit.id,
+            zone: permit.context.zone.clone(),
+            id: permit.id,
         };
-        self.worker = Some(tokio::spawn(async move {
-            let value = returned.value.as_mut().expect("effect owns its return value");
-            value.progress = match effect {
-                Effect::Reserve => match context.reserve().await.outputs {
-                    Ok(outputs) => {
-                        value.outputs = Some(outputs);
-                        Ok(Progress::Reserved)
-                    }
-                    Err(error) => Err(error),
-                },
-                Effect::Attach => {
-                    let outputs = value.outputs.as_mut().expect("reserved member resources");
-                    async {
-                        outputs.attach(false).await?;
-                        outputs
-                            .revalidate_targets(crate::music_player::types::PreciseCommitStage::ScheduleCommit)
-                            .await?;
-                        outputs
-                            .revalidate_reservations(crate::music_player::types::PreciseCommitStage::ScheduleCommit)
-                            .await?;
-                        Ok(Progress::Attached)
-                    }
-                    .await
-                }
-                Effect::Schedule => {
-                    let outputs = value.outputs.as_ref().expect("attached member resources");
-                    async {
-                        // Owner revalidated after Attach, before dispatching this
-                        // effect. The resource effect checks cancellation before sending.
-                        let acknowledgements = outputs
-                            .confirm_schedule(
-                                scope.execution_id,
-                                scope.authority_revision,
-                                &mapping,
-                                true,
-                                None,
-                                || outputs.context.remaining().map(drop),
-                            )
-                            .await?;
-                        Ok(Progress::Scheduled(acknowledgements))
-                    }
-                    .await
-                }
-            };
-        }));
+        let worker = match stage {
+            State::Reserving {} => tokio::spawn(ticket.reserve(permit.context.clone())),
+            State::Preparing {} => tokio::spawn(ticket.attach()),
+            State::Scheduling {} => tokio::spawn(ticket.schedule(permit.scope, permit.mapping.clone())),
+            State::Cancelling {} | State::Finished {} => unreachable!("no work after member admission ends"),
+        };
+        (worker, result)
+    }
+
+    async fn reserve(mut self, context: PreciseOutputContext) {
+        let value = self.value.as_mut().expect("worker owns its result");
+        value.progress = context.reserve().await.outputs.map(|outputs| {
+            value.outputs = Some(outputs);
+            Progress::Reserved
+        });
+    }
+
+    async fn attach(mut self) {
+        let value = self.value.as_mut().expect("worker owns its result");
+        let outputs = value.outputs.as_mut().expect("reserved member resources");
+        value.progress = outputs.prepare_member().await.map(|()| Progress::Attached);
+    }
+
+    async fn schedule(mut self, scope: ExecutionLivenessScope, mapping: PreciseExecutionMapping) {
+        let value = self.value.as_mut().expect("worker owns its result");
+        let outputs = value.outputs.as_ref().expect("attached member resources");
+        value.progress = outputs
+            .schedule_member(scope, &mapping)
+            .await
+            .map(|(ack, at)| Progress::Scheduled(ack, at));
     }
 }
 
@@ -247,7 +211,7 @@ impl Zone {
         if state.precise_playback_admission.is_some() {
             return Ok(());
         }
-        let grant = state.zone_audio_hub.file_recovery_grant(&state.zone_id)?;
+        let grant = state.zone_audio_hub.recovery_grant(&state.zone_id)?;
         if state.source_preparation.file.is_none() {
             return Err(PreciseCommitError::MissingProducer);
         }
@@ -273,7 +237,7 @@ impl Zone {
         }
         match error {
             PreciseCommitError::SourceFailure(source) if !PreciseParticipantFailure::Source(*source).recoverable() => {
-                state.zone_audio_hub.cancel_recovery_window(deadline.execution_id);
+                state.zone_audio_hub.cancel_source_continuation();
                 Self::record_source_failure(state, None, *source);
                 state.playback_intent = PlaybackState::Paused;
                 state.playback_state = PlaybackState::Paused;
@@ -356,16 +320,42 @@ impl Zone {
             && hub.unfenced_participant_count() > 0
     }
 
-    fn member_permit_current(state: &ZoneState, permit: &PreciseMemberAdmissionPermit) -> bool {
-        permit.context.remaining().is_ok() && Self::member_binding_current(state, permit)
+    pub(super) fn member_admission_feedback(state: &ZoneState, id: &DeviceId) -> Option<OutputFeedback> {
+        // Presentation observes the running operation. Revalidating its queue
+        // candidate here would read the database on every snapshot.
+        let permit = &state.precise_member_admissions.get(id)?.permit;
+        if permit.context.cancelled.is_cancelled()
+            || state.zone_audio_hub.committed_execution()?.execution_id != permit.scope.execution_id
+        {
+            return None;
+        }
+        Some(if permit.old_scope.is_some() {
+            OutputFeedback::Recovering
+        } else {
+            OutputFeedback::Preparing
+        })
+    }
+
+    // Saving a device delay and delivering SetDeviceDelay to the Zone are
+    // separate operations. A worker can return between the two.
+    fn member_settings_current(
+        state: &ZoneState,
+        permit: &PreciseMemberAdmissionPermit,
+    ) -> Result<bool, PreciseCommitError> {
+        Ok(permit
+            .context
+            .settings
+            .current_for(state, std::slice::from_ref(&permit.device_id))
+            && (permit.device_id.starts_with("remote:")
+                || permit.context.delays.get(&permit.device_id)
+                    == Some(&Self::carried_device_delay(&permit.device_id)?)))
     }
 
     fn member_binding_current(state: &ZoneState, permit: &PreciseMemberAdmissionPermit) -> bool {
         !permit.context.cancelled.is_cancelled()
-            && state.output_latency_limit() == permit.context.latency_limit
             && Self::precise_member_execution_available(state)
-            && state.zone_id == permit.zone_id
-            && state.zone_lifetime_id == permit.lifetime
+            && state.zone_id == permit.context.zone_id
+            && state.zone_lifetime_id == permit.context.lifetime
             && state.device_ids.contains(&permit.device_id)
             && Self::current_producer_id(state) == Some(permit.track_id)
             && Self::producer_queue_candidate(state) == permit.queue_candidate
@@ -385,9 +375,6 @@ impl Zone {
             })
             && !state.precise_outputs.contains_key(&permit.device_id)
             && Self::precise_cleanup_conflicts(state, std::slice::from_ref(&permit.device_id)).is_empty()
-            && (permit.device_id.starts_with("remote:")
-                || Self::carried_device_delay(&permit.device_id).ok().as_ref()
-                    == permit.context.delays.get(&permit.device_id))
             && Self::carried_target_queue_depth_ms(state, "") == permit.context.queue_depth_ms
             && state
                 .zone_audio_hub
@@ -397,12 +384,83 @@ impl Zone {
                 == permit.old_scope
     }
 
-    /// Call only after the existing membership/binding owner installs its facts.
-    /// True starts one candidate; false means that exact binding is already owned.
+    /// True starts one candidate; false means the exact binding is already owned.
     pub(super) fn start_precise_member_admission(
         state: &mut ZoneState,
         device_id: DeviceId,
     ) -> Result<bool, PreciseCommitError> {
+        Self::begin_precise_member_admission(state, device_id, None)
+    }
+
+    /// Take ownership before validating. A rejected handoff must still clear
+    /// the original reservation, even when the binding is already occupied.
+    pub(super) fn begin_precise_member_admission(
+        state: &mut ZoneState,
+        device_id: DeviceId,
+        mut deferred: Option<PreciseAdmissionOutputs>,
+    ) -> Result<bool, PreciseCommitError> {
+        let mut reserved = deferred.take_if(PreciseAdmissionOutputs::resume_file_opening);
+        let permit = match Self::member_admission_permit(state, device_id.clone(), reserved.as_ref()) {
+            Ok(Some(permit)) => permit,
+            not_started => {
+                if let Some(outputs) = reserved.or(deferred) {
+                    Self::retain_precise_admission_cleanup(state, outputs);
+                }
+                return not_started.map(|_| false);
+            }
+        };
+        let mut machine = Admission.state_machine();
+        let binding = if let Some(outputs) = &reserved {
+            machine.handle(&Event::Reserved);
+            outputs.bindings().next().expect("validated single member")
+        } else {
+            let scope = permit.scope;
+            let execution = StreamExecutionTuple::new(scope.stream_id, scope.generation, scope.participant_epoch);
+            PreciseOutputBinding {
+                device_delay: permit.context.delays.get(&device_id).copied(),
+                device_format: None,
+                observation: None,
+                facts: None,
+                defers_start: false,
+                actor: permit.actor.clone(),
+                execution,
+                scope: Self::precise_output_scope_for(
+                    &permit.context.zone_id,
+                    permit.context.lifetime,
+                    &device_id,
+                    &permit.identity,
+                    execution,
+                ),
+            }
+        };
+        if !binding.scope.is_local() {
+            state.zone_audio_hub.consume_remote_session_reuse(&device_id);
+        }
+        // A resumed read still belongs to the original Attach. A new attempt
+        // has already consumed the notification which authorized it.
+        let binding_recovered = reserved
+            .as_mut()
+            .is_some_and(PreciseAdmissionOutputs::take_binding_recovery);
+        let (worker, result) = MemberReturn::spawn(&permit, machine.state(), reserved);
+        let pending = PreciseMemberAdmission {
+            permit,
+            machine,
+            result,
+            binding,
+            terminated: Vec::new(),
+            binding_recovered,
+            previous_preparation: deferred,
+            worker,
+        };
+        state.precise_member_admissions.insert(device_id, pending);
+        Ok(true)
+    }
+
+    fn member_admission_permit(
+        state: &mut ZoneState,
+        device_id: DeviceId,
+        reserved: Option<&PreciseAdmissionOutputs>,
+    ) -> Result<Option<PreciseMemberAdmissionPermit>, PreciseCommitError> {
         let actor = state
             .active_devices
             .get(&device_id)
@@ -418,10 +476,9 @@ impl Zone {
                 && pending.permit.identity == identity
                 && !pending.permit.context.cancelled.is_cancelled()
             {
-                return Ok(false);
+                return Ok(None);
             }
-            pending.cancel();
-            state.precise_cleanup_reassessment.insert(device_id.clone());
+            pending.supersede(&mut state.precise_cleanup_reassessment);
             // The original value must return before another candidate occupies
             // this DeviceId. A subsequent explicit/new-fact assessment can retry.
             return Err(PreciseCommitError::StaleExecution);
@@ -446,7 +503,7 @@ impl Zone {
                             && fact.scope.generation == binding.execution.generation
                     })
             {
-                return Ok(false);
+                return Ok(None);
             }
             return Err(PreciseCommitError::StaleExecution);
         }
@@ -461,8 +518,14 @@ impl Zone {
             .proven_fenced_participants()
             .get(&device_id)
             .map(|proof| proof.scope);
-        let minimum_epoch = state.participant_epochs.get(&device_id).copied().unwrap_or(0);
-        let epoch = state.zone_audio_hub.allocate_member_admission_epoch(minimum_epoch)?;
+        let epoch = if let Some(outputs) = reserved {
+            outputs
+                .member_epoch(&device_id, actor.get_id(), &identity)
+                .ok_or(PreciseCommitError::StaleExecution)?
+        } else {
+            let minimum_epoch = state.participant_epochs.get(&device_id).copied().unwrap_or(0);
+            state.zone_audio_hub.allocate_member_admission_epoch(minimum_epoch)?
+        };
         let execution = state.zone_audio_hub.committed_execution().expect("available execution");
         let scope = ExecutionLivenessScope {
             execution_id: execution.execution_id,
@@ -472,42 +535,19 @@ impl Zone {
             participant_epoch: epoch,
         };
         let mapping = execution.mapping.clone();
-        let context = PreciseOutputContext {
-            zone_id: state.zone_id.clone(),
-            latency_limit: state.output_latency_limit(),
-            lifetime: state.zone_lifetime_id,
-            initial_gains: HashMap::new(),
-            seek_outputs: Default::default(),
-            timeline: state
-                .zone_audio_hub
-                .current_timeline()
-                .cloned()
-                .ok_or(PreciseCommitError::MissingProducer)?,
-            supply: super::precise_admission::BackgroundSupply::at_current_position(state, &mapping)?,
-            manager: state
-                .device_manager
-                .clone()
-                .ok_or(PreciseCommitError::NoReadyParticipants)?,
-            zone: state.myself.clone(),
-            target_ids: vec![device_id.clone()],
-            epochs: [(device_id.clone(), epoch)].into_iter().collect(),
-            delays: if device_id.starts_with("remote:") {
-                HashMap::new()
-            } else {
-                [(device_id.clone(), Self::carried_device_delay(&device_id)?)]
-                    .into_iter()
-                    .collect()
-            },
-            queue_depth_ms: Self::carried_target_queue_depth_ms(state, ""),
-            deadline_ms: Self::monotonic_ms().saturating_add(PRECISE_PREPARE_BUDGET_MS),
-            clock: state.zone_audio_hub.lifecycle_clock(),
-            cancelled: CancellationToken::new(),
+        let context = if let Some(outputs) = reserved {
+            if outputs.context.timeline.stream_id != scope.stream_id
+                || outputs.context.timeline.generation != scope.generation
+            {
+                return Err(PreciseCommitError::StaleExecution);
+            }
+            outputs.context.clone()
+        } else {
+            PreciseOutputContext::for_member(state, &device_id, scope, &mapping, None)?
         };
         let permit = PreciseMemberAdmissionPermit {
             id: uuid::Uuid::now_v7(),
-            zone_id: state.zone_id.clone(),
-            lifetime: state.zone_lifetime_id,
-            device_id: device_id.clone(),
+            device_id,
             actor,
             identity,
             scope,
@@ -517,42 +557,13 @@ impl Zone {
             mapping,
             context,
         };
-        if !Self::member_permit_current(state, &permit) {
+        if permit.context.remaining().is_err()
+            || !Self::member_binding_current(state, &permit)
+            || !Self::member_settings_current(state, &permit)?
+        {
             return Err(PreciseCommitError::StaleExecution);
         }
-        let execution = StreamExecutionTuple::new(scope.stream_id, scope.generation, scope.participant_epoch);
-        let binding = PreciseOutputBinding {
-            device_format: None,
-            observation: None,
-            facts: None,
-            defers_start: false,
-            actor: permit.actor.clone(),
-            execution,
-            scope: Self::precise_output_scope_for(
-                &permit.zone_id,
-                permit.lifetime,
-                &device_id,
-                &permit.identity,
-                execution,
-            ),
-        };
-        let (_, result) = tokio::sync::oneshot::channel();
-        if !binding.scope.is_local() {
-            state.zone_audio_hub.consume_remote_session_reuse(&device_id);
-        }
-        let mut pending = PreciseMemberAdmission {
-            permit,
-            machine: Admission.state_machine(),
-            result,
-            bindings: vec![binding],
-            terminated: Vec::new(),
-            binding_recovered: false,
-            previous_preparation: None,
-            worker: None,
-        };
-        pending.spawn(None, Effect::Reserve);
-        state.precise_member_admissions.insert(device_id, pending);
-        Ok(true)
+        Ok(Some(permit))
     }
 
     pub(super) fn member_recovery_is_current(
@@ -624,8 +635,8 @@ impl Zone {
     /// a single deferred fact is replayed only after its exact cleanup settles.
     pub(super) fn reconcile_precise_member_admissions(
         state: &mut ZoneState,
-        device_ids: &[DeviceId],
-        changed_bindings: &HashSet<DeviceId>,
+        previous: &HashMap<DeviceId, u64>,
+        reassessed: impl IntoIterator<Item = DeviceId>,
     ) {
         // Terminal source truth is not a request to recover the old track.
         // Existing outputs keep their drain/failure owners; configuration and
@@ -646,7 +657,21 @@ impl Zone {
         {
             return;
         }
-        for device_id in device_ids {
+        // The fingerprint covers every eligible device, including a newly
+        // available one. Only a targeted recovery or explicit new relation
+        // may reopen an unchanged binding after cleanup.
+        let current = &state.participant_binding_fingerprints;
+        let mut targets: Vec<_> = previous
+            .keys()
+            .chain(current.keys())
+            .filter(|id| previous.get(*id) != current.get(*id))
+            .cloned()
+            .chain(reassessed)
+            .collect();
+        targets.sort();
+        targets.dedup();
+        Self::remember_precise_cleanup_reassessment(state, &targets);
+        for device_id in &targets {
             if !state.device_ids.contains(device_id) {
                 continue;
             }
@@ -664,12 +689,11 @@ impl Zone {
                 if same {
                     continue;
                 }
-                pending.cancel();
-                state.precise_cleanup_reassessment.insert(device_id.clone());
+                pending.supersede(&mut state.precise_cleanup_reassessment);
                 continue;
             }
             if let Some(binding) = state.precise_outputs.get(device_id) {
-                let changed = changed_bindings.contains(device_id)
+                let changed = previous.get(device_id) != state.participant_binding_fingerprints.get(device_id)
                     || state
                         .active_devices
                         .get(device_id)
@@ -738,21 +762,47 @@ impl Zone {
         state
             .precise_member_admissions
             .values()
-            .flat_map(|pending| pending.bindings.iter().cloned())
+            .map(|pending| pending.binding.clone())
             .collect()
     }
     pub(super) fn record_precise_member_termination(state: &mut ZoneState, fact: &PreciseOutputTermination) {
         for pending in state.precise_member_admissions.values_mut() {
-            if pending.bindings.iter().any(|binding| {
-                binding.actor.get_id() == fact.actor_id
-                    && fact.scope.as_ref().is_none_or(|scope| scope == &binding.scope)
-            }) {
+            if fact.matches(pending.binding.actor.get_id(), &pending.binding.scope) {
                 if !pending.terminated.contains(fact) {
                     pending.terminated.push(fact.clone());
                 }
                 pending.cancel();
             }
         }
+    }
+
+    /// The hub has committed the member's lease. Transfer this one prepared
+    /// binding to the running execution before allowing the renderer to start.
+    fn publish_member_output(
+        state: &mut ZoneState,
+        mut outputs: PreciseAdmissionOutputs,
+        scope: ExecutionLivenessScope,
+        track_id: uuid::Uuid,
+        mapping: &PreciseExecutionMapping,
+    ) {
+        let target = outputs.targets.first().expect("scheduled member");
+        let id = &target.id;
+        let mut binding = outputs.bindings().next().expect("scheduled member binding");
+        outputs.context.supply.record_binding(
+            &mut binding,
+            scope.execution_id,
+            track_id,
+            &outputs.context.timeline.transport_metadata,
+            mapping,
+        );
+        if !target.receipt.defers_start() && outputs.context.initial_gains.get(id) != Some(&state.output_gain(id)) {
+            Self::send_output_gain(state, id, &binding);
+        }
+        state.participant_epochs.insert(id.clone(), scope.participant_epoch);
+        state.precise_outputs.insert(id.clone(), binding);
+        outputs.transferred = true;
+        Self::release_output_start(state, &state.precise_outputs[id], &target.receipt, scope, mapping);
+        Self::renew_committed_precise_execution_liveness(state, scope.execution_id, scope.authority_revision);
     }
 
     /// The driver performs no I/O in the mailbox. Its caller may project the
@@ -794,24 +844,21 @@ impl Zone {
             previous.transferred = true;
         }
         let output_matches = returned.outputs.as_ref().is_some_and(|outputs| {
-            outputs.targets.len() == 1
-                && outputs.targets[0].id == device_id
-                && outputs.targets[0].identity == pending.permit.identity
-                && outputs.targets[0].actor.get_id() == pending.permit.actor.get_id()
-                && outputs.targets[0].epoch == pending.permit.scope.participant_epoch
+            outputs.member_epoch(&device_id, pending.permit.actor.get_id(), &pending.permit.identity)
+                == Some(pending.permit.scope.participant_epoch)
         });
-        if output_matches
-            && matches!(returned.progress, Ok(Progress::Reserved))
-            && pending.permit.context.delays.is_empty()
-            && let Some(delay) = returned
-                .outputs
-                .as_ref()
-                .and_then(|outputs| outputs.context.delays.get(&device_id))
-        {
-            pending.permit.context.delays.insert(device_id.clone(), *delay);
+        if output_matches && let Some(outputs) = &returned.outputs {
+            if matches!(returned.progress, Ok(Progress::Reserved))
+                && pending.permit.context.delays.is_empty()
+                && let Some(delay) = outputs.context.delays.get(&device_id)
+            {
+                pending.permit.context.delays.insert(device_id.clone(), *delay);
+            }
         }
+        let settings = Self::member_binding_current(state, &pending.permit)
+            .then(|| Self::member_settings_current(state, &pending.permit));
         let binding_current = output_matches
-            && Self::member_binding_current(state, &pending.permit)
+            && matches!(settings, Some(Ok(true)))
             && returned.outputs.as_ref().is_some_and(|outputs| {
                 outputs
                     .context
@@ -819,111 +866,79 @@ impl Zone {
                     .get(&device_id)
                     .is_some_and(|delay| pending.permit.context.delays.get(&device_id) == Some(delay))
             });
-        let current = binding_current && pending.permit.context.remaining().is_ok();
+        let current = binding_current
+            && returned
+                .outputs
+                .as_ref()
+                .is_some_and(|outputs| outputs.context.remaining().is_ok());
         if !current {
-            if state.output_latency_limit() != pending.permit.context.latency_limit {
-                state.precise_cleanup_reassessment.insert(device_id.clone());
+            if matches!(settings, Some(Ok(false))) {
+                pending.supersede(&mut state.precise_cleanup_reassessment);
+            } else {
+                pending.cancel();
             }
-            pending.cancel();
         }
         let outcome = match returned.progress {
             Ok(progress) if current => {
                 let event = match &progress {
                     Progress::Reserved => Event::Reserved,
                     Progress::Attached => Event::Attached,
-                    Progress::Scheduled(_) => Event::Scheduled,
+                    Progress::Scheduled(..) => Event::Scheduled,
                 };
-                let effects = pending.send(event);
-                if effects.attach || effects.schedule {
-                    if effects.schedule {
-                        let outputs = returned.outputs.as_mut().expect("attached resources");
+                pending.machine.handle(&event);
+                let stage = pending.machine.state();
+                if matches!(stage, State::Preparing {} | State::Scheduling {}) {
+                    let mut outputs = returned.outputs.take().expect("validated member output");
+                    if matches!(stage, State::Scheduling {}) {
                         outputs
                             .context
                             .initial_gains
                             .insert(device_id.clone(), state.output_gain(&device_id));
                     }
-                    pending.spawn(
-                        returned.outputs.take(),
-                        if effects.attach {
-                            Effect::Attach
-                        } else {
-                            Effect::Schedule
-                        },
-                    );
+                    pending.binding = outputs.bindings().next().expect("validated single member");
+                    (pending.worker, pending.result) = MemberReturn::spawn(&pending.permit, stage, Some(outputs));
                     state.precise_member_admissions.insert(device_id, pending);
                     return None;
                 }
-                if effects.commit {
-                    if let Progress::Scheduled(mut acknowledgements) = progress {
-                        if acknowledgements.len() == 1 {
-                            let (ack_device, ack, received_at) = acknowledgements.remove(0);
-                            if ack_device == device_id
-                                && state.zone_audio_hub.commit_member_admission(
-                                    device_id.clone(),
-                                    pending.permit.scope,
-                                    pending.permit.track_id,
-                                    &pending.permit.mapping,
-                                    pending.permit.old_scope,
-                                    ack,
-                                    received_at,
-                                )
-                            {
-                                let outputs = returned.outputs.as_mut().expect("scheduled resources returned");
-                                let mut binding = outputs.bindings().next().expect("validated single member");
-                                pending.permit.context.supply.record_binding(
-                                    &mut binding,
-                                    pending.permit.scope.execution_id,
-                                    pending.permit.track_id,
-                                    &pending.permit.context.timeline.transport_metadata,
-                                    &pending.permit.mapping,
-                                );
-                                let target = outputs.targets.first().expect("validated single member");
-                                if !target.receipt.defers_start()
-                                    && outputs.context.initial_gains.get(&device_id)
-                                        != Some(&state.output_gain(&device_id))
-                                {
-                                    Self::send_output_gain(state, &device_id, &binding);
-                                }
-                                state.precise_outputs.insert(device_id.clone(), binding);
-                                state
-                                    .participant_epochs
-                                    .insert(device_id.clone(), pending.permit.scope.participant_epoch);
-                                if !state.participants.contains(&device_id) {
-                                    state.participants.push(device_id.clone());
-                                }
-                                outputs.transferred = true;
-                                Self::release_output_start(
-                                    state,
-                                    &state.precise_outputs[&device_id],
-                                    &target.receipt,
-                                    pending.permit.scope,
-                                    &pending.permit.mapping,
-                                );
-                                Self::renew_committed_precise_execution_liveness(
-                                    state,
-                                    pending.permit.scope.execution_id,
-                                    pending.permit.scope.authority_revision,
-                                );
-                                Self::wake_precise_cleanup_reassessment(state);
-                                return Some((device_id, Ok(())));
-                            }
-                        }
+                if let (State::Finished {}, Progress::Scheduled(ack, received_at)) = (stage, progress)
+                    && state.zone_audio_hub.commit_member_admission(
+                        device_id.clone(),
+                        pending.permit.scope,
+                        pending.permit.track_id,
+                        &pending.permit.mapping,
+                        pending.permit.old_scope,
+                        ack,
+                        received_at,
+                    )
+                {
+                    state.output_routes.headphones_disconnected.remove(&device_id);
+                    if !state.participants.contains(&device_id) {
+                        state.participants.push(device_id.clone());
                     }
+                    Self::publish_member_output(
+                        state,
+                        returned.outputs.take().expect("scheduled resources returned"),
+                        pending.permit.scope,
+                        pending.permit.track_id,
+                        &pending.permit.mapping,
+                    );
+                    Self::wake_precise_cleanup_reassessment(state);
+                    return Some((device_id, Ok(())));
                 }
                 PreciseCommitError::StaleExecution
             }
             Ok(_) => {
-                pending.send(Event::Returned);
+                pending.machine.handle(&Event::Returned);
                 PreciseCommitError::StaleExecution
             }
             Err(error) => {
-                pending.send(Event::Failed);
+                pending.machine.handle(&Event::Failed);
                 error
             }
         };
         let replacing = pending.previous_preparation.is_some();
-        if let Some(previous) = pending.previous_preparation.take() {
-            if binding_current && previous.targets.iter().any(|target| target.recovery_observed) {
+        if let Some(mut previous) = pending.previous_preparation.take() {
+            if binding_current && previous.take_binding_recovery() {
                 // The old Attach may have completed as its replacement was
                 // selected. Exact cleanup can now make the current member eligible.
                 state.precise_cleanup_reassessment.insert(device_id.clone());
@@ -932,11 +947,7 @@ impl Zone {
         }
         if let Some(mut outputs) = returned.outputs {
             outputs.original_failure = Some(outcome.clone());
-            if !replacing
-                && binding_current
-                && outputs.targets.len() == 1
-                && outputs.targets[0].unconfirmed_remote_preparation
-            {
+            if !replacing && binding_current && outputs.unconfirmed_remote() {
                 state.precise_admission_cleanup.push(
                     super::precise_admission::cleanup::PreciseAdmissionCleanup::Retained(outputs),
                 );

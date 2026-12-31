@@ -22,7 +22,7 @@ pub(super) struct ReboundSeekOutput {
 
 impl RetainedSeekOutput {
     pub(super) fn execution(&self) -> StreamExecutionTuple {
-        execution_tuple(self.result.scope)
+        self.result.scope.stream()
     }
 
     pub(super) fn release(&mut self) -> Result<()> {
@@ -32,10 +32,6 @@ impl RetainedSeekOutput {
     fn matches_successor(&self, execution_id: Option<uuid::Uuid>, scope: &RendererOutputScope) -> bool {
         execution_id == Some(self.result.scope.execution_id) && scope.is_seek_successor_of(&self.previous)
     }
-}
-
-pub(super) fn execution_tuple(scope: ExecutionLivenessScope) -> StreamExecutionTuple {
-    StreamExecutionTuple::new(scope.stream_id, scope.generation, scope.participant_epoch)
 }
 
 impl LocalDevice {
@@ -95,7 +91,7 @@ impl LocalDevice {
         else {
             return Ok(None);
         };
-        if pipeline.current_binding() != Some(execution_tuple(scope))
+        if pipeline.current_binding() != Some(scope.stream())
             || pipeline.cleanup_binding().is_some()
             || !runtime.is_active()
             || runtime.output_failure().is_some()
@@ -148,7 +144,7 @@ impl LocalDevice {
             stream,
         });
         let cleared = state.cleared_generations.entry(session_id.clone()).or_default();
-        cleared.retirement.retire(execution_tuple(scope), false);
+        cleared.retirement.retire(scope.stream(), false);
         // The original grant and watchdog still own the exact old pipeline.
         Ok((state.lifecycle_clock.now() < expires && result.failure.is_none()).then_some(result))
     }

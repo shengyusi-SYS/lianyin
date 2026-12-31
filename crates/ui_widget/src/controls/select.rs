@@ -29,7 +29,7 @@
 
 use bevy::{
     a11y::AccessibilityNode,
-    app::{App, Plugin, PreUpdate},
+    app::{App, Plugin, PreUpdate, PropagateStop},
     asset::Handle,
     ecs::{
         bundle::Bundle,
@@ -39,7 +39,7 @@ use bevy::{
         hierarchy::{ChildOf, ChildSpawner, Children},
         name::Name,
         observer::On,
-        query::{Changed, Has, Or, With, Without},
+        query::{Added, Changed, Has, Or, With, Without},
         reflect::ReflectComponent,
         schedule::IntoScheduleConfigs,
         spawn::{Spawn, SpawnRelated, SpawnWith},
@@ -52,7 +52,7 @@ use bevy::{
     input_focus::{FocusCause, FocusGained, FocusedInput, InputFocus, InputFocusVisible, tab_navigation::TabIndex},
     picking::{Pickable, PickingSystems, hover::Hovered},
     reflect::{Reflect, prelude::ReflectDefault},
-    text::{LineBreak, TextLayout},
+    text::{LineBreak, TextColor, TextLayout},
     ui::{
         AlignItems, BorderRadius, ComputedNode, Display, FlexDirection, GlobalZIndex, InteractionDisabled,
         JustifyContent, Node, Overflow, OverflowAxis, OverrideClip, ScrollPosition, UiGlobalTransform, UiRect, Val,
@@ -61,19 +61,12 @@ use bevy::{
     ui_widgets::{
         Activate, Button, MenuAction, MenuButton, MenuEvent, MenuFocusState, MenuItem, MenuPopup, RequestClose,
     },
-    window::SystemCursorIcon,
 };
 use bevy_resvg::prelude::{SvgAsset, UiSvg};
 
-#[cfg(not(feature = "design-system"))]
-use bevy::ui_widgets::popover::{Popover, PopoverAlign, PopoverPlacement, PopoverSide};
+use bevy_flair::prelude::ClassList;
 
-use crate::{
-    cursor::EntityCursor,
-    font_styles::{InheritableFont, ui_text_font},
-    theme::{ThemeBackgroundColor, ThemeBorderColor, ThemeFontColor, ThemeTextColor, ThemedText},
-    tokens,
-};
+use crate::{design_system::set_class, font_styles::ui_text_font};
 
 /// 选项定义
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,7 +87,7 @@ impl SelectOption {
 }
 
 /// 下拉选择属性
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SelectProps {
     /// 可选项列表
     pub options: Vec<SelectOption>,
@@ -108,18 +101,6 @@ pub struct SelectProps {
     pub chevron: Option<Handle<SvgAsset>>,
 }
 
-impl Default for SelectProps {
-    fn default() -> Self {
-        Self {
-            options: Vec::new(),
-            selected: None,
-            placeholder: String::new(),
-            dropdown_max_height: None,
-            chevron: None,
-        }
-    }
-}
-
 /// 自定义按钮可挂载 `Select` 和 `SelectOptions`，复用标准菜单和键盘交互。
 #[derive(Component, Clone, Debug, Reflect)]
 #[reflect(Component, Clone)]
@@ -127,6 +108,11 @@ pub struct Select {
     /// 当前选中值
     pub selected: Option<String>,
 }
+
+/// 选择时只发出 `SelectChanged`，调用方确认后写入 `Select.selected`。
+/// 同步草稿和普通选择器无需此标记，继续立即选中。
+#[derive(Component)]
+pub struct ControlledSelect;
 
 /// 存储选项列表
 #[derive(Component, Clone, Debug)]
@@ -182,10 +168,9 @@ impl SelectMenuItem {
         AccessibilityNode(node)
     }
 
-    #[cfg(feature = "design-system")]
-    pub fn classes(self, base: &str) -> bevy_flair::prelude::ClassList {
-        let mut classes = bevy_flair::prelude::ClassList::new(base);
-        classes.add("ly-select-option");
+    fn classes(self) -> ClassList {
+        // Action menus fill the focused row. Selects reserve the fill for the committed value.
+        let mut classes = ClassList::new("ly-select-option");
         if self.selected {
             classes.add("is-selected");
         }
@@ -204,16 +189,17 @@ pub fn select<B: Bundle>(props: SelectProps, overrides: B) -> impl Bundle {
         .selected
         .as_ref()
         .and_then(|value| props.options.iter().find(|option| &option.value == value));
-    let is_placeholder = selection.is_none();
+    let caption_class = if selection.is_some() {
+        "ly-select-caption"
+    } else {
+        "ly-select-caption is-placeholder"
+    };
     let display_text = selection.map_or_else(|| props.placeholder.clone(), |option| option.label.clone());
-    #[cfg(feature = "design-system")]
-    let class = bevy_flair::prelude::ClassList::new(if bounded {
+    let class = ClassList::new(if bounded {
         "ly-select-bounded"
     } else {
         "select ly-select-value"
     });
-    #[cfg(not(feature = "design-system"))]
-    let class = ();
 
     (
         Node {
@@ -222,7 +208,6 @@ pub fn select<B: Bundle>(props: SelectProps, overrides: B) -> impl Bundle {
             align_items: AlignItems::Center,
             justify_content: JustifyContent::SpaceBetween,
             padding: UiRect::axes(Val::Px(12.0), Val::Px(8.0)),
-            border: UiRect::all(Val::Px(1.0)),
             border_radius: BorderRadius::all(Val::Px(8.0)),
             min_width: if bounded { Val::ZERO } else { Val::Px(120.0) },
             max_width: if bounded { Val::Percent(100.0) } else { Val::Auto },
@@ -239,10 +224,8 @@ pub fn select<B: Bundle>(props: SelectProps, overrides: B) -> impl Bundle {
         SelectOptions(props.options),
         SelectDropdownMaxHeight(props.dropdown_max_height),
         Hovered::default(),
-        EntityCursor::System(SystemCursorIcon::Pointer),
         TabIndex(0),
-        ThemeBackgroundColor(tokens::SELECT_BG),
-        ThemeBorderColor(tokens::SELECT_BORDER),
+        PropagateStop::<TextColor>::default(),
         overrides,
         Children::spawn((
             SpawnWith(move |parent: &mut ChildSpawner| {
@@ -250,11 +233,7 @@ pub fn select<B: Bundle>(props: SelectProps, overrides: B) -> impl Bundle {
                     SelectDisplay,
                     Pickable::IGNORE,
                     ui_text_font(if bounded { 13.0 } else { 14.0 }),
-                    ThemeTextColor(if is_placeholder {
-                        tokens::SELECT_PLACEHOLDER
-                    } else {
-                        tokens::SELECT_TEXT
-                    }),
+                    ClassList::new(caption_class),
                     Text::new(display_text),
                 );
                 if bounded {
@@ -289,19 +268,20 @@ pub fn select<B: Bundle>(props: SelectProps, overrides: B) -> impl Bundle {
                     if let Some(chevron) = props.chevron {
                         arrow.spawn((
                             UiSvg(chevron),
+                            TextColor::default(),
                             Node {
                                 width: Val::Px(16.0),
                                 height: Val::Px(16.0),
                                 ..Default::default()
                             },
-                            ThemeTextColor(tokens::SELECT_ARROW),
+                            ClassList::new("ly-select-arrow"),
                             Pickable::IGNORE,
                         ));
                     } else {
                         arrow.spawn((
                             Text::new("▼"),
                             ui_text_font(10.0),
-                            ThemeTextColor(tokens::SELECT_ARROW),
+                            ClassList::new("ly-select-arrow"),
                             Pickable::IGNORE,
                         ));
                     }
@@ -358,33 +338,20 @@ fn select_dropdown_bundle(
     max_height: Option<f32>,
 ) -> impl Bundle {
     let bounded = max_height.is_some();
-    #[cfg(feature = "design-system")]
     let design = (
         crate::design_system::ForeignOverlay {
             return_focus: Some(trigger),
             backdrop: None,
         },
-        bevy_flair::prelude::ClassList::new(if bounded {
+        ClassList::new(if bounded {
             "ly-select-bounded-menu"
         } else {
             "menu ly-select-menu"
         }),
     );
-    #[cfg(not(feature = "design-system"))]
-    let design = ();
-    #[cfg(feature = "design-system")]
-    let placement = crate::design_system::AnchoredPlacement::default();
-    #[cfg(not(feature = "design-system"))]
-    let placement = Popover {
-        positions: [PopoverSide::Bottom, PopoverSide::Top]
-            .into_iter()
-            .map(|side| PopoverPlacement {
-                side,
-                align: PopoverAlign::Start,
-                gap: 4.0,
-            })
-            .collect(),
-        window_margin: 8.0,
+    let placement = crate::design_system::AnchoredPlacement {
+        align: bevy::ui_widgets::popover::PopoverAlign::End,
+        ..Default::default()
     };
     (
         Node {
@@ -399,7 +366,6 @@ fn select_dropdown_bundle(
                 y: OverflowAxis::Scroll,
             },
             padding: UiRect::axes(Val::Px(4.0), Val::Px(4.0)),
-            border: UiRect::all(Val::Px(1.0)),
             border_radius: BorderRadius::all(Val::Px(8.0)),
             ..Default::default()
         },
@@ -408,8 +374,7 @@ fn select_dropdown_bundle(
         MenuFocusState::Open,
         SelectDropdown { trigger },
         design,
-        ThemeBackgroundColor(tokens::SELECT_DROPDOWN_BG),
-        ThemeBorderColor(tokens::SELECT_DROPDOWN_BORDER),
+        PropagateStop::<TextColor>::default(),
         GlobalZIndex(120),
         OverrideClip,
         placement,
@@ -419,7 +384,7 @@ fn select_dropdown_bundle(
             let mut current = None;
             for opt in opts {
                 let selected = selected_value.as_ref() == Some(&opt.value);
-                let entity = spawner.spawn(select_item_bundle(&opt, selected, bounded)).id();
+                let entity = spawner.spawn(select_item_bundle(opt, selected, bounded)).id();
                 first.get_or_insert(entity);
                 if selected {
                     current = Some(entity);
@@ -441,17 +406,8 @@ fn select_dropdown_bundle(
 /// 构建下拉选项 Bundle
 ///
 /// 单个选项行：全宽、圆角、主题色区分选中/未选中状态。
-fn select_item_bundle(opt: &SelectOption, selected: bool, bounded: bool) -> impl Bundle {
+fn select_item_bundle(opt: SelectOption, selected: bool, bounded: bool) -> impl Bundle {
     let choice = SelectMenuItem { selected };
-    #[cfg(feature = "design-system")]
-    let class = choice.classes(if bounded {
-        "ly-select-bounded-item"
-    } else {
-        "menu-item ly-select-item"
-    });
-    #[cfg(not(feature = "design-system"))]
-    let class = ();
-
     (
         Node {
             display: Display::Flex,
@@ -466,20 +422,13 @@ fn select_item_bundle(opt: &SelectOption, selected: bool, bounded: bool) -> impl
         MenuItem,
         choice,
         choice.accessibility(opt.label.clone()),
-        class,
+        choice.classes(),
         Hovered::default(),
         TabIndex(0),
-        SelectItemValue(opt.value.clone()),
-        ThemeBackgroundColor(if selected {
-            tokens::SELECT_ITEM_BG_ACTIVE
-        } else {
-            tokens::BG_TRANSPARENT
-        }),
-        ThemeFontColor(tokens::SELECT_ITEM_TEXT),
-        InheritableFont::new(13.0),
-        EntityCursor::System(SystemCursorIcon::Pointer),
+        SelectItemValue(opt.value),
         bevy::ecs::children![(
-            Text::new(opt.label.clone()),
+            Text::new(opt.label),
+            ui_text_font(13.0),
             Node {
                 min_width: Val::ZERO,
                 width: if bounded { Val::Percent(100.0) } else { Val::Auto },
@@ -487,7 +436,6 @@ fn select_item_bundle(opt: &SelectOption, selected: bool, bounded: bool) -> impl
                 ..Default::default()
             },
             TextLayout::linebreak(LineBreak::WordOrCharacter),
-            ThemedText,
             Pickable::IGNORE,
         )],
     )
@@ -550,7 +498,7 @@ fn select_item_activated(
     ev: On<Activate>,
     items: Query<(&SelectItemValue, &ChildOf)>,
     dropdowns: Query<&SelectDropdown>,
-    mut selects: Query<&mut Select, Without<InteractionDisabled>>,
+    mut selects: Query<(&mut Select, &SelectOptions, Has<ControlledSelect>), Without<InteractionDisabled>>,
     mut focus: ResMut<InputFocus>,
     mut commands: Commands,
 ) {
@@ -560,8 +508,14 @@ fn select_item_activated(
     let Ok(dropdown) = dropdowns.get(parent.0) else {
         return;
     };
-    if let Ok(mut select) = selects.get_mut(dropdown.trigger) {
-        select.selected = Some(item.0.clone());
+    // The popup is a snapshot. An asynchronous refresh can remove an option
+    // before the press is released, even within the same frame.
+    if let Ok((mut select, options, controlled)) = selects.get_mut(dropdown.trigger)
+        && options.0.iter().any(|option| option.value == item.0)
+    {
+        if !controlled && select.selected.as_ref() != Some(&item.0) {
+            select.selected = Some(item.0.clone());
+        }
         commands.trigger(SelectChanged {
             source: dropdown.trigger,
             value: item.0.clone(),
@@ -619,46 +573,82 @@ fn sync_select_display(
         Or<(Changed<Select>, Changed<SelectOptions>)>,
     >,
     children: Query<&Children>,
-    mut displays: Query<(&mut Text, &ThemeTextColor), With<SelectDisplay>>,
-    mut commands: Commands,
+    mut displays: Query<(&mut Text, &mut ClassList), With<SelectDisplay>>,
 ) {
     for (trigger, select, options, placeholder) in &changed {
         let selection = select
             .selected
             .as_ref()
             .and_then(|value| options.0.iter().find(|option| &option.value == value));
-        let label = selection.map_or(placeholder.0.as_str(), |option| option.label.as_str());
-        let color = if selection.is_some() {
-            tokens::SELECT_TEXT
-        } else {
-            tokens::SELECT_PLACEHOLDER
-        };
-        for child in children.iter_descendants(trigger) {
-            if let Ok((mut text, theme)) = displays.get_mut(child) {
-                if text.0 != label {
-                    text.0 = label.to_owned();
-                }
-                if theme.0 != color {
-                    commands.entity(child).insert(ThemeTextColor(color));
-                }
-                break;
+        let label = selection.map_or(&placeholder.0, |option| &option.label);
+        if let Some(display) = children.iter_descendants(trigger).find(|e| displays.contains(*e))
+            && let Ok((mut text, mut classes)) = displays.get_mut(display)
+        {
+            if text.0 != *label {
+                text.0.clone_from(label);
             }
+            set_class(&mut classes, "is-placeholder", selection.is_none());
         }
     }
 }
 
-/// 更新选择器边框悬停效果
-fn update_select_hover(
-    q_selects: Query<(Entity, &Hovered, Has<InteractionDisabled>), (With<SelectPlaceholder>, Changed<Hovered>)>,
+// Keep focus on a stable option when a label or the committed value changes.
+// If the available choices change under the pointer, dismiss the old menu.
+fn refresh_open_select(
+    menus: Query<(Entity, &SelectDropdown, &Children)>,
+    changed: Query<
+        (&Select, &SelectOptions, Has<InteractionDisabled>),
+        Or<(Changed<Select>, Changed<SelectOptions>, Added<InteractionDisabled>)>,
+    >,
+    mut items: Query<(
+        &SelectItemValue,
+        &mut SelectMenuItem,
+        &mut ClassList,
+        &mut AccessibilityNode,
+        &Children,
+    )>,
+    mut labels: Query<&mut Text>,
     mut commands: Commands,
 ) {
-    for (entity, hovered, disabled) in q_selects.iter() {
-        let border_token = match (disabled, hovered.0) {
-            (true, _) => tokens::SELECT_BORDER_DISABLED,
-            (false, true) => tokens::SELECT_BORDER_HOVER,
-            (false, false) => tokens::SELECT_BORDER,
+    for (panel, dropdown, rows) in &menus {
+        let Ok((select, options, disabled)) = changed.get(dropdown.trigger) else {
+            continue;
         };
-        commands.entity(entity).insert(ThemeBorderColor(border_token));
+        if disabled
+            || rows.len() != options.0.len()
+            || rows
+                .iter()
+                .copied()
+                .zip(&options.0)
+                .any(|(row, option)| !items.get(row).is_ok_and(|(value, ..)| value.0 == option.value))
+        {
+            commands.trigger(MenuEvent {
+                source: panel,
+                action: MenuAction::CloseAll,
+            });
+            continue;
+        }
+        for (row, option) in rows.iter().copied().zip(&options.0) {
+            let Ok((_, mut state, mut classes, mut a11y, children)) = items.get_mut(row) else {
+                continue;
+            };
+            let selected = select.selected.as_ref() == Some(&option.value);
+            if state.selected != selected {
+                state.selected = selected;
+                set_class(&mut classes, "is-selected", selected);
+                a11y.set_toggled(if selected {
+                    accesskit::Toggled::True
+                } else {
+                    accesskit::Toggled::False
+                });
+            }
+            if a11y.label() != Some(option.label.as_str()) {
+                a11y.set_label(option.label.clone());
+                if let Ok(mut text) = labels.get_mut(children[0]) {
+                    text.0.clone_from(&option.label);
+                }
+            }
+        }
     }
 }
 
@@ -675,7 +665,7 @@ impl Plugin for SelectPlugin {
             .add_observer(show_menu_keyboard_focus)
             .add_systems(
                 PreUpdate,
-                (update_select_hover, sync_select_display).in_set(PickingSystems::Last),
+                (sync_select_display, refresh_open_select).in_set(PickingSystems::Last),
             );
     }
 }
@@ -859,6 +849,71 @@ mod tests {
         ));
         app.init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<SkinnedMeshInverseBindposes>>();
+        for (controlled, expected, caption) in [(false, "a", "Alpha"), (true, "b", "Beta")] {
+            let trigger = app
+                .world_mut()
+                .spawn(select(
+                    SelectProps {
+                        options: vec![SelectOption::new("a", "Alpha"), SelectOption::new("b", "Beta")],
+                        selected: Some("b".into()),
+                        ..default()
+                    },
+                    (),
+                ))
+                .id();
+            if controlled {
+                app.world_mut().entity_mut(trigger).insert(ControlledSelect);
+            }
+            app.update();
+            app.world_mut().trigger(Activate { entity: trigger });
+            app.world_mut().flush();
+            app.update();
+            app.update();
+            let dropdown = app
+                .world_mut()
+                .query_filtered::<Entity, With<SelectDropdown>>()
+                .single(app.world())
+                .expect("newly opened dropdown must survive its first frames");
+            let focused = app.world().resource::<InputFocus>().get().unwrap();
+            assert_eq!(
+                app.world()
+                    .get::<SelectItemValue>(focused)
+                    .map(|value| value.0.as_str()),
+                Some("b"),
+                "opening the dropdown focuses the current option"
+            );
+            let first = app
+                .world_mut()
+                .query::<(Entity, &SelectItemValue)>()
+                .iter(app.world())
+                .find(|(_, value)| value.0 == "a")
+                .unwrap()
+                .0;
+            app.world_mut().trigger(Activate { entity: first });
+            app.world_mut().flush();
+            assert_eq!(
+                app.world().get::<Select>(trigger).unwrap().selected.as_deref(),
+                Some(expected)
+            );
+            assert!(
+                app.world().get_entity(dropdown).is_err(),
+                "selection closes the dropdown"
+            );
+            app.update();
+            let display = app
+                .world_mut()
+                .query_filtered::<&Text, With<SelectDisplay>>()
+                .single(app.world())
+                .unwrap();
+            assert_eq!(display.0, caption);
+            app.world_mut().despawn(trigger);
+        }
+    }
+
+    #[test]
+    fn open_select_does_not_submit_an_option_removed_by_refresh() {
+        let mut app = App::new();
+        app.add_plugins((InputFocusPlugin, SelectPlugin));
         let trigger = app
             .world_mut()
             .spawn(select(
@@ -870,47 +925,32 @@ mod tests {
                 (),
             ))
             .id();
-        app.update();
         app.world_mut().trigger(Activate { entity: trigger });
         app.world_mut().flush();
-        app.update();
-        app.update();
-        let dropdown = app
-            .world_mut()
-            .query_filtered::<Entity, With<SelectDropdown>>()
-            .single(app.world())
-            .expect("newly opened dropdown must survive its first frames");
-        let focused = app.world().resource::<InputFocus>().get().unwrap();
-        assert_eq!(
-            app.world()
-                .get::<SelectItemValue>(focused)
-                .map(|value| value.0.as_str()),
-            Some("b"),
-            "opening the dropdown focuses the current option"
-        );
-        let first = app
+        let removed = app
             .world_mut()
             .query::<(Entity, &SelectItemValue)>()
             .iter(app.world())
-            .find(|(_, value)| value.0 == "a")
+            .find(|(_, item)| item.0 == "a")
             .unwrap()
             .0;
-        app.world_mut().trigger(Activate { entity: first });
+        app.update();
+        let focused = app.world().resource::<InputFocus>().get();
+        app.world_mut().get_mut::<SelectOptions>(trigger).unwrap().0[0].label = "Renamed".into();
+        app.update();
+        assert_eq!(app.world().resource::<InputFocus>().get(), focused);
+        assert_eq!(
+            app.world().get::<AccessibilityNode>(removed).unwrap().label(),
+            Some("Renamed")
+        );
+
+        app.world_mut().get_mut::<SelectOptions>(trigger).unwrap().0.remove(0);
+        app.world_mut().trigger(Activate { entity: removed });
         app.world_mut().flush();
         assert_eq!(
             app.world().get::<Select>(trigger).unwrap().selected.as_deref(),
-            Some("a")
+            Some("b")
         );
-        assert!(
-            app.world().get_entity(dropdown).is_err(),
-            "selection closes the dropdown"
-        );
-        app.update();
-        let display = app
-            .world_mut()
-            .query_filtered::<&Text, With<SelectDisplay>>()
-            .single(app.world())
-            .unwrap();
-        assert_eq!(display.0, "Alpha");
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(trigger));
     }
 }

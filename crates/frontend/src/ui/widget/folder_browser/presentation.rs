@@ -12,6 +12,11 @@ pub(super) fn mount(world: &mut World, root: Entity, request: &OpenPathBrowser) 
             Some(source_name.clone()),
             i18n.t("folder-browser-select-external"),
         ),
+        PathBrowserPurpose::ImportCue { .. } => (
+            i18n.t("folder-browser-title-cue"),
+            Some(i18n.t("folder-browser-cue-hint")),
+            i18n.t("library-import-cue-confirm"),
+        ),
         _ if import => (
             i18n.t("folder-browser-title-playlist"),
             Some(i18n.t("musiclist-import-directory-hint")),
@@ -29,37 +34,22 @@ pub(super) fn mount(world: &mut World, root: Entity, request: &OpenPathBrowser) 
         ),
     };
 
-    let shell_root = match world.spawn_scene(ds::dialog_shell((), (), ())) {
-        Ok(entity) => entity.id(),
-        Err(error) => {
-            tracing::error!(?error, "could not mount folder browser");
-            return false;
-        }
+    let Some(ds::MountedDialog {
+        panel, slots: shell, ..
+    }) = crate::ui::widget::picker_dialog::mount_panel(
+        world,
+        root,
+        "folder_browser_dialog",
+        title.clone(),
+        "ordinary-browser-dialog",
+    )
+    else {
+        return false;
     };
-    let shell = world
-        .get::<ds::DialogShell>(shell_root)
-        .expect("browser dialog slots")
-        .clone();
-    let dialog = world
-        .spawn((
-            ChildOf(root),
-            Name::new("folder_browser_dialog"),
-            BrowserPanel,
-            ds::modal_surface(title.clone()),
-            Node::default(),
-            ClassList::new("dialog ly-standard-dialog ordinary-browser-dialog"),
-        ))
-        .id();
-    world.entity_mut(shell_root).insert(ChildOf(dialog));
-    world
-        .entity_mut(root)
-        .insert((ds::ModalParts { dialog }, ds::ModalFocusScope));
+    world.entity_mut(panel).insert(BrowserPanel);
     world
         .entity_mut(shell.header)
-        .insert((
-            Name::new("folder_browser_header"),
-            ClassList::new("ly-dialog-header ly-standard-dialog-header"),
-        ))
+        .insert(Name::new("folder_browser_header"))
         .with_children(|header| {
             let icon = if file_mode {
                 icons.list_music()
@@ -85,53 +75,39 @@ pub(super) fn mount(world: &mut World, root: Entity, request: &OpenPathBrowser) 
             header.spawn((
                 Name::new("folder_browser_close"),
                 Node::default(),
-                ds::icon_button_root(i18n.t("close"), ButtonKind::Ghost),
-                children![ds::button_icon(icons.x())],
+                ds::icon_button_bundle(i18n.t("close"), icons.x(), ButtonKind::Ghost),
                 observe(close),
             ));
         });
-    world
-        .entity_mut(shell.body)
-        .insert(ClassList::new(
-            "ly-dialog-body ly-standard-dialog-body ordinary-browser-body",
-        ))
-        .with_children(|body| {
-            body.spawn((
-                Name::new("folder_browser_path_bar"),
-                Node::default(),
-                ClassList::new("ordinary-browser-path"),
-                children![
-                    (
-                        Name::new("folder_browser_parent"),
-                        ParentDirectoryButton,
-                        Node {
-                            display: Display::None,
-                            ..default()
-                        },
-                        ds::icon_button_root(i18n.t("folder-browser-parent"), ButtonKind::Ghost),
-                        children![ds::button_icon(icons.chevron_left())],
-                        observe(|_: On<TapActivate>, mut commands: Commands| commands.trigger(NavigateUp)),
-                    ),
-                    (
-                        PathText,
-                        Text::new(i18n.t("folder-browser-storage")),
-                        ClassList::new("ordinary-browser-location")
-                    ),
-                ],
-            ));
-            body.spawn((
-                EntryListContainer,
-                Name::new("folder_browser_list"),
-                Node::default(),
-                ClassList::new("ordinary-browser-list"),
-            ));
-        });
-    world
-        .entity_mut(shell.footer)
-        .insert((
-            Name::new("folder_browser_footer"),
-            ClassList::new("ly-dialog-footer ly-standard-dialog-footer ordinary-browser-footer"),
-        ))
+    crate::ui::popup::dialog_slot(world, shell.body, "ordinary-browser-body").with_children(|body| {
+        body.spawn((
+            Name::new("folder_browser_path_bar"),
+            Node::default(),
+            ClassList::new("ordinary-browser-path"),
+            children![
+                (
+                    Name::new("folder_browser_parent"),
+                    ParentDirectoryButton(panel),
+                    ui_widget::focus::flex_node(Node::default(), false),
+                    ds::icon_button_bundle(i18n.t("folder-browser-parent"), icons.chevron_left(), ButtonKind::Ghost),
+                    observe(|_: On<TapActivate>, mut commands: Commands| commands.trigger(NavigateUp)),
+                ),
+                (
+                    PathText,
+                    Text::new(i18n.t("folder-browser-storage")),
+                    ClassList::new("ordinary-browser-location")
+                ),
+            ],
+        ));
+        body.spawn((
+            EntryListContainer,
+            Name::new("folder_browser_list"),
+            Node::default(),
+            ClassList::new("ordinary-browser-list"),
+        ));
+    });
+    crate::ui::popup::dialog_slot(world, shell.footer, "ordinary-browser-footer")
+        .insert(Name::new("folder_browser_footer"))
         .with_children(|footer| {
             if file_mode {
                 footer.spawn((

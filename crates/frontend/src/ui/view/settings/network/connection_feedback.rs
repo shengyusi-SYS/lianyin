@@ -1,7 +1,7 @@
 //! 网络弹窗共用的原位状态栏。
 
 use bevy::{ecs::spawn::SpawnWith, prelude::*};
-use ui_widget::{ThemeBackgroundColor, ThemeTextColor, ThemedText, theme::ThemeToken, tokens};
+use ui_widget::{ThemeBackgroundColor, ThemeTextColor, theme::ThemeToken, tokens};
 
 use crate::i18n::I18n;
 
@@ -65,7 +65,6 @@ pub(super) fn show_result_status(
             {
                 s.spawn((
                     Text::new(line),
-                    ThemedText,
                     TextLayout::linebreak(bevy::text::LineBreak::WordOrCharacter),
                     ui_widget::ui_text_font(13.0),
                     bevy::text::LineHeight::Px(20.0),

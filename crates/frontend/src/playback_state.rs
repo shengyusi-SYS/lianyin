@@ -41,8 +41,14 @@ pub struct PlaybackFacts {
     /// required before that cached value may drive UI actions again.
     transport_untrusted_zones: HashSet<String>,
     realtime_versions_by_zone: HashMap<String, u64>,
-    /// zone_id → zone_name 映射（从 ZoneListChanged 更新）
-    pub(crate) zone_roster: HashMap<String, String>,
+    /// Immutable between roster publications. Position updates share these labels.
+    pub(crate) zone_roster: Arc<HashMap<String, LocalZoneLabels>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LocalZoneLabels {
+    pub(crate) name: String,
+    outputs: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -112,59 +118,39 @@ impl PlaybackFacts {
         }) && self.bootstrap_scope_is_current(state)
     }
 
-    /// An adopted baseline remains valid when another Zone advances the global
-    /// publication. Incoming seeds still need the exact publication above.
-    fn bootstrap_scope_is_current(&self, state: &PlayerState) -> bool {
-        let Some(snapshot_version) = state.zone_sync_snapshot_version else {
-            return false;
-        };
-        let Some(authority) = self.control_authority_snapshot.as_ref() else {
-            return false;
-        };
-        if state.control_authority_revision != Some(authority.control_authority_revision) {
-            return false;
-        }
-        if authority.active_local_zone_id() != Some(&state.zone_id) {
-            return false;
-        }
-        if authority
-            .summaries
-            .iter()
-            .find(|summary| summary.zone_id == state.zone_id)
-            .and_then(|summary| summary.snapshot_version)
-            != Some(snapshot_version)
+    /// The control target owns adopted track metadata. Its current output
+    /// topology version only qualifies incoming seeds and installation proofs.
+    fn bootstrap_target_version(&self, state: &PlayerState) -> Option<u64> {
+        let authority = self.control_authority_snapshot.as_ref()?;
+        if state.control_authority_revision != Some(authority.control_authority_revision)
+            || authority.active_local_zone_id() != Some(&state.zone_id)
         {
-            return false;
+            return None;
         }
-
-        self.zone_sync_snapshots
-            .get(&state.zone_id)
-            .is_some_and(|snapshot| snapshot.snapshot_version == snapshot_version)
+        self.zone_authority_summary(&state.zone_id)?.snapshot_version
     }
 
-    fn drop_invalid_bootstrap_seed(&mut self, zone_id: &str) {
-        let should_drop = self
-            .states_by_zone
-            .get(zone_id)
-            .is_some_and(|state| Self::has_bootstrap_binding(state) && !self.bootstrap_scope_is_current(state));
-        if !should_drop {
-            return;
-        }
-
-        self.states_by_zone.remove(zone_id);
-        self.hydration_by_zone.remove(zone_id);
-        self.invalidate_summary_generation_state(zone_id);
+    fn bootstrap_scope_is_current(&self, state: &PlayerState) -> bool {
+        self.bootstrap_target_version(state).is_some_and(|version| {
+            state.zone_sync_snapshot_version == Some(version)
+                && self
+                    .zone_sync_snapshots
+                    .get(&state.zone_id)
+                    .is_some_and(|snapshot| snapshot.snapshot_version == version)
+        })
     }
 
-    fn drop_all_invalid_bootstrap_seeds(&mut self) {
-        let bound_zone_ids: Vec<_> = self
+    fn drop_obsolete_bootstrap_seeds(&mut self) {
+        let obsolete: Vec<_> = self
             .states_by_zone
             .iter()
-            .filter(|(_, state)| Self::has_bootstrap_binding(state))
+            .filter(|(_, state)| Self::has_bootstrap_binding(state) && self.bootstrap_target_version(state).is_none())
             .map(|(zone_id, _)| zone_id.clone())
             .collect();
-        for zone_id in bound_zone_ids {
-            self.drop_invalid_bootstrap_seed(&zone_id);
+        for zone_id in obsolete {
+            self.states_by_zone.remove(&zone_id);
+            self.hydration_by_zone.remove(&zone_id);
+            self.invalidate_summary_generation_state(&zone_id);
         }
     }
 
@@ -410,15 +396,24 @@ impl PlaybackFacts {
         self.zone_sync_snapshots
             .insert(snapshot.zone_id.clone(), snapshot.clone());
         self.try_record_summary_complete_proof(&snapshot.zone_id);
-        self.drop_invalid_bootstrap_seed(&snapshot.zone_id);
         true
     }
 
     pub(crate) fn apply_zone_roster(&mut self, zones: &[ZoneInfo]) {
-        self.zone_roster.clear();
-        for zone in zones {
-            self.zone_roster.insert(zone.id.clone(), zone.name.clone());
-        }
+        self.zone_roster = Arc::new(
+            zones
+                .iter()
+                .map(|zone| {
+                    (
+                        zone.id.clone(),
+                        LocalZoneLabels {
+                            name: zone.name.clone(),
+                            outputs: zone.output_device_names.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        );
         self.audio_inputs_by_zone
             .retain(|id, _| self.zone_roster.contains_key(id));
     }
@@ -504,7 +499,7 @@ impl PlaybackFacts {
             return false;
         }
         self.control_authority_publication = Some(publication.clone());
-        self.drop_all_invalid_bootstrap_seeds();
+        self.drop_obsolete_bootstrap_seeds();
         true
     }
 
@@ -832,6 +827,11 @@ fn merge_player_state(cached: &mut PlayerState, patch: &PlayerState) {
     }
     if let Some(quality) = &patch.quality {
         cached.quality = Some(quality.clone());
+    }
+    // A full song snapshot replaces the file facts even for the same music
+    // id. Sparse position/volume updates do not describe a different file.
+    if patch.source_format.is_some() || patch.quality.is_some() {
+        cached.source_format.clone_from(&patch.source_format);
     }
 }
 

@@ -40,11 +40,16 @@ impl RetainedDeviceAudio {
         format: &AudioFormat,
         source_layout: Option<ChannelLayout>,
         clock: Arc<Mutex<ClockSync>>,
-        device_delay: PreciseDeviceDelayUs,
+        settings: &PreciseOutputSettings,
     ) -> Result<Option<Gate0AudioPath>, Gate0OutputEstablishmentFailure> {
         let selected = self.stream.device_format();
-        let Ok((adapter, device_stream_format)) = adapt_output_pcm(format, source_layout, selected, self.device_layout)
-        else {
+        let Ok((adapter, device_stream_format)) = adapt_output_pcm(
+            format,
+            source_layout,
+            selected,
+            self.device_layout,
+            settings.channel_map.as_ref(),
+        ) else {
             return Ok(None);
         };
         let media_output = Arc::new(super::super::media_output::MediaOutputLog::new());
@@ -91,7 +96,7 @@ impl RetainedDeviceAudio {
         };
         apply_establishment_delay(
             path,
-            device_delay,
+            settings.device_delay,
             |candidate, delay_ms| candidate.set_device_delay(delay_ms).map(|_| ()),
             Gate0AudioPath::teardown,
         )

@@ -1,6 +1,7 @@
 //! Group admission policy around the shared exact-output resource effects.
 //! Zone state is sampled before I/O, then checked and committed by the original
 //! owner. Cleanup receives only the acquired resources, never the group input.
+mod attach;
 pub(super) mod cleanup;
 mod outputs;
 pub(super) use outputs::BackgroundSupply;
@@ -17,7 +18,7 @@ use crate::music_player::sync::queue_depth::{
 use crate::music_player::types::{
     CommittedPreciseExecution, DeviceEligibilityResult, ExecutionLivenessScope, PreciseAttachReceipt,
     PreciseCommitStage, PreciseCommittedExecutionReceipt, PreciseDeviceDelayUs, PreciseExecutionMapping,
-    PreciseOperationGrant, PreciseOutputReservation, PrecisePrepareFailure, PreciseTransportRole,
+    PreciseOperationGrant, PreciseOutputReservation, PrecisePrepareFailure,
 };
 use crate::music_player::zone_audio_hub::ZonePlaybackTimeline;
 use futures_util::future::join_all;
@@ -51,6 +52,35 @@ pub(crate) fn hold_output_preparation(
     (notice, resume)
 }
 
+/// Immutable Zone settings shared by the reservation, its Attach operations
+/// and any late outputs handed off to member admission.
+pub(super) struct AdmissionSettings {
+    latency_limit: Option<std::num::NonZeroU32>,
+    channel_maps: lianyin_share::structs::player_state::ZoneOutputChannels,
+}
+
+impl AdmissionSettings {
+    fn capture(state: &ZoneState, targets: &[DeviceId]) -> Arc<Self> {
+        let channel_maps = targets
+            .iter()
+            .filter_map(|id| state.output_channels.get(id).map(|map| (id.clone(), map.clone())))
+            .collect();
+        Arc::new(Self {
+            latency_limit: state.output_latency_limit(),
+            channel_maps,
+        })
+    }
+
+    // A deferred member can still carry the original group's settings.
+    // Only the outputs transferring ownership now must match.
+    pub(super) fn current_for(&self, state: &ZoneState, targets: &[DeviceId]) -> bool {
+        self.latency_limit == state.output_latency_limit()
+            && targets
+                .iter()
+                .all(|id| self.channel_maps.get(id) == state.output_channels.get(id))
+    }
+}
+
 /// The facts needed by one attempt. The Zone publishes individual output
 /// invalidations until the attempt transfers its resources.
 #[derive(Clone)]
@@ -81,6 +111,12 @@ pub(super) struct PreciseOutputTermination {
     pub(super) actor_id: ActorId,
     // None proves termination of the entire original proxy/session; Some is one exact output.
     pub(super) scope: Option<RendererOutputScope>,
+}
+
+impl PreciseOutputTermination {
+    pub(super) fn matches(&self, actor: ActorId, scope: &RendererOutputScope) -> bool {
+        self.actor_id == actor && self.scope.as_ref().is_none_or(|exact| exact == scope)
+    }
 }
 
 // Business facts travel beside the exclusive resource value until group commit.
@@ -148,7 +184,12 @@ impl PreciseAdmissionInput {
         Some((start, cutoff))
     }
 
+    fn output_settings_current(&self, state: &ZoneState) -> bool {
+        self.resources.settings.current_for(state, &self.resources.target_ids)
+    }
+
     fn renew_timeline(&mut self, state: &mut ZoneState) {
+        self.resources.settings = AdmissionSettings::capture(state, &self.resources.target_ids);
         let metadata = self.resources.timeline.transport_metadata.clone();
         Zone::rebuild_zone_audio_timeline(state, metadata, Zone::monotonic_ms());
         self.resources.timeline = state
@@ -181,8 +222,9 @@ impl PreciseAdmissionInput {
 
     fn authority_current(&self) -> Result<(), PreciseCommitError> {
         if self
-            .recovery_deadline
-            .is_some_and(|d| self.resources.clock.now() >= d.expires_at)
+            .grant
+            .recovery_expires_at()
+            .is_some_and(|expires_at| self.resources.clock.now() >= expires_at)
         {
             return Err(PreciseCommitError::LivenessExpired(Vec::new()));
         }
@@ -274,7 +316,7 @@ impl PreciseAdmissionInput {
     ) -> Result<(), PreciseCommitError> {
         self.authority_current()?;
         if !Zone::precise_admission_input_is_current(state, self)
-            || state.output_latency_limit() != self.resources.latency_limit
+            || state.output_latency_limit() != self.resources.settings.latency_limit
             || outputs
                 .targets
                 .iter()
@@ -285,14 +327,9 @@ impl PreciseAdmissionInput {
         Ok(())
     }
 
-    async fn revalidate(
-        &self,
-        outputs: &PreciseAdmissionOutputs,
-        stage: PreciseCommitStage,
-    ) -> Result<(), PreciseCommitError> {
+    async fn revalidate(&self, outputs: &PreciseAdmissionOutputs) -> Result<(), PreciseCommitError> {
         self.authority_current()?;
-        outputs.revalidate_targets(stage).await?;
-        let result = outputs.revalidate_reservations(stage).await;
+        let result = outputs.revalidate_schedule().await;
         self.authority_current()?;
         result
     }
@@ -325,12 +362,7 @@ impl PreciseAdmissionInput {
                 use super::precise_source::{PreparedPreciseSource, SourceMetadata, prepare_audio_source};
                 let prepared = prepare_audio_source(
                     source.source.clone(),
-                    SourceMetadata {
-                        id: track.id,
-                        title: track.title.clone(),
-                        artist: track.artist.clone(),
-                        album: track.album.clone(),
-                    },
+                    SourceMetadata::from_track(track.id, track),
                     Some(*position_ms),
                     tokio_util::sync::CancellationToken::new(),
                     &self.source_tasks,
@@ -343,7 +375,7 @@ impl PreciseAdmissionInput {
                 )
                 .await
             };
-            match tokio::time::timeout(self.resources.remaining()?, decode).await {
+            match tokio::time::timeout(outputs.context.remaining()?, decode).await {
                 Ok(Ok(source)) => outputs.decoded_fallback = Some(source),
                 Ok(Err(error)) => {
                     let error = error.into_commit_error();
@@ -395,6 +427,7 @@ impl PreciseAdmissionInput {
         } else {
             PRECISE_COMMIT_BUDGET_MS
         };
+        let preparation_deadline = outputs.context.deadline_ms;
         let prepared = outputs
             .prepare_start(|first_ready, round_trip| {
                 let confirmation = 3 * round_trip + 2_000 / PRECISE_PRODUCER_CHUNKS_PER_SECOND as u64;
@@ -405,7 +438,7 @@ impl PreciseAdmissionInput {
                     .map_or(wait, |lead| wait.min(lead.saturating_sub(confirmation)));
                 first_ready
                     .saturating_add(wait)
-                    .min(self.resources.deadline_ms.saturating_sub(margin))
+                    .min(preparation_deadline.saturating_sub(margin))
             })
             .await?;
         let prepared_audio_us = prepared.staged_audio_us;
@@ -425,7 +458,7 @@ impl PreciseAdmissionInput {
             .min(Zone::monotonic_ms().saturating_add(PRECISE_COMMIT_BUDGET_MS));
         let mut full_window = self.use_full_start_window;
         loop {
-            if let Err(error) = self.revalidate(outputs, PreciseCommitStage::ScheduleCommit).await {
+            if let Err(error) = self.revalidate(outputs).await {
                 outputs.skip_failed(&error)?;
                 continue;
             }
@@ -476,7 +509,7 @@ impl PreciseAdmissionInput {
     }
 
     fn configured_start_lead_ms(&self, control_round_trip_ms: u64) -> Option<u64> {
-        let limit = self.resources.latency_limit?;
+        let limit = self.resources.settings.latency_limit?;
         let now = crate::music_player::sync::monotonic_clock::monotonic_usec();
         let age_ms = self
             .source_timeline
@@ -507,7 +540,7 @@ impl PreciseAdmissionInput {
             .saturating_mul(1000);
         let solo_seek_handoff = matches!(outputs.targets.as_slice(), [target] if target.reservation.output_scope().is_local())
             && !outputs.has_skipped()
-            && self.resources.latency_limit.is_none();
+            && self.resources.settings.latency_limit.is_none();
         let reused_start = if seek_handoff && !full_window && (group_seek_handoff || solo_seek_handoff) {
             self.reused_seek_start(outputs, prepared_audio_us, automatic_start_us)
         } else {
@@ -607,7 +640,7 @@ impl Zone {
             use_full_start_window: false,
             recovery_deadline,
             resources: PreciseOutputContext {
-                latency_limit: state.output_latency_limit(),
+                settings: AdmissionSettings::capture(state, &target_ids),
                 zone_id: state.zone_id.clone(),
                 lifetime: state.zone_lifetime_id,
                 initial_gains: target_ids
@@ -632,9 +665,13 @@ impl Zone {
 
     fn precise_admission_input_is_current(state: &ZoneState, input: &PreciseAdmissionInput) -> bool {
         Self::queue_candidate_is_valid(input.queue_candidate.as_ref())
-            && input.recovery_deadline.is_none_or(|deadline| {
-                Self::file_recovery_window(state) == Some(deadline) && input.resources.clock.now() < deadline.expires_at
-            })
+            && input
+                .grant
+                .recovery_expires_at()
+                .is_none_or(|expires_at| input.resources.clock.now() < expires_at)
+            && input
+                .recovery_deadline
+                .is_none_or(|deadline| Self::file_recovery_window(state) == Some(deadline))
             && state.zone_id == input.resources.zone_id
             && state.zone_lifetime_id == input.resources.lifetime
             && state.zone_audio_hub.owned_execution().is_none()
@@ -656,7 +693,7 @@ impl Zone {
         }
         let mut source = ready.outputs.decoded_fallback.take().expect("prepared fallback");
         // The same file is now decoded here. Only the delivery format changes.
-        source.source_format = state.source_preparation.source_format.take();
+        source.track_info.source_format = state.source_format_for(source.track_info.id);
         Self::install_prepared_precise_producer(state, source);
         let metadata = Self::producer_transport_metadata(state).expect("prepared background format");
         Self::rebuild_zone_audio_timeline(state, metadata, Self::monotonic_ms());
@@ -683,7 +720,7 @@ impl Zone {
         ready.outputs.reject_invalidated(&input.invalidated.lock())?;
         ready.outputs.context.remaining()?;
         if !Self::precise_admission_input_is_current(state, input)
-            || state.output_latency_limit() != input.resources.latency_limit
+            || !input.output_settings_current(state)
             || commit.acknowledgements.iter().any(|(_, _, received_at)| {
                 input.resources.clock.now()
                     >= received_at.saturating_add(std::time::Duration::from_millis(
@@ -804,6 +841,13 @@ impl Zone {
             }
         }
         Self::start_precise_liveness_loop(state, receipt.execution_id, receipt.authority_revision);
+        let mut depth_us = input.resources.queue_depth_ms.saturating_mul(1_000);
+        if commit.shortened_start {
+            // A warm seek keeps its shorter mixing horizon.
+            let now = crate::music_player::sync::monotonic_clock::monotonic_usec();
+            depth_us = depth_us.min(commit.mapping.timeline_origin_zone_us.saturating_sub(now));
+        }
+        state.audio_inputs.latency.set_file_depth_us(depth_us);
         if state.output_latency_limit().is_none() {
             for (id, ack, _) in &commit.acknowledgements {
                 state
@@ -836,6 +880,10 @@ impl Zone {
         {
             Self::restore_overlay_for_background(state);
         }
+        state
+            .output_routes
+            .headphones_disconnected
+            .retain(|id, _| !state.participants.contains(id));
         state.excluded_devices = Self::merge_excluded_devices(state, &state.participants);
         state.sync_state = if state.excluded_devices.is_empty() {
             ZoneSyncState::Locked
@@ -1421,10 +1469,7 @@ impl Zone {
                 pending
                     .bindings
                     .iter()
-                    .filter(|binding| {
-                        binding.actor.get_id() == fact.actor_id
-                            && fact.scope.as_ref().is_none_or(|scope| &binding.scope == scope)
-                    })
+                    .filter(|binding| fact.matches(binding.actor.get_id(), &binding.scope))
                     .map(|binding| binding.scope.participant_id.clone()),
             );
             pending.terminated.push(fact.clone());
@@ -1667,7 +1712,7 @@ impl Zone {
                         return None;
                     }
                     if !cancelled && Self::precise_admission_input_is_current(state, &pending.input) {
-                        Self::defer_unconfirmed_member_preparations(state, &mut ready.outputs);
+                        Self::defer_member_preparations(state, &mut ready.outputs);
                     }
                     Self::handoff_skipped_outputs(state, &mut ready.outputs, false);
                     Self::retain_precise_admission_cleanup(state, ready.outputs);
@@ -1714,9 +1759,8 @@ impl Zone {
                 );
             }
             let failed = Self::precise_failed_attempt_members(&failure, &pending.input.resources.target_ids);
-            let current_limit = state.output_latency_limit();
-            let refresh_limit = matches!(failure, PreciseCommitError::StaleExecution)
-                && current_limit != pending.input.resources.latency_limit;
+            let refresh_settings =
+                matches!(failure, PreciseCommitError::StaleExecution) && !pending.input.output_settings_current(state);
             if !cancelled
                 && scheduled
                 && !matches!(failure, PreciseCommitError::CleanupUnproven(_))
@@ -1727,7 +1771,7 @@ impl Zone {
                 return None;
             }
             if !cancelled
-                && (refresh_limit || (scheduled && !pending.input.use_full_start_window && !failed.is_empty()))
+                && (refresh_settings || (scheduled && !pending.input.use_full_start_window && !failed.is_empty()))
                 && !matches!(failure, PreciseCommitError::CleanupUnproven(_))
                 && pending.input.resources.remaining().is_ok()
                 && Self::precise_admission_input_is_current(state, &pending.input)
@@ -1745,10 +1789,9 @@ impl Zone {
                     .target_ids
                     .retain(|id| !pending.excluded.contains(id));
                 if !pending.input.resources.target_ids.is_empty()
-                    && (refresh_limit || pending.input.resources.target_ids.len() < before)
+                    && (refresh_settings || pending.input.resources.target_ids.len() < before)
                 {
-                    pending.input.use_full_start_window = scheduled && !refresh_limit;
-                    pending.input.resources.latency_limit = current_limit;
+                    pending.input.use_full_start_window = scheduled && !refresh_settings;
                     pending.input.renew_timeline(state);
                     pending.spawn_effect(None, None);
                     state.precise_playback_admission = Some(pending);

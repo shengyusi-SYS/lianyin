@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use lianyin_share::{
@@ -6,7 +6,7 @@ use lianyin_share::{
     structs::{
         audio_input::{AudioSourceKind, AudioSourceLocation, QueueAudioSource},
         invoke::{AudioSourceSelection, PlayAudioSourceQueueInvoke},
-        music::{Music, MusicMeta},
+        music::{Music, MusicId, MusicMeta},
         music_list::SourceType,
         request::SharedMusicSummary,
         zone_control::{
@@ -105,13 +105,8 @@ impl Handler {
             AudioSourceSelection::Location {
                 location: AudioSourceLocation::Url { url },
             } => {
-                let url = network_address(url)?;
-                let title = url
-                    .host_str()
-                    .context("Enter an HTTP or HTTPS audio address.")?
-                    .to_owned();
                 let mut rows = QueueRows::default();
-                rows.push(QueueAudioSource::Link { url: url.to_string() }, &title);
+                rows.push_link(network_address(url)?, None);
                 let source = ZoneQueueSource::from_scope(
                     params.guard.target.host_endpoint_id,
                     SourceType::Explicit,
@@ -125,13 +120,15 @@ impl Handler {
     }
 }
 
-struct QueueRows {
-    content: ZoneQueueSubmission,
+pub(super) struct QueueRows {
+    pub(super) content: ZoneQueueSubmission,
+    summarized: HashSet<MusicId>,
 }
 
 impl Default for QueueRows {
     fn default() -> Self {
         Self {
+            summarized: HashSet::new(),
             content: ZoneQueueSubmission {
                 summaries: Vec::new(),
                 entries: Vec::new(),
@@ -141,21 +138,29 @@ impl Default for QueueRows {
 }
 
 impl QueueRows {
+    pub(super) fn push_link(&mut self, url: url::Url, hint: Option<&str>) {
+        let title = hint.or_else(|| url.host_str()).unwrap_or_default();
+        self.push(QueueAudioSource::Link { url: url.to_string() }, title);
+    }
+
     fn push(&mut self, source: QueueAudioSource, title: &str) -> usize {
         let id = music_id(&source);
         let index = self.content.entries.len();
-        self.content.summaries.push(SharedMusicSummary::from_resolved_music(
-            id.clone(),
-            None,
-            Music {
-                meta: MusicMeta {
-                    id: id.clone(),
-                    title: title.to_owned(),
+        // Repetitions have separate occurrences but one description per source.
+        if self.summarized.insert(id.clone()) {
+            self.content.summaries.push(SharedMusicSummary::from_resolved_music(
+                id.clone(),
+                None,
+                Music {
+                    meta: MusicMeta {
+                        id: id.clone(),
+                        title: title.to_owned(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
-            },
-        ));
+            ));
+        }
         self.content.entries.push(ZoneQueueSubmissionEntry {
             local_member_id: None,
             origin: None,

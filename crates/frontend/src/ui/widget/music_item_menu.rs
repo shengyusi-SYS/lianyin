@@ -488,7 +488,7 @@ fn open_music_item_menu(
     ));
     let can_show_song_details = private_actions_allowed && item.0.live_source().is_none();
     let remote_cover = can_show_song_details
-        .then(|| sources.remote_cover_request(row, &item.0.music, true))
+        .then(|| sources.remote_cover_request(row, &item.0.music.id, &item.0.music.cover_hash, true))
         .flatten();
     if let Some(search) = search.clone().filter(|_| target.can_add_to_musiclist) {
         search_actions::load_like(&mut commands, popup, search, item.0.music.selection.clone());

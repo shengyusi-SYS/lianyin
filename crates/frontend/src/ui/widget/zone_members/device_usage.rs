@@ -64,7 +64,7 @@ fn read_device_usage(entity: Entity, device_id: String, retry: Option<Entity>) -
                     }
                     return;
                 }
-                super::dialog_surface::prepare_subtree_removal(world, entity);
+                ds::leave_dialog_subtree(world, entity);
             }
             show_known_usage(world, entity, usage.ok());
         });

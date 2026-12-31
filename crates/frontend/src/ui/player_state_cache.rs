@@ -717,8 +717,14 @@ mod tests {
             );
         }
 
-        assert!(cache.current_state().is_none());
-        assert_eq!(cache.zone_hydration_state("zone-a"), PlayerStateHydrationState::Unknown);
+        let retained = cache
+            .current_state()
+            .expect("a new output snapshot preserves the current track");
+        assert_eq!(retained.title.as_deref(), Some("Realtime Summary"));
+        assert_eq!(
+            cache.zone_hydration_state("zone-a"),
+            PlayerStateHydrationState::PlayerStateHydrated
+        );
     }
 
     #[test]
@@ -2058,6 +2064,12 @@ mod tests {
             music_id: Some(test_music_id("music-1")),
             title: Some(String::new()),
             artist: Some(String::new()),
+            source_format: Some(lianyin_share::structs::player_state::AudioPathSource {
+                rate_hz: 96_000,
+                channels: 2,
+                codec: Some("flac".into()),
+                bits_per_sample: Some(24),
+            }),
             ..Default::default()
         });
 
@@ -2077,6 +2089,7 @@ mod tests {
         assert_eq!(state.album.as_deref(), Some("Album A"));
         assert_eq!(state.cover_hash.as_deref(), Some("cover-a"));
         assert_eq!(state.quality.as_deref(), Some("FLAC"));
+        assert_eq!(state.source_format.as_ref().unwrap().rate_hz, 96_000);
 
         // The selected file can change while the requested track stays the
         // same. A complete snapshot must clear the previous file’s quality.
@@ -2093,6 +2106,7 @@ mod tests {
         );
         let state = &cache.states_by_zone["zone-a"];
         assert!(state.quality.as_deref().is_none_or(str::is_empty));
+        assert!(state.source_format.is_none());
     }
 
     #[test]

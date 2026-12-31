@@ -21,10 +21,7 @@ use lianyin_backend::lifecycle::activation_coordinator::{
     ActivationCoordinator, ActivationCoordinatorInput, ActivationOrigin, ActivationOutcome,
     ActivationRecoveryController, CommercialWarningPresentation, StartupRecoveryCommandEffect,
 };
-use lianyin_backend::lifecycle::control_socket::{ControlCommandHandler, spawn_control_socket_listener};
-use lianyin_backend::lifecycle::instance::{
-    ExistingInstancePolicy, FsInstanceLock, InstanceCoordinator, InstanceStartupDecision,
-};
+use lianyin_backend::lifecycle::instance::{ExistingInstancePolicy, InstanceCoordinator};
 use lianyin_backend::lifecycle::{activated::ActivatedRuntime, bootstrap::BootstrapRunOutcome, platform_paths};
 use lianyin_share::structs::{bootstrap::StartupRecoveryClient, emit::Emt, invoke::Ivk};
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
@@ -117,14 +114,6 @@ fn run_process(
     result
 }
 
-struct StandaloneControlHandler;
-
-impl ControlCommandHandler for StandaloneControlHandler {
-    fn activate_window(&self) -> Result<(), String> {
-        Err("standalone backend has no foreground window".to_string())
-    }
-}
-
 async fn run_backend(
     logging: Option<lianyin_logging::LogControl>,
     shutdown_signal: impl Future<Output = AnyhowResult<()>> + Send + 'static,
@@ -135,41 +124,20 @@ async fn run_backend(
         "Starting LianYin backend executable"
     );
 
-    // Step 3: 单实例协调 — desktop uses real fslock-guard
-    platform_paths::prepare_runtime_dir()
-        .map_err(|error| anyhow!("Failed to prepare backend runtime directory: {error}"))?;
-    let lock_path = platform_paths::lock_file_path();
-    if let Some(parent) = lock_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| anyhow!("Failed to prepare backend instance lock directory: {error}"))?;
-    }
-    let mut instance_lock = FsInstanceLock::new(lock_path);
-    let socket_path = platform_paths::control_socket_path()?.to_string_lossy().to_string();
-    let coordinator = match InstanceCoordinator::try_acquire_or_activate_with_policy(
-        &mut instance_lock,
-        &socket_path,
-        ExistingInstancePolicy::NoActivate,
-    ) {
-        InstanceStartupDecision::Owner(coordinator) => coordinator,
-        InstanceStartupDecision::ExistingInstanceActivated => {
-            return Err(anyhow!(
-                "This data directory already has a running host; manage it with lianyinctl or stop it before starting another host"
-            ));
-        }
-        InstanceStartupDecision::BlockingError(error) => {
-            tracing::error!(?error, "Backend instance coordination blocked");
-            return Err(anyhow!("Backend instance coordination blocked: {error:?}"));
-        }
+    let Some(mut coordinator) = InstanceCoordinator::start(ExistingInstancePolicy::NoActivate, |_| {
+        Err("standalone backend has no foreground window".to_string())
+    })
+    .map_err(|error| anyhow!("Backend instance coordination blocked: {error:?}"))?
+    else {
+        return Err(anyhow!(
+            "This data directory already has a running host; manage it with lianyinctl or stop it before starting another host"
+        ));
     };
     if let Some(logging) = &logging {
         if let Err(error) = logging.cleanup() {
             tracing::warn!(%error, "Log retention cleanup failed");
         }
     }
-    let control_socket_listener =
-        spawn_control_socket_listener(coordinator.owner_token(), socket_path, StandaloneControlHandler)
-            .map_err(|error| anyhow!("Backend control socket unavailable: {error}"))?;
-
     let shutdown = CancellationToken::new();
     let dispatcher = std::sync::Arc::new(
         CliDispatcher::starting(platform_paths::profile_hash(), shutdown.clone())
@@ -180,13 +148,7 @@ async fn run_backend(
             })
             .with_logging(logging.clone()),
     );
-    let (host, mut host_control) = match start_cli_host(dispatcher.clone(), shutdown.clone()) {
-        Ok(host) => host,
-        Err(error) => {
-            control_socket_listener.shutdown();
-            return Err(error);
-        }
-    };
+    let (host, mut host_control) = start_cli_host(dispatcher.clone(), shutdown.clone())?;
     let signal_dispatcher = dispatcher.clone();
     let signal_shutdown = shutdown.clone();
     let signal_task = tokio::spawn(async move {
@@ -232,7 +194,7 @@ async fn run_backend(
         let _storage = runtime.shutdown().await;
     }
     let signal_result = signal_task.await;
-    control_socket_listener.shutdown();
+    coordinator.stop_listening();
     drop(emt_tx);
     if tokio::time::timeout(std::time::Duration::from_secs(2), &mut emit_drain)
         .await

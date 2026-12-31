@@ -27,6 +27,10 @@ enum SupplyStage {
 }
 
 impl SupplyReplacement {
+    pub(super) fn retirement_overdue(&self) -> bool {
+        self.retiring_precise && self.expired
+    }
+
     fn cancel_preparation(&mut self) {
         match &self.stage {
             SupplyStage::Source(_) => self.stage = SupplyStage::Retiring,
@@ -83,7 +87,7 @@ impl Zone {
 
     pub(super) async fn set_preference(
         state: &mut ZoneState,
-        preference: lianyin_share::structs::player_state::ZonePreference,
+        mut preference: lianyin_share::structs::player_state::ZonePreference,
         grant: PreciseOperationGrant,
         reply: ractor::RpcReplyPort<Result<CommittedZoneTransportReplacement, PreciseCommitError>>,
     ) {
@@ -106,7 +110,17 @@ impl Zone {
             let _ = reply.send(Err(PreciseCommitError::FixedDefaultTransport));
             return;
         }
-        match crate::db::AppDb::get().set_zone_preference(&state.zone_id, grant.authority_revision(), preference) {
+        if let ZonePreference::Channels(changes) = &mut preference {
+            for map in changes.values_mut().flatten() {
+                // An unconnected port is implicit, but an empty device map is still manual.
+                map.retain(|_, sources| !sources.is_empty());
+            }
+            if let Err(error) = Self::check_channel_ports(state, changes).await {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        }
+        match crate::db::AppDb::get().set_zone_preference(&state.zone_id, grant.authority_revision(), &preference) {
             Ok(true) => {}
             Ok(false) => {
                 let _ = reply.send(Err(PreciseCommitError::StaleExecution));
@@ -118,43 +132,58 @@ impl Zone {
                 return;
             }
         }
-        // A source change affects the next selection only. Never retire an
-        // output or cancel the current preparation to publish this setting.
-        let unchanged = match preference {
+        let reply = match preference {
+            ZonePreference::Channels(changes) => {
+                // Only an audible binding needs a new execution. Source preparation
+                // reads the live map, and an in-flight Attach rechecks it at commit.
+                let restart = state.playback_intent == PlaybackState::Playing
+                    && state.zone_audio_hub.committed_execution().is_some()
+                    && state.zone_audio_hub.teardown_transaction().is_none()
+                    && changes.iter().any(|(id, map)| {
+                        state.output_channels.get(id) != map.as_ref() && state.precise_outputs.contains_key(id)
+                    });
+                lianyin_share::structs::player_state::apply_channel_changes(&mut state.output_channels, &changes);
+                // Wiring lives on the host's member details. Do not wait for a
+                // remote release or publish it on every sync snapshot.
+                let _ = reply.send(Ok(CommittedZoneTransportReplacement::accepted(
+                    Self::build_committed_sync_snapshot(state),
+                    state.playback_state,
+                )));
+                if !restart {
+                    return;
+                }
+                None
+            }
             ZonePreference::Source(value) if state.source_preference != value => {
                 state.source_preference = value;
-                let committed = Self::publish_supply_replacement(state, None).await;
-                let _ = reply.send(Ok(committed));
+                let _ = reply.send(Ok(Self::publish_supply_replacement(state, None).await));
                 return;
             }
             ZonePreference::Transport(value) if state.transport_preference != value => {
                 state.transport_preference = value;
-                false
+                let quiet = matches!(state.playback_state, PlaybackState::Paused | PlaybackState::Stopped);
+                if (quiet || state.playback_intent != PlaybackState::Playing)
+                    && state.source_preparation.replacement.is_none()
+                {
+                    let _ = reply.send(Ok(Self::publish_supply_replacement(state, None).await));
+                    return;
+                }
+                Some(reply)
             }
-            _ => true,
+            _ => {
+                let _ = reply.send(Ok(CommittedZoneTransportReplacement::accepted(
+                    Self::build_committed_sync_snapshot(state),
+                    state.playback_state,
+                )));
+                return;
+            }
         };
-        let quiet = matches!(state.playback_state, PlaybackState::Paused | PlaybackState::Stopped);
-        if unchanged {
-            let _ = reply.send(Ok(CommittedZoneTransportReplacement::accepted(
-                Self::build_committed_sync_snapshot(state),
-                state.playback_state,
-            )));
-            return;
-        }
-        if (quiet || state.playback_intent != PlaybackState::Playing) && state.source_preparation.replacement.is_none()
-        {
-            let replacement = Self::publish_supply_replacement(state, None).await;
-            let _ = reply.send(Ok(replacement));
-            return;
-        }
-        if let Some(deadline) = Self::file_recovery_window(state) {
-            state.zone_audio_hub.cancel_recovery_window(deadline.execution_id);
-        }
+        state.zone_audio_hub.cancel_source_continuation();
         Self::defer_selected_track_for_supply(state);
         Self::cancel_source_preparation(state);
         Self::cancel_precise_member_admissions(state);
         Self::replace_playback_admission_successor(state, None);
-        Self::begin_or_replace_supply_replacement(state, Some(grant), Some(reply), true).await;
+        Self::begin_or_replace_supply_replacement(state, Some(grant), reply, true).await;
         Self::emit_zone_sync_snapshot(state).await;
         Self::emit_player_state_snapshot(state, None).await;
     }
@@ -391,17 +420,14 @@ impl Zone {
         {
             tracing::debug!(zone = %state.zone_id, ?error, "supply replacement could not begin synchronized retirement");
             Self::freeze_precise_execution(state);
-            if let Some(reply) = reply {
-                let result = if configuration_committed {
-                    Ok(Self::publish_supply_replacement(state, Some(PreciseCommitError::StaleExecution)).await)
-                } else {
-                    Err(PreciseCommitError::StaleExecution)
-                };
-                let _ = reply.send(result);
+            if configuration_committed {
+                let result = Self::publish_supply_replacement(state, Some(PreciseCommitError::StaleExecution)).await;
+                if let Some(reply) = reply {
+                    let _ = reply.send(Ok(result));
+                }
             }
             return;
         }
-        Self::refresh_position_from_clock(state);
         Self::stop_position_clock(state);
         state.playback_loop.stop();
         Self::discard_ready_precise_operation(state);
@@ -418,7 +444,7 @@ impl Zone {
             stage: SupplyStage::Retiring,
             retiring_precise: state.zone_audio_hub.owned_execution().is_some(),
             needs_precise_boundary: state.zone_audio_hub.owned_execution().is_some()
-                && state.playback_intent == PlaybackState::Paused,
+                && (state.playback_intent == PlaybackState::Paused || Self::supply_queue_music_id(state).is_some()),
         });
         state.playback_state = PlaybackState::Pausing;
 
@@ -555,6 +581,16 @@ impl Zone {
         zone_lifetime_id: crate::music_player::types::ZoneLifetimeId,
         expired: bool,
     ) -> Result<(), ActorProcessingErr> {
+        let Some(pending) = state.source_preparation.replacement.as_mut() else {
+            return Ok(());
+        };
+        if pending.id != id || state.zone_lifetime_id != zone_lifetime_id {
+            return Ok(());
+        }
+        // This wake may precede admission cleanup or the last healthy receipt.
+        // Remember it before either owner can defer the handoff.
+        pending.expired |= expired;
+        let retiring = pending.retiring_precise;
         // The current admission must return its acquired outputs before the
         // latest supply intent can prepare another execution.
         if state.precise_playback_admission.is_some() {
@@ -563,13 +599,7 @@ impl Zone {
         if Self::drive_supply_source_preparation(state, id, zone_lifetime_id).await {
             return Ok(());
         }
-        if state
-            .source_preparation
-            .replacement
-            .as_ref()
-            .is_some_and(|pending| pending.id == id && pending.retiring_precise)
-            && state.zone_lifetime_id == zone_lifetime_id
-        {
+        if retiring {
             let completion = state
                 .zone_audio_hub
                 .teardown_transaction()
@@ -610,32 +640,17 @@ impl Zone {
         if matches!(pending.stage, SupplyStage::Output(_)) {
             pending.stage = SupplyStage::Retiring;
         }
-        pending.expired |= expired;
-        let expired = pending.expired;
         if matches!(pending.stage, SupplyStage::AudioInput) {
             return Ok(());
         }
-        let precise_pending = state
-            .source_preparation
-            .replacement
-            .as_ref()
-            .is_some_and(|pending| pending.retiring_precise);
-        let unproven = if precise_pending {
-            state.precise_outputs.keys().cloned().collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        if precise_pending && !expired {
+        if pending.retiring_precise && !pending.expired {
             return Ok(());
         }
-        if precise_pending {
+        if pending.retiring_precise {
             // Request failure and resource retirement are separate. Keep
             // coordinating both owners until their actual facts arrive.
-            let reply = state
-                .source_preparation
-                .replacement
-                .as_mut()
-                .and_then(|pending| pending.reply.take());
+            let reply = pending.reply.take();
+            let unproven = state.precise_outputs.keys().cloned().collect();
             let failure_changed = reply.is_some() || state.playback_state != PlaybackState::Error;
             let error = PreciseCommitError::CleanupUnproven(unproven);
             Self::fail_selected_track_waiting_for_supply(state, &error).await;
@@ -673,7 +688,7 @@ impl Zone {
             Self::finish_supply_for_selected_track(state, pending.reply).await;
             return Ok(());
         }
-        if state.playback_intent == PlaybackState::Paused && pending.needs_precise_boundary {
+        if pending.needs_precise_boundary {
             state.playback_state = PlaybackState::Error;
             state.sync_state = ZoneSyncState::Frozen;
             let replacement = Self::publish_supply_replacement(
@@ -703,28 +718,20 @@ impl Zone {
             Self::finish_quiet_supply_retirement(state, pending.reply).await;
             return Ok(());
         }
-        let reply = match pending.reply {
-            Some(reply) => reply,
-            None if pending.grant.is_some() && state.current_index.is_some() => {
-                // A stopped candidate can leave an already retired background.
-                // Its original authorized supply owner completes that background handoff.
-                let (reply, received) = tokio::sync::oneshot::channel();
-                state.source_preparation.tasks.register(tokio::spawn(async move {
-                    if let Ok(Err(error)) = received.await {
-                        tracing::warn!(?error, "background handoff after cancelled input failed");
-                    }
-                }));
-                reply.into()
-            }
-            None => {
-                state.playback_state = PlaybackState::Paused;
-                Self::emit_player_state_snapshot(state, None).await;
-                return Ok(());
-            }
-        };
+        // Input cancellations and saved wiring may leave no waiting caller.
+        // The authorized source, including a live or overlay-only lane, owns the handoff.
+        if pending.reply.is_none()
+            && (pending.grant.is_none()
+                || (Self::supply_queue_music_id(state).is_none()
+                    && state.audio_inputs.bound_lanes_for_rebuild().is_none()))
+        {
+            state.playback_state = PlaybackState::Paused;
+            Self::emit_player_state_snapshot(state, None).await;
+            return Ok(());
+        }
         // Consume the latest transport preference and playback intent now. Requeueing the
         // old user command would let it overwrite a newer Pause/Stop.
-        Self::start_supply_source_preparation(state, pending.grant, reply, state.position.current_ms).await;
+        Self::start_supply_source_preparation(state, pending.grant, pending.reply, state.position.current_ms).await;
         Ok(())
     }
 }

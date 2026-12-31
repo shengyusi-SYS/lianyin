@@ -6,6 +6,8 @@
 
 #[cfg(target_os = "ios")]
 mod ios;
+#[cfg(windows)]
+mod windows_files;
 
 use std::time::Duration;
 
@@ -13,6 +15,8 @@ use bevy::prelude::*;
 use lianyin_backend::cli::gui_host::GuiCliHost;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use lianyin_backend::cli::{invoke_client::InvokeClient, transport::CliListener};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use lianyin_backend::lifecycle::platform_paths;
 use lianyin_backend::lifecycle::startup_error;
 use lianyin_backend::lifecycle::{
     activated::ActivatedRuntime,
@@ -20,15 +24,14 @@ use lianyin_backend::lifecycle::{
         ActivationCoordinator, ActivationCoordinatorInput, ActivationOrigin, ActivationOutcome,
         ActivationRecoveryController, AndroidBackendGate, CommercialWarningPresentation, StartupRecoveryCommandEffect,
     },
-    control_socket::{ForegroundActivationSender, spawn_control_socket_listener},
-    instance::{ExistingInstancePolicy, InstanceStartupDecision},
-    platform_paths,
+    instance::{ExistingInstancePolicy, InstanceCoordinator},
     shutdown::finish_storage,
     storage::StorageOwner,
 };
 use lianyin_frontend::host_exit::{ExitControl, Progress, Stage};
+use lianyin_frontend::plugin::open_files::{self, ForegroundInbox};
 use lianyin_frontend::{FrontendStartupInput, FrontendStartupMode, FrontendStartupOptions};
-use lianyin_share::frontend_wake::FrontendWakeHandle;
+use lianyin_share::frontend_wake::ForegroundActivation;
 use lianyin_share::startup_diagnostics::{
     StartupFailureClass, StartupOutcomeClass, StartupPhase, eprintln_startup_milestone, initialize_startup_diagnostics,
 };
@@ -119,38 +122,47 @@ fn set_unpacked_windows_process_identity() -> windows::core::Result<()> {
     })
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 struct StartupLaunchOptions {
     from_autostart: bool,
     start_hidden: bool,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     test_profile: bool,
+    activation: ForegroundActivation,
 }
 
 impl StartupLaunchOptions {
-    fn parse_env() -> Self {
-        Self::parse_from(std::env::args())
-    }
-
-    fn parse_from<I, S>(args: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
+    fn parse_from(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> Self {
         let mut options = Self::default();
+        let mut positional = false;
         for arg in args.into_iter().skip(1) {
-            match arg.as_ref() {
-                "--from-autostart" => options.from_autostart = true,
-                "--start-hidden" => options.start_hidden = true,
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                "--test-profile" => options.test_profile = true,
-                _ => {}
+            let arg = arg.as_ref();
+            if !positional && arg.as_encoded_bytes().first() == Some(&b'-') {
+                match arg.to_str() {
+                    Some("--") => positional = true,
+                    Some("--from-autostart") => options.from_autostart = true,
+                    Some("--start-hidden") => options.start_hidden = true,
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    Some("--test-profile") => options.test_profile = true,
+                    _ => {}
+                }
+                continue;
             }
+            // Resolve against the sender's working directory before contacting an existing GUI.
+            if cfg!(not(any(target_os = "android", target_os = "ios"))) {
+                match std::path::absolute(arg) {
+                    Ok(path) if path.to_str().is_some() => options.activation.files.push(path),
+                    _ => options.activation.skipped_files += 1,
+                }
+            }
+        }
+        if !options.activation.is_window_only() {
+            options.start_hidden = false;
         }
         options
     }
 
-    fn frontend_options(self) -> FrontendStartupOptions {
+    fn frontend_options(&self) -> FrontendStartupOptions {
         FrontendStartupOptions {
             from_autostart: self.from_autostart,
             start_hidden: self.start_hidden,
@@ -159,20 +171,26 @@ impl StartupLaunchOptions {
     }
 }
 
-#[cfg(not(target_os = "android"))]
-fn foreground_activation_wake_for_frontend(handle: &FrontendWakeHandle) -> Option<FrontendWakeHandle> {
-    Some(handle.clone())
-}
-
-#[cfg(target_os = "android")]
-fn foreground_activation_wake_for_frontend(_handle: &FrontendWakeHandle) -> Option<FrontendWakeHandle> {
-    None
-}
-
 // 使用 bevy_main 宏自动处理 Android 入口点
 #[bevy_main]
 pub fn main() {
-    let launch_options = StartupLaunchOptions::parse_env();
+    let launch_options = StartupLaunchOptions::parse_from(std::env::args_os());
+    #[cfg(windows)]
+    let launch_options = if std::env::args_os().nth(1).is_some_and(|arg| arg == "-Embedding") {
+        match windows_files::receive() {
+            Ok(Some(activation)) => StartupLaunchOptions {
+                activation,
+                ..Default::default()
+            },
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("Could not receive Explorer selection: {error}");
+                return;
+            }
+        }
+    } else {
+        launch_options
+    };
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     // SAFETY: before creating the Bevy app, Tokio runtime, or backend threads.
     unsafe {
@@ -238,7 +256,7 @@ pub fn main() {
     // 在单独的线程中创建和运行 tokio runtime
     // 显式接收退出请求，结清 CLI 与 Invoke 再关闭后端运行期
     let (tx, rx) = crossbeam_channel::bounded(0);
-    let (startup_tx, startup_rx) = crossbeam_channel::bounded::<FrontendStartupInput>(1);
+    let (startup_tx, startup_rx) = crossbeam_channel::bounded(1);
     let (backend_done_tx, backend_done_rx) = crossbeam_channel::bounded::<()>(1);
 
     let (ivk_tx, ivk_rx) = tokio::sync::mpsc::channel::<Ivk>(32); // UI -> Background
@@ -247,8 +265,8 @@ pub fn main() {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (cli_frontend_closed_tx, cli_frontend_closed_rx) = tokio::sync::oneshot::channel::<()>();
     let (emt_tx, emt_rx) = tokio::sync::mpsc::unbounded_channel::<Emt>(); // Background -> UI
-    let (foreground_activation_tx, foreground_activation_rx) = crossbeam_channel::unbounded::<()>();
-    let frontend_wake_handle = FrontendWakeHandle::default();
+    let (sender, foreground) = open_files::channel();
+    let startup_options = launch_options.frontend_options();
     let (startup_recovery_tx, mut startup_recovery_rx) = tokio::sync::mpsc::channel::<StartupRecoveryEnvelope>(16);
     let startup_recovery_client = StartupRecoveryClient::new(startup_recovery_tx);
 
@@ -264,125 +282,30 @@ pub fn main() {
                     windows_runtime_mutex_startup_error(error),
                     ivk_tx,
                     emt_rx,
-                    foreground_activation_rx,
-                    foreground_activation_wake_for_frontend(&frontend_wake_handle),
-                    launch_options,
+                    foreground,
+                    startup_options,
                 );
                 return;
             }
         }
     };
 
-    // Step 3: 单实例协调 —— 获取 InstanceOwnerToken
-    // 桌面端使用 FsInstanceLock（fslock-guard 跨进程文件锁）；
-    // Android 使用 AndroidInstanceLock（Android 按包隔离，无需跨进程文件锁）。
-    #[cfg(not(target_os = "android"))]
-    let mut instance_lock = {
-        if let Err(error) = lianyin_backend::lifecycle::platform_paths::prepare_runtime_dir() {
-            run_blocking_error_frontend_or_native(
-                &mut logging,
-                startup_error::instance_lock_io_failed(format!(
-                    "I/O error preparing instance runtime directory: {error}"
-                )),
-                ivk_tx,
-                emt_rx,
-                foreground_activation_rx,
-                foreground_activation_wake_for_frontend(&frontend_wake_handle),
-                launch_options,
-            );
-            return;
-        }
-        let lock_path = lianyin_backend::lifecycle::platform_paths::lock_file_path();
-        if let Some(parent) = lock_path.parent()
-            && let Err(error) = std::fs::create_dir_all(parent)
-        {
-            run_blocking_error_frontend_or_native(
-                &mut logging,
-                startup_error::instance_lock_io_failed(format!("I/O error preparing instance lock directory: {error}")),
-                ivk_tx,
-                emt_rx,
-                foreground_activation_rx,
-                foreground_activation_wake_for_frontend(&frontend_wake_handle),
-                launch_options,
-            );
-            return;
-        }
-        lianyin_backend::lifecycle::instance::FsInstanceLock::new(lock_path)
-    };
-    #[cfg(target_os = "android")]
-    let mut instance_lock = lianyin_backend::lifecycle::instance::AndroidInstanceLock::default();
-    #[cfg(target_os = "ios")]
-    let socket_path = String::new();
-    #[cfg(not(target_os = "ios"))]
-    let socket_path = match lianyin_backend::lifecycle::platform_paths::control_socket_path() {
-        Ok(path) => path.to_string_lossy().to_string(),
-        Err(error) => {
-            run_blocking_error_frontend_or_native(
-                &mut logging,
-                startup_error::control_socket_unavailable(error.to_string()),
-                ivk_tx,
-                emt_rx,
-                foreground_activation_rx,
-                foreground_activation_wake_for_frontend(&frontend_wake_handle),
-                launch_options,
-            );
-            return;
-        }
-    };
-    let existing_instance_policy = if launch_options.from_autostart && launch_options.start_hidden {
+    let policy = if launch_options.from_autostart && launch_options.start_hidden {
         ExistingInstancePolicy::NoActivate
     } else {
-        ExistingInstancePolicy::ActivateWindow
+        ExistingInstancePolicy::ActivateWindow(launch_options.activation)
     };
-    let coordinator =
-        match lianyin_backend::lifecycle::instance::InstanceCoordinator::try_acquire_or_activate_with_policy(
-            &mut instance_lock,
-            &socket_path,
-            existing_instance_policy,
-        ) {
-            InstanceStartupDecision::Owner(coordinator) => coordinator,
-            InstanceStartupDecision::ExistingInstanceActivated => return,
-            InstanceStartupDecision::BlockingError(error) => {
-                run_blocking_error_frontend_or_native(
-                    &mut logging,
-                    error,
-                    ivk_tx,
-                    emt_rx,
-                    foreground_activation_rx,
-                    foreground_activation_wake_for_frontend(&frontend_wake_handle),
-                    launch_options,
-                );
-                return;
-            }
-        };
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let control_socket_listener = match spawn_control_socket_listener(
-        coordinator.owner_token(),
-        socket_path,
-        ForegroundActivationSender::with_wake(foreground_activation_tx, frontend_wake_handle.clone()),
-    ) {
-        Ok(listener) => listener,
+    let coordinator = match InstanceCoordinator::start(policy, move |request| sender.send(request)) {
+        Ok(Some(owner)) => owner,
+        Ok(None) => return,
         Err(error) => {
-            run_blocking_error_frontend_or_native(
-                &mut logging,
-                startup_error::control_socket_unavailable(error.to_string()),
-                ivk_tx,
-                emt_rx,
-                foreground_activation_rx,
-                foreground_activation_wake_for_frontend(&frontend_wake_handle),
-                launch_options,
-            );
+            run_blocking_error_frontend_or_native(&mut logging, error, ivk_tx, emt_rx, foreground, startup_options);
             return;
         }
     };
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let _ = foreground_activation_tx;
 
-    let exit = ExitControl::new(frontend_wake_handle.clone());
+    let exit = ExitControl::new(foreground.wake_handle());
     let backend_exit = exit.clone();
-    let frontend_foreground_activation_rx = foreground_activation_rx.clone();
-    let frontend_startup_wake_handle = frontend_wake_handle.clone();
 
     // Android 上需要等待 winit/NDK context 初始化完成后才启动后端
     // （cpal/oboe 需要 ndk-context，由 android-activity 在 winit 启动时初始化）
@@ -401,6 +324,7 @@ pub fn main() {
             warn!(%error, "Log retention cleanup failed");
         }
     }
+    let frontend_logging = log_control.clone();
     let backend_thread = std::thread::spawn(move || {
         // Process logging is installed before the backend thread starts.
         info!("[backend] thread started");
@@ -415,16 +339,7 @@ pub fn main() {
 
         rt.block_on(async {
             let publish_startup_failure = |error| {
-                let _ = startup_tx.send(FrontendStartupInput {
-                    logging: log_control.clone(),
-                    exit: Some(backend_exit.clone()),
-                    mode: FrontendStartupMode::BlockingError(error),
-                    bootstrap_client: None,
-                    startup_recovery_client: None,
-                    foreground_activation_rx: Some(frontend_foreground_activation_rx.clone()),
-                    foreground_activation_wake: foreground_activation_wake_for_frontend(&frontend_startup_wake_handle),
-                    startup_options: launch_options.frontend_options(),
-                });
+                let _ = startup_tx.send((FrontendStartupMode::BlockingError(error), None));
             };
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             let mut cli = {
@@ -497,18 +412,7 @@ pub fn main() {
                 if !requires_setup {
                     // ── Activated path ──
                     // Send None before waiting for Android gate so frontend can start and release it.
-                    let startup_pending_outcome = startup_tx.send(FrontendStartupInput {
-                        logging: log_control.clone(),
-                        exit: Some(backend_exit.clone()),
-                        mode: FrontendStartupMode::StartupPending,
-                        bootstrap_client: None,
-                        startup_recovery_client: Some(startup_recovery_client),
-                        foreground_activation_rx: Some(frontend_foreground_activation_rx.clone()),
-                        foreground_activation_wake: foreground_activation_wake_for_frontend(
-                            &frontend_startup_wake_handle,
-                        ),
-                        startup_options: launch_options.frontend_options(),
-                    });
+                    let startup_pending_outcome = startup_tx.send((FrontendStartupMode::StartupPending, None));
                     eprintln_startup_milestone(
                         StartupPhase::StartupPendingInputSent,
                         if startup_pending_outcome.is_ok() {
@@ -547,18 +451,7 @@ pub fn main() {
                     let bootstrap_client = handle.client.clone();
 
                     // Send BootstrapClient to main thread for frontend
-                    let _ = startup_tx.send(FrontendStartupInput {
-                        logging: log_control.clone(),
-                        exit: Some(backend_exit.clone()),
-                        mode: FrontendStartupMode::SetupHost,
-                        bootstrap_client: Some(bootstrap_client),
-                        startup_recovery_client: Some(startup_recovery_client),
-                        foreground_activation_rx: Some(frontend_foreground_activation_rx.clone()),
-                        foreground_activation_wake: foreground_activation_wake_for_frontend(
-                            &frontend_startup_wake_handle,
-                        ),
-                        startup_options: launch_options.frontend_options(),
-                    });
+                    let _ = startup_tx.send((FrontendStartupMode::SetupHost, Some(bootstrap_client)));
 
                     let bootstrap_join = handle.join();
                     tokio::pin!(bootstrap_join);
@@ -624,9 +517,7 @@ pub fn main() {
             }
         });
         drop(rt);
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        control_socket_listener.shutdown();
-        drop(instance_lock);
+        drop(coordinator);
         info!("[backend] thread exiting, runtime shut down");
         let _ = backend_done_tx.send(());
         backend_exit.complete();
@@ -636,8 +527,19 @@ pub fn main() {
     info!("[main] received tokio runtime handle");
 
     info!("Waiting for frontend startup input from backend");
+    // Only the backend's mode and optional setup client cross back. The
+    // foreground inbox has a single consumer and stays on the main thread.
     let startup = match startup_rx.recv() {
-        Ok(startup) => startup,
+        Ok((mode, bootstrap_client)) => FrontendStartupInput {
+            logging: frontend_logging,
+            exit: Some(exit.clone()),
+            startup_recovery_client: (!matches!(mode, FrontendStartupMode::BlockingError(_)))
+                .then_some(startup_recovery_client),
+            mode,
+            bootstrap_client,
+            foreground: Some(foreground),
+            startup_options,
+        },
         Err(error) => {
             show_native_blocking_error(&frontend_startup_input_closed_error(error.to_string()));
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -970,9 +872,8 @@ fn run_blocking_error_frontend_or_native(
     error: BlockingStartupError,
     ivk_tx: Sender<Ivk>,
     emt_rx: UnboundedReceiver<Emt>,
-    foreground_activation_rx: crossbeam_channel::Receiver<()>,
-    foreground_activation_wake: Option<FrontendWakeHandle>,
-    launch_options: StartupLaunchOptions,
+    foreground: ForegroundInbox,
+    startup_options: FrontendStartupOptions,
 ) {
     error!(stage = ?error.stage, origin = ?error.origin, "Application startup blocked");
     let Ok(rt) = Runtime::new() else {
@@ -994,9 +895,8 @@ fn run_blocking_error_frontend_or_native(
         mode: FrontendStartupMode::BlockingError(error),
         bootstrap_client: None,
         startup_recovery_client: None,
-        foreground_activation_rx: Some(foreground_activation_rx),
-        foreground_activation_wake,
-        startup_options: launch_options.frontend_options(),
+        foreground: Some(foreground),
+        startup_options,
     };
     #[cfg(target_os = "android")]
     lianyin_frontend::run(rt.handle().clone(), ivk_tx, emt_rx, None, startup);
@@ -1071,6 +971,18 @@ mod tests {
 
         assert!(!options.from_autostart);
         assert!(!options.start_hidden);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn startup_launch_options_forward_absolute_paths_in_order() {
+        let options =
+            StartupLaunchOptions::parse_from(["lianyin", "--start-hidden", "--", "my song.flac", "-another.wav"]);
+        assert!(!options.start_hidden);
+        assert_eq!(
+            options.activation.files,
+            ["my song.flac", "-another.wav"].map(|s| std::path::absolute(s).unwrap())
+        );
     }
 
     #[cfg(target_os = "windows")]

@@ -2,9 +2,11 @@
 
 musiclist-title = Collections
 musiclist-create = New
+musiclist-empty-local = No local collections yet
 musiclist-empty = No collections yet
 musiclist-share = Share
 musiclist-cover = Cover
+musiclist-cover-read-failed = Could not read this image. Choose another one.
 musiclist-select-image = Select image
 musiclist-delete = Delete
 music-item-add-to-musiclist = Add to collection
@@ -95,12 +97,10 @@ musiclist-field-name = Name
 musiclist-name-placeholder = Enter collection name
 musiclist-name-required = Please enter a collection name
 musiclist-field-description = Description
-musiclist-description-placeholder = Add public description...
-musiclist-description-public-hint = Public description is shared with other devices through sharing and favorite snapshots.
+musiclist-description-public-hint = Shared with the playlist
 musiclist-description-full-edition-hint = If you share this collection in the full edition, other devices can see this description.
 musiclist-field-note = Note
-musiclist-note-placeholder = Add private note...
-musiclist-note-private-hint = Private note stays on this device and is not shared or synced.
+musiclist-note-private-hint = Only visible on this device
 musiclist-save-note = Confirm
 musiclist-detail = Details
 musiclist-detail-basic = Basic
@@ -166,7 +166,7 @@ musiclist-import-no-matches-library-nonempty = No definite matches were found. A
 musiclist-import-result = Imported { $imported } tracks, skipped { $skipped } entries
 musiclist-import-no-match = No importable tracks were found in the library
 musiclist-import-unsupported-format = Only M3U and M3U8 files are supported right now
-musiclist-import-hls-unsupported = This M3U8 file looks like an HLS manifest and cannot be imported
+musiclist-import-hls-unsupported = An HLS manifest can't be imported as a playlist.
 musiclist-import-parse-failed = Failed to parse the playlist file
 musiclist-import-file-too-large = The playlist file is too large to import
 musiclist-import-file-missing = The selected playlist file no longer exists
@@ -440,10 +440,6 @@ metadata-updates-item-summary =
         [one] From { $source } · { $count } track to review
        *[other] From { $source } · { $count } tracks to review
     }
-
-metadata-updates-item-fetching = From { $source } · Loading metadata…
-
-metadata-updates-item-failed = From { $source } · Some updates failed
 
 metadata-updates-source = From
 metadata-updates-review-count = { $count } tracks to review

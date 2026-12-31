@@ -236,40 +236,37 @@ pub struct DeviceReleaseClaimBody {
     pub device_instance_id: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct AttachZoneStreamRequest {
     pub stream_id: StreamId,
     pub generation: Generation,
     pub participant_epoch: u64,
     pub device_id: String,
+    #[serde(default)]
     pub zone_id: Option<String>,
     /// Background read independently by this output; no background PCM body is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<FileSupplyDescriptor>,
     /// An old execution that this receiver explicitly retired for same-track Seek.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reuse_output_from: Option<uuid::Uuid>,
     pub transport_metadata: TransportProfileMetadata,
     /// Canonical device static delay in microseconds (`0..=5_000_000`).
+    #[serde(deserialize_with = "deserialize_device_delay_us")]
     pub device_delay_us: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_map: Option<super::audio_format::OutputChannelMap>,
     /// 目标队列深度（毫秒），已由 Zone 折叠的值。
     pub target_queue_depth_ms: i64,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AttachZoneStreamRequestWire {
-    stream_id: StreamId,
-    generation: Generation,
-    participant_epoch: u64,
-    device_id: String,
-    #[serde(default)]
-    zone_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    file: Option<FileSupplyDescriptor>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reuse_output_from: Option<uuid::Uuid>,
-    transport_metadata: TransportProfileMetadata,
-    device_delay_us: u64,
-    target_queue_depth_ms: i64,
+fn deserialize_device_delay_us<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let delay = u64::deserialize(deserializer)?;
+    if delay > 5_000_000 {
+        return Err(serde::de::Error::custom("device_delay_us must be in 0..=5_000_000"));
+    }
+    Ok(delay)
 }
 
 impl AttachZoneStreamRequest {
@@ -292,54 +289,9 @@ impl AttachZoneStreamRequest {
             reuse_output_from: None,
             transport_metadata,
             device_delay_us,
+            channel_map: None,
             target_queue_depth_ms,
         }
-    }
-}
-
-impl Serialize for AttachZoneStreamRequest {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        AttachZoneStreamRequestWire {
-            stream_id: self.stream_id,
-            generation: self.generation,
-            participant_epoch: self.participant_epoch,
-            device_id: self.device_id.clone(),
-            zone_id: self.zone_id.clone(),
-            file: self.file.clone(),
-            reuse_output_from: self.reuse_output_from,
-            transport_metadata: self.transport_metadata.clone(),
-            device_delay_us: self.device_delay_us,
-            target_queue_depth_ms: self.target_queue_depth_ms,
-        }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for AttachZoneStreamRequest {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let wire = AttachZoneStreamRequestWire::deserialize(deserializer)?;
-        if wire.device_delay_us > 5_000_000 {
-            return Err(serde::de::Error::custom("device_delay_us must be in 0..=5_000_000"));
-        }
-
-        Ok(Self {
-            stream_id: wire.stream_id,
-            generation: wire.generation,
-            participant_epoch: wire.participant_epoch,
-            device_id: wire.device_id,
-            zone_id: wire.zone_id,
-            file: wire.file,
-            reuse_output_from: wire.reuse_output_from,
-            transport_metadata: wire.transport_metadata,
-            device_delay_us: wire.device_delay_us,
-            target_queue_depth_ms: wire.target_queue_depth_ms,
-        })
     }
 }
 
@@ -522,7 +474,21 @@ pub struct OutputFramePresentation {
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputDeliveryFeedback {
+    /// Time of this sample in the Zone's presentation clock.
+    pub observed_zone_us: i64,
+    /// End of source media accepted by this output, before device conversion.
+    pub accepted_end_us: i64,
+    /// Continuously readable device audio before the first gap.
+    pub playable_us: u32,
+    /// Additional audio the renderer can accept, including neither queued nor reserved frames.
+    pub available_us: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputLatencyFeedback {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<OutputDeliveryFeedback>,
     pub muted: bool,
     pub frame: Option<OutputFramePresentation>,
     /// How far a file reader may mix ahead of its expected presentation.
@@ -585,6 +551,11 @@ pub enum RenewZoneExecutionLivenessResponse {
 #[serde(rename_all = "snake_case")]
 pub enum PlaybackOutputFailure {
     RouteInvalidated,
+    /// The current mapping was retired while this output was installed.
+    ClockInvalidated,
+    /// The feed ended before EOF or could not admit the next segment in time.
+    StreamInterrupted,
+    InvalidAudio,
     RendererTerminal,
     Source(PlaybackSourceFailure),
 }
@@ -1884,6 +1855,16 @@ mod tests {
         let request = serde_json::from_value::<AttachZoneStreamRequest>(wire.clone()).unwrap();
         assert_eq!(request.device_delay_us, 123_456);
         assert_eq!(serde_json::to_value(request).unwrap(), wire);
+
+        let mut connected = wire.clone();
+        connected["channel_map"] = json!({"1": ["L","L","FC"], "6": ["SR"]});
+        let wired = serde_json::from_value::<AttachZoneStreamRequest>(connected.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(wired).unwrap()["channel_map"],
+            json!({"1":["L","FC"],"6":["SR"]})
+        );
+        connected["channel_map"] = json!({"0":["L"]});
+        assert!(serde_json::from_value::<AttachZoneStreamRequest>(connected).is_err());
 
         for invalid in [json!(-1), json!(1.5), json!(5_000_001)] {
             let mut rejected = wire.clone();

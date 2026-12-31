@@ -134,6 +134,7 @@ struct EnumeratedLocalRuntimeInfo {
 pub(crate) enum DeviceRefreshTrigger {
     TopologyNotified,
     OutputInvalidated,
+    AudioSessionChanged,
     Poll,
 }
 
@@ -1025,6 +1026,23 @@ impl DeviceManager {
         occupancies
     }
 
+    fn default_output_channels(
+        projection: &DefaultDeviceProjectionSnapshot,
+        logical_format: Option<cpal::SupportedStreamConfig>,
+    ) -> Option<u16> {
+        // Android opens the logical default. A guessed physical device can
+        // supply a label, never the width of this stream.
+        if let Some(config) = logical_format {
+            return Some(config.channels());
+        }
+        projection
+            .default_device
+            .as_ref()
+            .filter(|_| !projection.display_device_is_inferred)
+            .and_then(|device| device.default_output_config.as_ref())
+            .map(|config| config.channels())
+    }
+
     fn build_committed_local_snapshot(state: &DeviceManagerState) -> CommittedLocalDeviceSnapshot {
         let mut devices = state
             .devices
@@ -1032,6 +1050,16 @@ impl DeviceManager {
             .map(|runtime| runtime.info.clone())
             .collect::<Vec<_>>();
         devices.sort_by(|left, right| left.id.cmp(&right.id));
+        let default_projection = Self::build_default_device_projection_snapshot(state);
+        let logical_format = if cfg!(target_os = "android") && Self::has_default_projection(state) {
+            use cpal::traits::DeviceTrait;
+            state
+                .default_cpal_device
+                .as_ref()
+                .and_then(|device| device.default_output_config().ok())
+        } else {
+            None
+        };
         CommittedLocalDeviceSnapshot {
             #[cfg(test)]
             test_ios_logical_default: state.local_audio_session.is_some(),
@@ -1051,7 +1079,8 @@ impl DeviceManager {
             devices,
             occupancies: Self::local_device_occupancies(state),
             default_occupancy: state.default_occupancy.clone(),
-            default_projection: Self::build_default_device_projection_snapshot(state),
+            default_output_channels: Self::default_output_channels(&default_projection, logical_format),
+            default_projection,
         }
     }
 
@@ -1253,12 +1282,15 @@ impl DeviceManager {
         zone_id: &str,
         device_id: &str,
     ) -> DeviceEligibilityResult {
+        let restricted_route_version = Self::output_route_policy(state, device_id)
+            .filter(|policy| policy.headphones_disconnected)
+            .map(|policy| policy.version);
         let Some(occupancy) = Self::occupancy_for_device(state, device_id) else {
             return DeviceEligibilityResult {
                 device_id: device_id.to_string(),
-                eligible: false,
                 exclusion_reason: Some(ExclusionReason::Unavailable),
-                runtime_binding_identity: None,
+                restricted_route_version,
+                ..Default::default()
             };
         };
         let runtime_binding_identity = Self::build_runtime_binding_identity(state, device_id);
@@ -1318,6 +1350,7 @@ impl DeviceManager {
         DeviceEligibilityResult {
             device_id: device_id.to_string(),
             eligible: exclusion_reason.is_none(),
+            restricted_route_version,
             exclusion_reason,
             runtime_binding_identity: exclusion_reason.is_none().then_some(runtime_binding_identity),
         }
@@ -2356,10 +2389,12 @@ impl DeviceManager {
             if previous == current {
                 continue;
             }
-            if current.is_some_and(|policy| policy.headphones_disconnected) {
+            if let Some(policy) = current.filter(|policy| policy.headphones_disconnected) {
                 removed_by_id
                     .entry(device_id.clone())
-                    .or_insert(DeviceLostReason::RuntimeRouteChanged);
+                    .or_insert(DeviceLostReason::HeadphonesDisconnected {
+                        version: Some(policy.version),
+                    });
             } else if previous.is_some_and(|policy| policy.headphones_disconnected)
                 && current.is_some_and(|policy| !policy.headphones_disconnected)
             {
@@ -2724,11 +2759,7 @@ impl Actor for DeviceManager {
             DeviceManagerMessage::RefreshDevices => {
                 tracing::debug!("DeviceManager: 刷新设备列表");
                 Self::retry_output_route_failure_deliveries(state, &myself);
-                if let Some(changed) =
-                    Self::refresh_devices(state, &myself, DeviceRefreshTrigger::TopologyNotified).await
-                {
-                    Self::commit_local_snapshot_if_ready(state, changed);
-                }
+                Self::refresh_devices(state, &myself, DeviceRefreshTrigger::TopologyNotified).await;
             }
 
             DeviceManagerMessage::ReplaceDefaultOutput {
@@ -2744,11 +2775,7 @@ impl Actor for DeviceManager {
                             .is_none_or(|actor| actor.get_id() == expected_actor_id);
                     state.default_replacement_replies.push((zone_id, reply));
                     if needs_rebuild {
-                        if let Some(changed) =
-                            Self::refresh_devices(state, &myself, DeviceRefreshTrigger::OutputInvalidated).await
-                        {
-                            Self::commit_local_snapshot_if_ready(state, changed);
-                        }
+                        Self::refresh_devices(state, &myself, DeviceRefreshTrigger::OutputInvalidated).await;
                     }
                 }
             }
@@ -2807,20 +2834,8 @@ impl Actor for DeviceManager {
                         if may_prepare_default && state.unavailable_default_relation(&zone_id, &device_id).is_some() {
                             return Some(OutputRouteResumeTarget::UnavailableRemoteDefault(device_id));
                         }
+                        let policy = Self::output_route_policy(state, &device_id)?;
                         let remote = device_id.starts_with(helpers::REMOTE_DEVICE_PREFIX);
-                        let policy = if remote {
-                            state
-                                .remote_devices
-                                .get(&device_id)
-                                .and_then(|entry| entry.info.output_route_policy)
-                        } else {
-                            state.output_route_policies.get(&device_id).map(|policy| {
-                                policy
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .snapshot()
-                            })
-                        }?;
                         policy.headphones_disconnected.then(|| OutputRouteResumeTarget::Policy {
                             device_id,
                             policy,
@@ -2884,6 +2899,9 @@ impl Actor for DeviceManager {
                 } else {
                     None
                 };
+                if reply.is_closed() {
+                    return Ok(());
+                }
                 let snapshot = state.output_route_policies.get(&device_id).map(|policy| {
                     let mut policy = policy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     policy.resume(observed_version);
@@ -3562,20 +3580,10 @@ impl Actor for DeviceManager {
             DeviceManagerMessage::ResumeRemoteRelationOutputRoute {
                 zone_id,
                 device_id,
-                operation_id,
-                observed_version,
+                resume,
                 reply,
             } => {
-                Self::begin_remote_output_route_resume(
-                    state,
-                    &myself,
-                    zone_id,
-                    device_id,
-                    operation_id,
-                    observed_version,
-                    reply,
-                )
-                .await;
+                Self::begin_remote_output_route_resume(state, &myself, zone_id, device_id, resume, reply).await;
             }
             DeviceManagerMessage::RemoteRelationOutputRouteResumed {
                 device_id,
@@ -3679,11 +3687,7 @@ impl Actor for DeviceManager {
             DeviceManagerMessage::DeviceChanged { added, removed } => {
                 tracing::info!(?added, ?removed, "设备热插拔");
                 // 收到热插拔通知后刷新设备列表
-                if let Some(changed) =
-                    Self::refresh_devices(state, &myself, DeviceRefreshTrigger::TopologyNotified).await
-                {
-                    Self::commit_local_snapshot_if_ready(state, changed);
-                }
+                Self::refresh_devices(state, &myself, DeviceRefreshTrigger::TopologyNotified).await;
             }
 
             DeviceManagerMessage::RegisterDeviceUsage { device_id, user } => {
@@ -4233,9 +4237,7 @@ impl Actor for DeviceManager {
                         }
                     }
                 }
-                if let Some(changed) = Self::refresh_devices(state, &myself, DeviceRefreshTrigger::Poll).await {
-                    Self::commit_local_snapshot_if_ready(state, changed);
-                }
+                Self::refresh_devices(state, &myself, DeviceRefreshTrigger::Poll).await;
             }
 
             DeviceManagerMessage::SetZoneManager { zone_manager } => {

@@ -7,18 +7,16 @@ use lianyin_share::structs::{
     catalog_metadata::CatalogUpdateView,
     commercial_authorization::{AssistedActivationView, CommercialAuthorizationView},
     emit::{
-        AccessRequestReceivedMsg, AccessResponseReceivedMsg, AccessRevokedMsg, ControlAuthorityChangedMsg,
-        DiscoveryCandidatesChangedMsg, FavoritedContentUpdatedMsg, LibScanProcessMsg, LibraryScrapeStatsProgressMsg,
-        LyricsAuthEpochChangedMsg, MusicMetadataUpdatedMsg, MusicScanProcessMsg, MusiclistChangedMsg,
-        RelationshipConvergenceChangedMsg, RemoteCoversDownloadedMsg, RemoteEndpointContent,
-        RemoteLibraryReadProgressMsg,
+        AccessResponseReceivedMsg, AccessRevokedMsg, ControlAuthorityChangedMsg, DiscoveryCandidatesChangedMsg,
+        FavoritedContentUpdatedMsg, LibScanProcessMsg, LibraryScrapeStatsProgressMsg, LyricsAuthEpochChangedMsg,
+        MusicMetadataUpdatedMsg, MusicScanProcessMsg, MusiclistChangedMsg, RelationshipConvergenceChangedMsg,
+        RemoteCoversDownloadedMsg, RemoteLibraryReadProgressMsg,
     },
     identity::{DeviceType, LocalIdentityInfo},
     invoke::LibraryPlayScope,
     invoke::{DiscoveredClientInfo, SourceSortDescriptor},
     library::{Library, LibraryId},
     music_list::MusicList,
-    musiclist_display::MusicListDisplayMeta,
     player_state::{PlayerState, ZoneControlAuthoritySnapshot, ZoneInfo, ZoneSyncSnapshot},
     sharing::SharingSettings,
 };
@@ -161,14 +159,6 @@ pub struct WarningEvent {
     pub args: std::collections::HashMap<String, String>,
 }
 
-/// 远程共享歌单列表更新
-#[derive(Event)]
-pub struct RemoteSharedMusiclistsChanged(pub Vec<RemoteEndpointContent<Vec<MusicListDisplayMeta>>>);
-
-/// 远程共享音乐库列表更新
-#[derive(Event)]
-pub struct RemoteSharedLibrariesChanged(pub Vec<RemoteEndpointContent<Vec<Library>>>);
-
 /// 库刮削就绪状态变化（刮削完成后通知前端刷新共享开关）
 #[derive(Event)]
 pub struct LibScrapeReadyChanged(pub Vec<Library>);
@@ -200,10 +190,6 @@ pub struct SharingSettingsUpdated(pub SharingSettings);
 /// 远端歌词授权 epoch 变化
 #[derive(Event, Clone)]
 pub struct LyricsAuthEpochChanged(pub LyricsAuthEpochChangedMsg);
-
-/// 收到远端访问请求（A 侧 UI 展示）
-#[derive(Event)]
-pub struct AccessRequestReceived(pub AccessRequestReceivedMsg);
 
 /// 收到访问审批结果（B 侧 UI 展示）
 #[derive(Event)]

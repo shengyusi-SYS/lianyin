@@ -1,7 +1,9 @@
 //! Exact output resources and bounded effects, independent of group admission policy.
 use super::*;
+use crate::music_player::types::PreciseAttachError;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::sync::atomic::AtomicBool;
+use tokio_util::sync::ReusableBoxFuture;
 
 #[derive(Clone)]
 pub(in crate::music_player::actors::zone) enum BackgroundSupply {
@@ -96,67 +98,15 @@ impl BackgroundSupply {
             .unwrap_or(mapping.track_origin_position_ms);
         Self::current(state, position)
     }
-
-    pub(in crate::music_player::actors::zone) async fn prepare_role(
-        &self,
-        device: &ActorRef<LocalDeviceMessage>,
-        reservation: &crate::music_player::types::PreciseOutputReservation,
-        metadata: &lianyin_share::structs::transport_profile::TransportProfileMetadata,
-        cancellation: Option<&CancellationToken>,
-        prepare_audio: bool,
-        reuse_output_from: Option<uuid::Uuid>,
-    ) -> Result<PreciseTransportRole, crate::music_player::types::PreciseAttachError> {
-        Ok(match self {
-            Self::Pcm { sender, .. } => PreciseTransportRole::ZoneBroadcastConsumer {
-                broadcast_sender: sender.clone(),
-                defer_start: prepare_audio,
-            },
-            Self::File {
-                source,
-                track,
-                position_ms,
-                overlays,
-            } => {
-                let input = crate::music_player::types::FileSupplyInput {
-                    source: source.source.clone(),
-                    track_id: track.id,
-                    position_ms: *position_ms,
-                };
-                let binding = reservation.output_scope();
-                let prepared = if binding.is_local() {
-                    crate::music_player::actors::local_device::OutputFile::prepare_for(
-                        device,
-                        binding,
-                        reservation.execution(),
-                        input.clone(),
-                        metadata,
-                        reuse_output_from,
-                        source.take_local(input.position_ms),
-                    )
-                    .await?
-                } else {
-                    None
-                };
-                PreciseTransportRole::File {
-                    input,
-                    clock: crate::music_player::types::FileSupplyClock::Zone,
-                    overlays: Some(overlays.clone()),
-                    prepared,
-                    admission_cancel: cancellation.cloned(),
-                    defer_start: true,
-                }
-            }
-        })
-    }
 }
 
 #[derive(Clone)]
 pub(in crate::music_player::actors::zone) struct PreciseOutputContext {
     pub(in crate::music_player::actors::zone) zone_id: ZoneId,
     pub(in crate::music_player::actors::zone) lifetime: crate::music_player::types::ZoneLifetimeId,
+    pub(in crate::music_player::actors::zone) settings: Arc<AdmissionSettings>,
     pub(in crate::music_player::actors::zone) initial_gains: HashMap<DeviceId, f32>,
     pub(in crate::music_player::actors::zone) seek_outputs: super::super::seek_output::SeekOutputs,
-    pub(in crate::music_player::actors::zone) latency_limit: Option<std::num::NonZeroU32>,
     pub(in crate::music_player::actors::zone) timeline: ZonePlaybackTimeline,
     pub(in crate::music_player::actors::zone) supply: BackgroundSupply,
     pub(in crate::music_player::actors::zone) manager: ActorRef<DeviceManagerMessage>,
@@ -170,17 +120,46 @@ pub(in crate::music_player::actors::zone) struct PreciseOutputContext {
     pub(in crate::music_player::actors::zone) cancelled: CancellationToken,
 }
 
-#[derive(Clone)]
+type AttachResult = Result<PreciseAttachReceipt, PreciseAttachError>;
+
+// Selection can stop polling a file opening. The reserved output owns its
+// original reply until member admission resumes it or exact cleanup drops it.
+enum DeferredPreparation {
+    OpeningFile {
+        deadline_ms: u64,
+        wait: ReusableBoxFuture<'static, AttachResult>,
+    },
+    UnconfirmedRemote,
+}
+
+/// Missing the first start group lets a slow output continue. Only a real
+/// binding notification can also unblock a later unconfirmed Attach.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreparationWake {
+    SelectionCutoff,
+    BindingRecovered,
+}
+
 pub(in crate::music_player::actors::zone) struct ReservedTarget {
     pub(in crate::music_player::actors::zone) receipt: crate::music_player::types::PreciseAttachReceipt,
-    pub(in crate::music_player::actors::zone) unconfirmed_remote_preparation: bool,
-    pub(in crate::music_player::actors::zone) recovery_observed: bool,
+    deferred: Option<DeferredPreparation>,
+    pub(super) wake: Option<PreparationWake>,
     session_retired: bool,
     pub(in crate::music_player::actors::zone) id: DeviceId,
     pub(in crate::music_player::actors::zone) epoch: u64,
     pub(in crate::music_player::actors::zone) identity: RuntimeBindingIdentity,
     pub(in crate::music_player::actors::zone) actor: ActorRef<LocalDeviceMessage>,
     pub(in crate::music_player::actors::zone) reservation: PreciseOutputReservation,
+}
+
+impl ReservedTarget {
+    pub(super) fn deferred(&self) -> bool {
+        self.deferred.is_some()
+    }
+
+    pub(super) fn abandon_preparation(&mut self) {
+        self.deferred = None;
+    }
 }
 
 /// Before Attach this owns only reservations. After Attach it owns the actual
@@ -208,6 +187,9 @@ impl Drop for PreciseAdmissionOutputs {
         }
         if targets.is_empty() {
             return;
+        }
+        for target in &mut targets {
+            target.abandon_preparation();
         }
         let manager = self.context.manager.clone();
         if !self.attach_started {
@@ -283,6 +265,49 @@ impl Drop for PendingReservationAcquire {
 }
 
 impl PreciseOutputContext {
+    pub(in crate::music_player::actors::zone) fn for_member(
+        state: &ZoneState,
+        id: &DeviceId,
+        scope: ExecutionLivenessScope,
+        mapping: &PreciseExecutionMapping,
+        local_delay: Option<PreciseDeviceDelayUs>,
+    ) -> Result<Self, PreciseCommitError> {
+        let timeline = state
+            .zone_audio_hub
+            .current_timeline()
+            .filter(|timeline| timeline.stream_id == scope.stream_id && timeline.generation == scope.generation)
+            .cloned()
+            .ok_or(PreciseCommitError::StaleExecution)?;
+        // A remote output's owner supplies its current delay at reservation.
+        let delays = if id.starts_with("remote:") {
+            HashMap::new()
+        } else {
+            let delay = local_delay.map_or_else(|| Zone::carried_device_delay(id), Ok)?;
+            HashMap::from([(id.clone(), delay)])
+        };
+        Ok(Self {
+            zone_id: state.zone_id.clone(),
+            lifetime: state.zone_lifetime_id,
+            settings: AdmissionSettings::capture(state, std::slice::from_ref(id)),
+            initial_gains: HashMap::new(),
+            seek_outputs: Default::default(),
+            timeline,
+            supply: BackgroundSupply::at_current_position(state, mapping)?,
+            manager: state
+                .device_manager
+                .clone()
+                .ok_or(PreciseCommitError::NoReadyParticipants)?,
+            zone: state.myself.clone(),
+            target_ids: vec![id.clone()],
+            epochs: HashMap::from([(id.clone(), scope.participant_epoch)]),
+            delays,
+            queue_depth_ms: Zone::carried_target_queue_depth_ms(state, id),
+            deadline_ms: Zone::monotonic_ms().saturating_add(PRECISE_PREPARE_BUDGET_MS),
+            clock: state.zone_audio_hub.lifecycle_clock(),
+            cancelled: CancellationToken::new(),
+        })
+    }
+
     pub(in crate::music_player::actors::zone) fn remaining(&self) -> Result<std::time::Duration, PreciseCommitError> {
         if self.cancelled.is_cancelled() {
             return Err(PreciseCommitError::StaleExecution);
@@ -359,115 +384,133 @@ impl PreciseOutputContext {
 
     pub(in crate::music_player::actors::zone) async fn reserve(self) -> PreciseAdmissionReservation {
         let mut excluded = HashSet::new();
-        let outputs = async {
-            let selected = self.targets(&self.target_ids, None, &mut excluded).await?;
-            let mut outputs = PreciseAdmissionOutputs {
-                context: self,
-                targets: Vec::new(),
-                skipped: Vec::new(),
-                attach_started: false,
-                schedule_sent: AtomicBool::new(false),
-                transferred: false,
-                original_failure: None,
-                decoded_fallback: None,
-                retired_sessions: Vec::new(),
-            };
-            let mut failures = Vec::new();
-            for (id, epoch, identity, actor) in selected {
-                if Zone::precise_participant_format_admission(&id, &outputs.context.timeline.transport_metadata)
-                    .is_err()
-                {
-                    excluded.insert(id);
-                    continue;
-                }
-                let execution = StreamExecutionTuple::new(
-                    outputs.context.timeline.stream_id,
-                    outputs.context.timeline.generation,
-                    epoch,
-                );
-                let output_scope = Zone::precise_output_scope_for(
-                    &outputs.context.zone_id,
-                    outputs.context.lifetime,
-                    &id,
-                    &identity,
-                    execution,
-                );
-                let remaining = outputs.context.remaining()?;
-                let mut pending = PendingReservationAcquire {
-                    manager: outputs.context.manager.clone(),
-                    output_scope: output_scope.clone(),
-                    identity: identity.clone(),
-                    execution,
-                    armed: true,
-                };
-                let reservation = tokio::time::timeout(remaining, async {
-                    call!(outputs.context.manager, |reply| {
-                        DeviceManagerMessage::AcquirePreciseOutputReservation {
-                            output_scope: output_scope.clone(),
-                            runtime_binding_identity: identity.clone(),
-                            execution,
-                            reply,
-                        }
-                    })
-                })
-                .await;
-                match reservation {
-                    Ok(Ok(Ok(reservation))) => {
-                        outputs.targets.push(ReservedTarget {
-                            unconfirmed_remote_preparation: false,
-                            recovery_observed: false,
-                            session_retired: false,
-                            receipt: Default::default(),
-                            id,
-                            epoch,
-                            identity,
-                            actor,
-                            reservation,
-                        });
-                        pending.armed = false;
-                    }
-                    Ok(Ok(Err(reason))) => {
-                        pending.armed = false;
-                        failures.push(PrecisePrepareFailure {
-                            device_id: id,
-                            stage: PreciseCommitStage::Attach,
-                            admission_reason: Some(reason),
-                            output_route_reason: None,
-                        });
-                    }
-                    _ => {
-                        return Err(PreciseCommitError::CommitIncomplete(vec![PrecisePrepareFailure {
-                            device_id: id,
-                            stage: PreciseCommitStage::Attach,
-                            admission_reason: Some(ExclusionReason::LeaseExpired),
-                            output_route_reason: None,
-                        }]));
-                    }
-                }
-            }
-            if outputs.targets.is_empty() {
-                return Err(if failures.is_empty() {
-                    PreciseCommitError::NoReadyParticipants
-                } else {
-                    PreciseCommitError::CommitIncomplete(failures)
-                });
-            }
-            // Freeze owner configuration for admitted outputs before any Attach.
-            outputs.context.remaining()?;
-            let remote_delays = Zone::remote_device_delays(
-                &outputs.context.manager,
-                &outputs.pending_ids(),
-                outputs.context.deadline_ms,
-            )
-            .await?;
-            outputs.context.remaining()?;
-            outputs.context.delays.extend(remote_delays);
-            // Unsupported targets were never acquired. Healthy admitted targets can
-            // continue, exactly as in the original format-admission behavior.
-            Ok(outputs)
+        let mut outputs = self.reserve_targets(&mut excluded).await;
+        // Only asynchronous file preparation gets the extra media window.
+        if let Ok(outputs) = &mut outputs
+            && matches!(outputs.context.supply, BackgroundSupply::File { .. })
+        {
+            outputs.context.deadline_ms = outputs
+                .context
+                .deadline_ms
+                .saturating_add(crate::music_player::selection::SOURCE_PREPARATION_TIMEOUT.as_millis() as u64);
         }
-        .await;
         PreciseAdmissionReservation { excluded, outputs }
+    }
+
+    /// Delay changes replace one active binding in the current execution.
+    /// Their original short commit window starts after teardown of the old binding.
+    pub(in crate::music_player::actors::zone) async fn reserve_delay_change(
+        mut self,
+    ) -> Result<PreciseAdmissionOutputs, PreciseCommitError> {
+        self.deadline_ms = Zone::monotonic_ms().saturating_add(PRECISE_COMMIT_BUDGET_MS);
+        self.reserve_targets(&mut HashSet::new()).await
+    }
+
+    async fn reserve_targets(
+        self,
+        excluded: &mut HashSet<DeviceId>,
+    ) -> Result<PreciseAdmissionOutputs, PreciseCommitError> {
+        let selected = self.targets(&self.target_ids, None, excluded).await?;
+        let mut outputs = PreciseAdmissionOutputs {
+            context: self,
+            targets: Vec::new(),
+            skipped: Vec::new(),
+            attach_started: false,
+            schedule_sent: AtomicBool::new(false),
+            transferred: false,
+            original_failure: None,
+            decoded_fallback: None,
+            retired_sessions: Vec::new(),
+        };
+        let mut failures = Vec::new();
+        for (id, epoch, identity, actor) in selected {
+            if Zone::precise_participant_format_admission(&id, &outputs.context.timeline.transport_metadata).is_err() {
+                excluded.insert(id);
+                continue;
+            }
+            let execution = StreamExecutionTuple::new(
+                outputs.context.timeline.stream_id,
+                outputs.context.timeline.generation,
+                epoch,
+            );
+            let output_scope = Zone::precise_output_scope_for(
+                &outputs.context.zone_id,
+                outputs.context.lifetime,
+                &id,
+                &identity,
+                execution,
+            );
+            let remaining = outputs.context.remaining()?;
+            let mut pending = PendingReservationAcquire {
+                manager: outputs.context.manager.clone(),
+                output_scope: output_scope.clone(),
+                identity: identity.clone(),
+                execution,
+                armed: true,
+            };
+            let reservation = tokio::time::timeout(remaining, async {
+                call!(outputs.context.manager, |reply| {
+                    DeviceManagerMessage::AcquirePreciseOutputReservation {
+                        output_scope: output_scope.clone(),
+                        runtime_binding_identity: identity.clone(),
+                        execution,
+                        reply,
+                    }
+                })
+            })
+            .await;
+            match reservation {
+                Ok(Ok(Ok(reservation))) => {
+                    outputs.targets.push(ReservedTarget {
+                        deferred: None,
+                        wake: None,
+                        session_retired: false,
+                        receipt: Default::default(),
+                        id,
+                        epoch,
+                        identity,
+                        actor,
+                        reservation,
+                    });
+                    pending.armed = false;
+                }
+                Ok(Ok(Err(reason))) => {
+                    pending.armed = false;
+                    failures.push(PrecisePrepareFailure {
+                        device_id: id,
+                        stage: PreciseCommitStage::Attach,
+                        admission_reason: Some(reason),
+                        output_route_reason: None,
+                    });
+                }
+                _ => {
+                    return Err(PreciseCommitError::CommitIncomplete(vec![PrecisePrepareFailure {
+                        device_id: id,
+                        stage: PreciseCommitStage::Attach,
+                        admission_reason: Some(ExclusionReason::LeaseExpired),
+                        output_route_reason: None,
+                    }]));
+                }
+            }
+        }
+        if outputs.targets.is_empty() {
+            return Err(if failures.is_empty() {
+                PreciseCommitError::NoReadyParticipants
+            } else {
+                PreciseCommitError::CommitIncomplete(failures)
+            });
+        }
+        // Freeze owner configuration for admitted outputs before any Attach.
+        outputs.context.remaining()?;
+        let remote_delays = Zone::remote_device_delays(
+            &outputs.context.manager,
+            &outputs.pending_ids(),
+            outputs.context.deadline_ms,
+        )
+        .await?;
+        outputs.context.remaining()?;
+        outputs.context.delays.extend(remote_delays);
+        Ok(outputs)
     }
 }
 impl PreciseAdmissionOutputs {
@@ -485,6 +528,7 @@ impl PreciseAdmissionOutputs {
     }
     pub(in crate::music_player::actors::zone) fn bindings(&self) -> impl Iterator<Item = PreciseOutputBinding> + '_ {
         self.targets.iter().map(|target| PreciseOutputBinding {
+            device_delay: self.context.delays.get(&target.id).copied(),
             observation: None,
             device_format: target.receipt.device_format.clone(),
             facts: target.receipt.facts.clone(),
@@ -493,6 +537,16 @@ impl PreciseAdmissionOutputs {
             scope: target.reservation.output_scope().clone(),
             execution: target.reservation.execution(),
         })
+    }
+
+    pub(in crate::music_player::actors::zone) fn member_epoch(
+        &self,
+        id: &DeviceId,
+        actor_id: ActorId,
+        identity: &RuntimeBindingIdentity,
+    ) -> Option<u64> {
+        let [target] = self.targets.as_slice() else { return None };
+        (&target.id == id && target.actor.get_id() == actor_id && &target.identity == identity).then_some(target.epoch)
     }
 
     pub(in crate::music_player::actors::zone) fn consume_output_termination(
@@ -504,11 +558,7 @@ impl PreciseAdmissionOutputs {
         }
         let manager = &self.context.manager;
         let mut retain_live = |target: &ReservedTarget| {
-            let terminated = target.actor.get_id() == fact.actor_id
-                && fact
-                    .scope
-                    .as_ref()
-                    .is_none_or(|scope| target.reservation.output_scope() == scope);
+            let terminated = fact.matches(target.actor.get_id(), target.reservation.output_scope());
             if terminated {
                 let _ = manager.cast(DeviceManagerMessage::ReleasePreciseOutputReservation {
                     reservation: target.reservation.clone(),
@@ -573,7 +623,7 @@ impl PreciseAdmissionOutputs {
             if bindings.iter().any(|binding| {
                 binding.scope == *target.reservation.output_scope() && binding.actor.get_id() == target.actor.get_id()
             }) {
-                target.recovery_observed = true;
+                target.wake = Some(PreparationWake::BindingRecovered);
             }
         }
     }
@@ -611,7 +661,7 @@ impl PreciseAdmissionOutputs {
 
     pub(super) async fn clear_selected(&mut self, ids: &[DeviceId]) -> Vec<DeviceId> {
         for target in self.targets.iter_mut().filter(|target| ids.contains(&target.id)) {
-            target.unconfirmed_remote_preparation = false;
+            target.abandon_preparation();
         }
         let scopes = self
             .targets
@@ -662,21 +712,46 @@ impl PreciseAdmissionOutputs {
         }
     }
 
-    pub(in crate::music_player::actors::zone) fn take_unconfirmed_remote_preparations(&mut self) -> Vec<Self> {
-        let targets: Vec<_> = self
-            .targets
-            .extract_if(.., |target| target.unconfirmed_remote_preparation)
-            .collect();
+    /// Only an in-flight file opening can transfer its reservation. A lost
+    /// remote reply still requires a replacement under a new participant epoch.
+    pub(in crate::music_player::actors::zone) fn resume_file_opening(&mut self) -> bool {
+        let [target] = self.targets.as_mut_slice() else {
+            return false;
+        };
+        let Some(DeferredPreparation::OpeningFile { deadline_ms, .. }) = &target.deferred else {
+            return false;
+        };
+        self.context.deadline_ms = *deadline_ms;
+        self.context.cancelled = CancellationToken::new();
+        true
+    }
+
+    pub(in crate::music_player::actors::zone) fn take_binding_recovery(&mut self) -> bool {
+        let [target] = self.targets.as_mut_slice() else {
+            return false;
+        };
+        target.wake.take() == Some(PreparationWake::BindingRecovered)
+    }
+
+    pub(in crate::music_player::actors::zone) fn unconfirmed_remote(&self) -> bool {
+        matches!(self.targets.as_slice(), [target] if matches!(target.deferred, Some(DeferredPreparation::UnconfirmedRemote)))
+    }
+
+    pub(super) fn take_deferred_preparations(&mut self) -> Vec<Self> {
+        let targets: Vec<_> = self.targets.extract_if(.., |target| target.deferred()).collect();
         targets
             .into_iter()
             .map(|target| self.with_targets(vec![target]))
             .collect()
     }
 
-    pub(in crate::music_player::actors::zone) async fn revalidate_targets(
-        &self,
-        stage: PreciseCommitStage,
-    ) -> Result<(), PreciseCommitError> {
+    pub(super) async fn revalidate_schedule(&self) -> Result<(), PreciseCommitError> {
+        self.revalidate_targets().await?;
+        self.revalidate_reservations().await
+    }
+
+    async fn revalidate_targets(&self) -> Result<(), PreciseCommitError> {
+        let stage = PreciseCommitStage::ScheduleCommit;
         self.context.remaining()?;
         let ids = self.pending_ids();
         let current = self.context.targets(&ids, Some(stage), &mut HashSet::new()).await?;
@@ -713,10 +788,8 @@ impl PreciseAdmissionOutputs {
         Ok(())
     }
 
-    pub(in crate::music_player::actors::zone) async fn revalidate_reservations(
-        &self,
-        stage: PreciseCommitStage,
-    ) -> Result<(), PreciseCommitError> {
+    async fn revalidate_reservations(&self) -> Result<(), PreciseCommitError> {
+        let stage = PreciseCommitStage::ScheduleCommit;
         let remaining = self.context.remaining()?;
         let results = join_all(self.targets.iter().map(|target| async move {
             let result = tokio::time::timeout(remaining, async {
@@ -757,20 +830,43 @@ impl PreciseAdmissionOutputs {
         Ok(())
     }
 
-    pub(in crate::music_player::actors::zone) async fn attach(
-        &mut self,
-        prepare_audio: bool,
-    ) -> Result<(), PreciseCommitError> {
+    pub(in crate::music_player::actors::zone) async fn prepare_member(&mut self) -> Result<(), PreciseCommitError> {
         self.context.remaining()?;
         self.attach_started = true;
         let [target] = self.targets.as_mut_slice() else {
             return Err(PreciseCommitError::NoReadyParticipants);
         };
-        let result = self.context.attach_target(target, prepare_audio).await;
+        let result = self.context.attach_target(target, false).await;
+        self.context.deadline_ms = self
+            .context
+            .deadline_ms
+            .min(Zone::monotonic_ms().saturating_add(PRECISE_PREPARE_BUDGET_MS));
         if target.session_retired {
             self.retired_sessions.extend(self.bindings().collect::<Vec<_>>());
         }
-        result
+        result?;
+        self.revalidate_schedule().await
+    }
+
+    pub(in crate::music_player::actors::zone) async fn schedule_member(
+        &self,
+        scope: ExecutionLivenessScope,
+        mapping: &PreciseExecutionMapping,
+    ) -> Result<(ExecutionLivenessAck, PreciseLifecycleInstant), PreciseCommitError> {
+        let acknowledgements = self
+            .confirm_schedule(
+                scope.execution_id,
+                scope.authority_revision,
+                mapping,
+                true,
+                None,
+                || self.context.remaining().map(drop),
+            )
+            .await?;
+        let [(_, ack, received_at)]: [_; 1] = acknowledgements
+            .try_into()
+            .map_err(|_| PreciseCommitError::StaleExecution)?;
+        Ok((ack, received_at))
     }
 
     /// Selection races complete output preparations, not Attach acknowledgements.
@@ -783,6 +879,14 @@ impl PreciseAdmissionOutputs {
         self.attach_started = true;
         let context = &self.context;
         let stage_audio = matches!(context.supply, BackgroundSupply::Pcm { prefix: Some(_), .. });
+        if matches!(context.supply, BackgroundSupply::File { .. }) {
+            for target in &mut self.targets {
+                target.deferred = Some(DeferredPreparation::OpeningFile {
+                    deadline_ms: context.deadline_ms,
+                    wait: ReusableBoxFuture::new(context.open_output(target, false)),
+                });
+            }
+        }
         let mut preparing: FuturesUnordered<_> = self
             .targets
             .iter_mut()
@@ -848,9 +952,9 @@ impl PreciseAdmissionOutputs {
             if ready.contains(&target.id) {
                 return false;
             }
-            // A selection cutoff is independent of device availability. Ask
-            // the member path to continue this output against the live cursor.
-            target.recovery_observed = !failures.iter().any(|failure| failure.device_id == target.id);
+            if !failures.iter().any(|failure| failure.device_id == target.id) {
+                target.wake = Some(PreparationWake::SelectionCutoff);
+            }
             true
         }));
         Ok(PreparedOutputBatch {
@@ -909,14 +1013,12 @@ impl PreciseAdmissionOutputs {
         if !unconfirmed.is_empty() {
             return Err(PreciseCommitError::CommitIncomplete(unconfirmed));
         }
-        self.revalidate_targets(PreciseCommitStage::ScheduleCommit).await?;
-        self.revalidate_reservations(PreciseCommitStage::ScheduleCommit).await?;
+        self.revalidate_schedule().await?;
         still_current()?;
         let acknowledgements = self.renew(execution_id, revision, joining).await;
         still_current()?;
         let acknowledgements = acknowledgements?;
-        self.revalidate_targets(PreciseCommitStage::ScheduleCommit).await?;
-        self.revalidate_reservations(PreciseCommitStage::ScheduleCommit).await?;
+        self.revalidate_schedule().await?;
         still_current()?;
         Ok(acknowledgements)
     }
@@ -988,7 +1090,7 @@ impl PreciseAdmissionOutputs {
                         session_id: target.reservation.output_scope().session_id(),
                         scope,
                         output_budget: Some(
-                            if self.context.latency_limit.is_some()
+                            if self.context.settings.latency_limit.is_some()
                                 || joining_running_stream
                                 || !super::super::device::is_local_device(&target.id)
                             {
@@ -1011,7 +1113,7 @@ impl PreciseAdmissionOutputs {
                         && ack.participant_epoch == scope.participant_epoch
                         && ack.execution_id == scope.execution_id
                         && ack.authority_revision == scope.authority_revision
-                        && (self.context.latency_limit.is_none()
+                        && (self.context.settings.latency_limit.is_none()
                             || ack.latency.is_some_and(|feedback| feedback.muted)) =>
                 {
                     Some(ack)
@@ -1046,110 +1148,30 @@ type ScheduleReply = tokio::sync::oneshot::Receiver<anyhow::Result<()>>;
 
 impl PreciseOutputContext {
     async fn attach_target(&self, target: &mut ReservedTarget, prepare_audio: bool) -> Result<(), PreciseCommitError> {
-        use crate::music_player::types::PreciseAttachError;
-        let result = match self.remaining() {
-            Ok(remaining) => tokio::time::timeout(remaining, async {
-                let source_preparation = std::time::Instant::now();
-                let offer = self.seek_outputs.get(&target.id);
-                let reuse_output_from =
-                    offer.and_then(|offer| offer.execution_for(&target.actor, target.reservation.output_scope()));
-                let transport_role = tokio::select! {
-                    biased;
-                    _ = self.cancelled.cancelled() => {
-                        return Err(crate::music_player::types::PreciseAttachError::LeaseExpired);
-                    }
-                    prepared = self.supply.prepare_role(
-                        &target.actor,
-                        &target.reservation,
-                        &self.timeline.transport_metadata,
-                        Some(&self.cancelled),
-                        prepare_audio,
-                        reuse_output_from,
-                    ) => prepared?,
-                };
-                let remaining = self
-                    .remaining()
-                    .map_err(|_| crate::music_player::types::PreciseAttachError::LeaseExpired)?;
-                if !super::super::device::is_local_device(&target.id) {
-                    target
-                        .actor
-                        .cast(LocalDeviceMessage::SetZoneRef {
-                            session_id: SessionId::remote_proxy_ignored(),
-                            zone_ref: self.zone.clone(),
-                        })
-                        .map_err(|_| crate::music_player::types::PreciseAttachError::LeaseExpired)?;
-                }
-                let attach_started = std::time::Instant::now();
-                // A dropped wait can still leave a preparation on the receiver.
-                target.unconfirmed_remote_preparation = !target.reservation.output_scope().is_local();
-                let mut receipt = target
-                    .actor
-                    .call(
-                        |reply| LocalDeviceMessage::AttachZoneStream {
-                            session_id: target.reservation.output_scope().session_id(),
-                            output_scope: target.reservation.output_scope().clone(),
-                            stream_id: self.timeline.stream_id,
-                            generation: self.timeline.generation,
-                            participant_epoch: target.epoch,
-                            runtime_binding_identity: target.identity.clone(),
-                            reservation_manager: self.manager.clone(),
-                            output_reservation: target.reservation.clone(),
-                            transport_role,
-                            transport_metadata: self.timeline.transport_metadata.clone(),
-                            device_delay: self.delays[&target.id],
-                            target_queue_depth_ms: self.queue_depth_ms,
-                            reuse_output_from,
-                            reply,
-                        },
-                        Some(remaining),
-                    )
-                    .await
-                    .map_err(|_| {
-                        tracing::debug!(reason = "actor_call_failed", "Precise Attach attempt did not return");
-                        crate::music_player::types::PreciseAttachError::LeaseExpired
-                    })?
-                    .success_or(crate::music_player::types::PreciseAttachError::LeaseExpired)??;
-                if target.reservation.output_scope().is_local() {
-                    receipt.control_round_trip_us = u32::try_from(attach_started.elapsed().as_micros()).ok();
-                }
-                if let Some(offer) = offer
-                    && reuse_output_from.is_some()
-                {
-                    tracing::debug!(
-                        event = "precise_seek_output_prepared",
-                        stream_id = %self.timeline.stream_id,
-                        source_role_us = attach_started.duration_since(source_preparation).as_micros() as u64,
-                        attachment_us = attach_started.elapsed().as_micros() as u64,
-                        control_round_trip_us = ?receipt.control_round_trip_us,
-                        "Seek output is ready for scheduling"
-                    );
-                    offer.claim_finished();
-                }
-                Ok(receipt)
-            })
-            .await
-            .inspect_err(|_| tracing::debug!(reason = "prepare_timeout", "Precise Attach attempt did not return"))
-            .unwrap_or(Err(crate::music_player::types::PreciseAttachError::LeaseExpired)),
-            Err(_) => {
-                tracing::debug!(
-                    reason = "prepare_budget_exhausted",
-                    "Precise Attach attempt did not start"
-                );
-                Err(crate::music_player::types::PreciseAttachError::LeaseExpired)
-            }
+        let remote = !target.reservation.output_scope().is_local();
+        let result = if let Some(DeferredPreparation::OpeningFile { wait, .. }) = &mut target.deferred {
+            wait.await
+        } else {
+            // A dropped remote wait can still leave a preparation on the receiver.
+            target.deferred = remote.then_some(DeferredPreparation::UnconfirmedRemote);
+            self.open_output(target, prepare_audio).await
         };
+        target.deferred = None;
         match result {
             Ok(receipt) => {
-                target.unconfirmed_remote_preparation = false;
                 target.receipt = receipt;
                 Ok(())
             }
             Err(error) => {
                 target.session_retired = error == PreciseAttachError::SessionRetired;
-                target.unconfirmed_remote_preparation &= matches!(
-                    error,
-                    PreciseAttachError::UnconfirmedRemotePreparation | PreciseAttachError::LeaseExpired
-                );
+                if remote
+                    && matches!(
+                        error,
+                        PreciseAttachError::UnconfirmedRemotePreparation | PreciseAttachError::LeaseExpired
+                    )
+                {
+                    target.deferred = Some(DeferredPreparation::UnconfirmedRemote);
+                }
                 Err(match error {
                     PreciseAttachError::Source(failure) => PreciseCommitError::SourceFailure(failure),
                     _ => Self::attach_failure(target, Some(error)),
@@ -1242,4 +1264,27 @@ pub(super) struct PreparedOutputBatch {
     pub(super) first_ready_ms: u64,
     pub(super) staged_audio_us: Option<u128>,
     pub(super) round_trip_ms: u64,
+}
+
+#[cfg(all(test, not(feature = "local-preview")))]
+#[tokio::test]
+async fn deferred_file_handoff_carries_only_a_matching_recovery_once() {
+    let mut outputs = super::super::tests::reserve_member_for_handoff().await;
+    let binding = outputs.bindings().next().unwrap();
+    let mut stale = binding.clone();
+    stale.scope.attempt_id = uuid::Uuid::now_v7();
+    for observed in [&stale, &binding] {
+        let mut target = outputs.targets.pop().unwrap();
+        target.wake = Some(PreparationWake::SelectionCutoff);
+        target.deferred = Some(DeferredPreparation::OpeningFile {
+            deadline_ms: outputs.context.deadline_ms,
+            wait: ReusableBoxFuture::new(std::future::pending()),
+        });
+        outputs.skipped.push(target);
+        outputs.observe_recovered_outputs(std::slice::from_ref(observed));
+        outputs = outputs.take_skipped().unwrap();
+        assert!(outputs.resume_file_opening());
+        assert_eq!(outputs.take_binding_recovery(), observed == &binding);
+        assert!(!outputs.take_binding_recovery());
+    }
 }

@@ -116,24 +116,31 @@ impl PageNavigator<'_> {
         self.state.pending = true;
         Ok(request)
     }
+    pub(super) fn awaiting_host(&self) -> bool {
+        self.state
+            .handle
+            .and_then(|handle| self.snapshots.get(handle))
+            .is_none_or(|snapshot| matches!(snapshot.availability(), RouterAvailability::AwaitingHost))
+    }
     /// Read the router's authoritative history; callers only compare business identity.
     pub(crate) fn previous_location(&self) -> Option<&RouteLocation> {
         let history = self.snapshots.get(self.state.handle?)?.history();
         history.entries().get(history.cursor()?.checked_sub(1)?)
     }
     pub fn back(&mut self) -> bool {
-        let Some(handle) = self.state.handle else {
-            return false;
-        };
+        self.back_request().is_some()
+    }
+    pub(crate) fn back_request(&mut self) -> Option<NavigationRequestId> {
+        let handle = self.state.handle?;
         match self.navigation.back(handle) {
             Ok(request) => {
                 self.state.last_request = Some(request);
                 self.state.pending = true;
-                true
+                Some(request)
             }
             Err(error) => {
                 debug!(?error, "page back was not admitted");
-                false
+                None
             }
         }
     }

@@ -48,11 +48,9 @@ pub(super) fn mount(
     let settings = world
         .spawn((
             Name::new("nav-settings"),
-            ds::icon_button_root(i18n.t("nav-settings"), ButtonKind::Ghost),
+            ds::icon_button_bundle(i18n.t("nav-settings"), icons.settings(), ButtonKind::Ghost),
             ShellGlassPane::Navigation,
-            Node::default(),
             PageLink::push(page_location(R_SETTINGS, PageArgs::new())),
-            children![ds::button_icon(icons.settings())],
         ))
         .id();
     world
@@ -76,9 +74,7 @@ pub(super) fn layout_insets(metrics: Res<ShellToolbarMetrics>, mut pages: Query<
 
 pub(super) fn project(
     metrics: Res<ShellToolbarMetrics>,
-    navigation: Res<PageNavigationState>,
-    motion: Res<ShellMotion>,
-    scrub: Res<navigation_scrub::ShellScrub>,
+    blend: Res<navigation::ToolbarBlend>,
     queue: Query<(Entity, Ref<QueueToolbar>, &Children)>,
     disabled: Query<Has<bevy::ui::InteractionDisabled>>,
     mut commands: Commands,
@@ -88,32 +84,20 @@ pub(super) fn project(
     mut transforms: Query<&mut UiTransform>,
 ) {
     let Ok((entity, bar)) = bars.single() else { return };
-    if !navigation.is_changed()
+    if !blend.is_changed()
         && !metrics.is_changed()
         && !bar.is_added()
-        && !motion.is_changed()
-        && !scrub.is_changed()
         && !queue.iter().any(|(_, bar, ..)| bar.is_added())
     {
         return;
     }
-    let route = navigation
-        .current()
-        .map(|page| page.route_id.as_str())
-        .unwrap_or_default();
-    let slot = navigation_motion::toolbar_slot(route);
-    let moving = motion.is_active() || scrub.is_moving();
-    let offset = |index| {
-        scrub
-            .toolbar_offset(index)
-            .or_else(|| motion.toolbar_offset(index))
-            .unwrap_or(if slot == Some(index) { 0. } else { 1. })
-    };
-    let share = |x: f32| (1. - x.abs()).max(0.);
-    let queue_x = offset(2);
-    let queue_share = share(queue_x);
-    let search_share = (share(offset(0)) + share(offset(1))).min(1.);
-    let settings_amount = (search_share + share(offset(3)) - queue_share).clamp(0., 1.);
+    let navigation::ToolbarBlend {
+        moving,
+        search_share,
+        settings_amount,
+        queue_x,
+    } = *blend;
+    let queue_share = (1. - queue_x.abs()).max(0.);
     let hint_alpha = ((search_share - 0.7) / 0.3).clamp(0., 1.);
     for mut color in &mut hints {
         if color.0.alpha() != hint_alpha {

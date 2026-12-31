@@ -102,7 +102,7 @@ fn local_preview(command: clap::Command, locale: Locale) -> clap::Command {
             "zone" => {
                 group = group.after_help("lianyinctl zone list\nlianyinctl zone create <NAME>");
                 &["directory", "joined", "details", "join", "invite", "peer-policy", "set-peer-policy", "join-status",
-                    "respond-join", "cancel-join", "pending", "capabilities", "remove-member", "leave", "set-transport"]
+                    "respond-join", "cancel-join", "pending", "capabilities", "remove-member", "leave", "set-transport", "set-channels"]
             }
             _ => &[],
         };
@@ -219,6 +219,7 @@ fn chinese(mut command: clap::Command, path: &str) -> clap::Command {
         "zone leave" => "退出区域",
         "zone add-output" => "向区域加入输出",
         "zone remove-output" => "从区域移除输出",
+        "zone set-channels" => "设置区域内各音箱的声道分工",
         "zone set-source" => "设置区域音源偏好",
         "zone set-transport" => "设置区域音频传输方式",
         "zone set-mixing" => "设置叠加时的背景音量或总延迟上限",
@@ -339,12 +340,8 @@ fn chinese(mut command: clap::Command, path: &str) -> clap::Command {
         "access approve" => "批准请求的角色与关系",
         "access reject" => "拒绝指定请求",
         "access revoke" => "撤销设备现有访问权限",
-        "account" => "登录账号和管理本机激活",
+        "account" => "查看账号和管理本机激活",
         "account status" => "查看账号、设备授权和下一步操作",
-        "account login" => "使用显示的浏览器地址和短码登录",
-        "account login start" => "开始设备码登录并返回地址和短码",
-        "account login wait" => "等待指定登录完成",
-        "account login cancel" => "取消指定登录",
         "account verify" => "在网页修改权益或设备后刷新授权",
         "account activate" => "使用当前账号激活本机，或请求其它设备帮助",
         "account start-trial" => "申请当前账号的试用",
@@ -439,6 +436,9 @@ fn chinese(mut command: clap::Command, path: &str) -> clap::Command {
             "clear" => "清除自定义名称",
             "default" => "恢复系统默认音质",
             "approve" => "是否允许使用输出",
+            "changes" if path == "zone set-channels" => {
+                r#"按输出 ID 接线，例如 {"desk":{"1":["L"],"2":["L"]}}，用 null 恢复自动"#
+            }
             "preference" if path == "zone set-source" => "host-local-first 主控本地优先，quality-first 音质优先",
             "preference" if path == "zone set-transport" => "raw 原文件优先，pcm 无压缩，opus 压缩传输",
             "mode" if matches!(path, "loop" | "playback loop") => "queue 队列循环，one 单曲循环，once 播放一次",
@@ -501,7 +501,6 @@ fn chinese(mut command: clap::Command, path: &str) -> clap::Command {
             "musiclist_id" if path.starts_with("playlist ") => "本机歌单 ID，使用 playlist list 查看",
             "musiclist_id" => "本地订阅歌单 ID",
             "endpoint_id" | "via" => "对端设备 ID",
-            "attempt_id" => "登录请求 ID",
             "parent_id" | "parent" => "父曲库 ID",
             "url" => "来源服务地址",
             "username" => "来源服务用户名",

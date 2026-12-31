@@ -21,7 +21,7 @@ mod publication;
 mod retention;
 pub(crate) use eligibility::PlaybackEligibility;
 pub(crate) use publication::{PublicationSender, PublicationWork, forget_removed_file, save_to_library};
-pub(crate) use retention::RetentionPolicy;
+pub(crate) use retention::{MainLibrary, RetentionPolicy};
 
 pub trait ResourcePublicationNotifier: Send + Sync {
     fn resource_published(&self, confirmation: ResourceContentConfirmation);

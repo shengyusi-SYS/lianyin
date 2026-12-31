@@ -1,9 +1,12 @@
 //! Source preparation and playback admission for the unified timeline.
 use super::broadcast_producer::ZoneBroadcastProducer;
-use super::precise_source::{PreparedPreciseSource, SourcePolicy};
+use super::precise_source::{PreparedDelivery, PreparedPreciseSource, SourcePolicy};
 use super::{Zone, ZoneState};
 use crate::music_player::types::{LoadSource, PreciseCommitError, PreciseOperationGrant, PreciseOperationKind};
-use lianyin_share::structs::{music::MusicId, player_state::PlaybackState};
+use lianyin_share::structs::{
+    music::MusicId,
+    player_state::{AudioPathSource, PlaybackState},
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -40,6 +43,26 @@ impl PipelineAction {
     }
 }
 
+impl ZoneState {
+    /// A queue selection or external input can replace the source before
+    /// the previous track is released. Only publish the matching file.
+    pub(super) fn track_for(&self, id: uuid::Uuid) -> Option<&lianyin_share::structs::player_state::TrackInfo> {
+        self.current_track.as_ref().filter(|track| track.id == id)
+    }
+
+    pub(super) fn source_format_for(&self, id: uuid::Uuid) -> Option<AudioPathSource> {
+        self.track_for(id)?.source_format.clone()
+    }
+
+    pub(super) fn file_provider(&self) -> Option<lianyin_share::EndpointId> {
+        match self.precise_source.as_ref()? {
+            LoadSource::LocalFile { .. } => Some(self.endpoint_server.as_ref()?.id()),
+            LoadSource::RemoteStream { source_endpoint, .. } => source_endpoint.parse().ok(),
+            LoadSource::External { .. } | LoadSource::QueueAudio { .. } => None,
+        }
+    }
+}
+
 impl Zone {
     pub(super) fn reset_precise_producer(state: &mut ZoneState) {
         Self::cancel_precise_member_admissions(state);
@@ -53,7 +76,6 @@ impl Zone {
         }
         state.audio_broadcaster = None;
         state.source_preparation.file = None;
-        state.source_preparation.source_format = None;
         if let Some((_, cancellation)) = state.audio_inputs.restoring_overlay.take() {
             cancellation.cancel();
         }
@@ -106,70 +128,67 @@ impl Zone {
             .map_err(|e| e.into_commit_error())
     }
 
-    pub(super) fn install_prepared_precise_producer(
-        state: &mut ZoneState,
-        prepared: super::precise_source::PreparedPreciseSource,
-    ) {
+    pub(super) fn install_prepared_precise_producer(state: &mut ZoneState, prepared: PreparedPreciseSource) {
         Self::reset_precise_producer(state);
         state.audio_inputs.clear_mixer_runtime();
         let PreparedPreciseSource {
-            source_format,
             load_source,
             track_info,
-            input,
-            first_local_file,
+            delivery,
             channel_layout,
             start_position_ms,
         } = prepared;
-        state.source_preparation.source_format = source_format;
-        if let Some(input) = input {
-            state.audio_inputs.live_program = input.live_program();
-            let (profile, _) = SourcePolicy::for_zone(state).master_format(input.format(), channel_layout);
-            state.audio_inputs.format = Some(super::audio_inputs::ProducerFormat {
-                samples: input.format(),
-                layout: channel_layout,
-                profile,
-            });
-            let producer = ZoneBroadcastProducer::start_buffered(
-                input,
-                profile,
-                Arc::clone(&state.producer_stop_flag),
-                Arc::clone(&state.producer_push_gate),
-                state.zone_audio_hub.producer_origin_handle(),
-                state.myself.clone(),
-                state.zone_audio_hub.new_producer_terminal_scope_slot(),
-            );
-            state.audio_inputs.queue_input = producer.input_id;
-            state.audio_inputs.queue_position_ms = start_position_ms;
-            let _ = producer
-                .commands
-                .send(super::broadcast_producer::MixerCommand::Settings(
-                    state.audio_inputs.settings,
-                ));
-            state.audio_inputs.commands = Some(producer.commands);
-            state.audio_inputs.timeline = Some(producer.timeline);
-            state.audio_inputs.producer_prefix = Some(producer.prefix);
-            Self::sync_producer_latency(state);
-            state.audio_broadcaster = Some(producer.chunk_tx);
-            state.producer_handle = Some(producer.handle);
-        } else {
-            let format = lianyin_share::structs::sync_types::SyncSampleFormat::new(
-                track_info.sample_rate,
-                32,
-                u16::from(track_info.channels),
-            );
-            state.audio_inputs.format = Some(super::audio_inputs::ProducerFormat {
-                samples: format,
-                layout: channel_layout,
-                profile: lianyin_share::structs::transport_profile::TransportProfile::Pcm,
-            });
-            state.audio_inputs.file_overlays =
-                Some(crate::music_player::sync::file_overlay::FileOverlayBus::new(format));
-            state.source_preparation.file = Some(Arc::new(super::precise_source::PreparedFileSupply::new(
-                load_source.clone(),
-                start_position_ms,
-                first_local_file,
-            )));
+        match delivery {
+            PreparedDelivery::Broadcast(input) => {
+                state.audio_inputs.live_program = input.live_program();
+                let (profile, _) = SourcePolicy::for_zone(state).master_format(input.format(), channel_layout);
+                state.audio_inputs.format = Some(super::audio_inputs::ProducerFormat {
+                    samples: input.format(),
+                    layout: channel_layout,
+                    profile,
+                });
+                let producer = ZoneBroadcastProducer::start_buffered(
+                    input,
+                    profile,
+                    Arc::clone(&state.producer_stop_flag),
+                    Arc::clone(&state.producer_push_gate),
+                    state.zone_audio_hub.producer_origin_handle(),
+                    state.myself.clone(),
+                    state.zone_audio_hub.new_producer_terminal_scope_slot(),
+                );
+                state.audio_inputs.queue_input = producer.input_id;
+                state.audio_inputs.queue_position_ms = start_position_ms;
+                let _ = producer
+                    .commands
+                    .send(super::broadcast_producer::MixerCommand::Settings(
+                        state.audio_inputs.settings,
+                    ));
+                state.audio_inputs.commands = Some(producer.commands);
+                state.audio_inputs.timeline = Some(producer.timeline);
+                state.audio_inputs.producer_prefix = Some(producer.prefix);
+                Self::sync_producer_latency(state);
+                state.audio_broadcaster = Some(producer.chunk_tx);
+                state.producer_handle = Some(producer.handle);
+            }
+            PreparedDelivery::File { first_local } => {
+                let format = lianyin_share::structs::sync_types::SyncSampleFormat::new(
+                    track_info.sample_rate,
+                    32,
+                    u16::from(track_info.channels),
+                );
+                state.audio_inputs.format = Some(super::audio_inputs::ProducerFormat {
+                    samples: format,
+                    layout: channel_layout,
+                    profile: lianyin_share::structs::transport_profile::TransportProfile::Pcm,
+                });
+                state.audio_inputs.file_overlays =
+                    Some(crate::music_player::sync::file_overlay::FileOverlayBus::new(format));
+                state.source_preparation.file = Some(Arc::new(super::precise_source::PreparedFileSupply::new(
+                    load_source.clone(),
+                    start_position_ms,
+                    first_local,
+                )));
+            }
         }
         state.precise_source = Some(load_source);
         state.precise_source_candidate = Self::current_queue_candidate(state);

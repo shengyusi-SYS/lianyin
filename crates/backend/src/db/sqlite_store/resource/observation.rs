@@ -2,11 +2,15 @@
 
 use anyhow::{Result, anyhow};
 use lianyin_share::structs::{
+    library::LibraryId,
     music::{Music, MusicId},
     resource::{ResourceFileVersion, ResourceObservation},
 };
 use rusqlite::{OptionalExtension, Transaction, params};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use super::{SqliteStore, admit_local_location_with_changes, identity, nonnegative_integer};
 
@@ -26,22 +30,46 @@ pub(super) fn observe_in_tx_with_changes(
     issuer: &str,
 ) -> Result<(ResourceObservation, bool, BTreeSet<String>)> {
     let path = lianyin_share::normalize_path_string(&music.private.local_path);
-    let previous = tx
+    apply_observation(tx, music, version, issuer, previous_observation(tx, &path)?)
+}
+
+struct PreviousObservation {
+    music_id: Option<MusicId>,
+    size: u64,
+    modified_ns: Option<i64>,
+    digest: Option<String>,
+    legacy_mtime: Option<i64>,
+    library_id: Option<LibraryId>,
+}
+
+fn previous_observation(tx: &Transaction<'_>, path: &str) -> Result<Option<PreviousObservation>> {
+    Ok(tx
         .prepare_cached(
-            "SELECT r.music_id, r.observed_size, r.modified_ns, r.content_digest, m.last_modified \
+            "SELECT r.music_id, r.observed_size, r.modified_ns, r.content_digest, m.last_modified, \
+                CASE WHEN r.source_retired = 0 THEN r.library_id END \
          FROM music_resource_instance r LEFT JOIN music m ON m.id = r.music_id WHERE r.local_path = ?1",
         )?
-        .query_row([&path], |row| {
-            Ok((
-                row.get::<_, Option<MusicId>>(0)?,
-                nonnegative_integer(row, 1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-            ))
+        .query_row([path], |row| {
+            Ok(PreviousObservation {
+                music_id: row.get(0)?,
+                size: nonnegative_integer(row, 1)?,
+                modified_ns: row.get(2)?,
+                digest: row.get(3)?,
+                legacy_mtime: row.get(4)?,
+                library_id: row.get(5)?,
+            })
         })
-        .optional()?;
-    let admitted = previous.as_ref().is_none_or(|previous| previous.0.is_none());
+        .optional()?)
+}
+
+fn apply_observation(
+    tx: &Transaction<'_>,
+    music: &Music,
+    version: ResourceFileVersion,
+    issuer: &str,
+    previous: Option<PreviousObservation>,
+) -> Result<(ResourceObservation, bool, BTreeSet<String>)> {
+    let admitted = previous.as_ref().is_none_or(|previous| previous.music_id.is_none());
     // Initial admission may already add the member before precise file attributes are recorded.
     let mut changed_libraries = if admitted {
         SqliteStore::upsert_music_row(tx, music)?
@@ -63,7 +91,15 @@ pub(super) fn observe_in_tx_with_changes(
         )?;
         identity::readopt_retained_content(tx, observation.instance_id)?;
     }
-    if let Some((Some(music_id), size, modified_ns, old_digest, legacy_mtime)) = previous {
+    if let Some(PreviousObservation {
+        music_id: Some(music_id),
+        size,
+        modified_ns,
+        digest: old_digest,
+        legacy_mtime,
+        ..
+    }) = previous
+    {
         let precise_changed =
             size != version.size || modified_ns != version.modified_ns.map(i64::try_from).transpose()?;
         // An unconfirmed legacy row has not yet observed precise file bytes.
@@ -98,6 +134,39 @@ pub(super) fn observe_in_tx_with_changes(
 }
 
 impl SqliteStore {
+    /// User-selected files have no scanning root. An existing path keeps the
+    /// library (and retention) it had when this transaction took the write lock.
+    pub(crate) fn observe_opened_files(
+        &self,
+        files: Vec<(PathBuf, ResourceFileVersion)>,
+    ) -> Result<(Vec<crate::db::ObservedAudioFile>, bool)> {
+        let mut conn = self.query_connection("observe_opened_files")?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let before = tx.total_changes();
+        let issuer = self.auth_public_key.to_string();
+        let mut result = Vec::with_capacity(files.len());
+        for (path, version) in files {
+            let mut music = lianyin_media::metadata::get_basic_music_info_from_version(&path, version);
+            let mut previous = previous_observation(&tx, &music.private.local_path)?;
+            music.private.library_id = previous.as_mut().and_then(|file| file.library_id.take());
+            let (observation, _, _) = apply_observation(&tx, &music, version, &issuer, previous)?;
+            // A known path may retain an older catalog ID, including after a merge.
+            let file = tx
+                .prepare_cached("SELECT music_id, content_digest FROM music_resource_instance WHERE id=?1")?
+                .query_row([observation.instance_id], |row| {
+                    Ok(crate::db::ObservedAudioFile {
+                        music_id: row.get(0)?,
+                        content_key: super::read::content_key_from_row(row, 1)?,
+                        observation,
+                    })
+                })?;
+            result.push(file);
+        }
+        let changed = tx.total_changes() != before;
+        tx.commit()?;
+        Ok((result, changed))
+    }
+
     /// Query only the confirmed coverage and retain versions for later, lock-free stat.
     pub(crate) fn missing_scan_candidates(
         &self,

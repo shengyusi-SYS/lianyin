@@ -88,7 +88,7 @@ fn apply_exact_width_layouts(
     }
 }
 
-fn update_viewport_size(
+pub(super) fn update_viewport_size(
     windows: Query<Ref<Window>, With<PrimaryWindow>>,
     scale: Res<UiScale>,
     mut viewport: ResMut<ViewportSize>,

@@ -190,7 +190,7 @@ async fn library_watch_native_changes_reach_current_scope_lyrics_and_restart_rec
     context.start();
     let initial = context
         .handler
-        .start_root_scan_cycle(&root, RootScanTrigger::AddLibraryAuto)
+        .start_root_scan_cycle(&root, RootScanTrigger::AddedContent)
         .unwrap();
     let RootScanStartOutcome::Started(lianyin_share::structs::invoke::LibraryScanSubmission::Local { activity_id }) =
         initial

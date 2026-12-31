@@ -21,7 +21,8 @@ use crate::{
     ui::popup::PopupLayer,
 };
 
-use super::{super::dialog_form::DialogForm, OpenPairingQrDialog};
+use super::OpenPairingQrDialog;
+use ui_widget::DialogForm;
 
 const DEVICE_ID_OPTION: &str = "device-id";
 const QUIET_ZONE: i32 = 4;
@@ -70,7 +71,7 @@ pub(crate) fn on_open_pairing_qr_dialog(
         &i18n.t("settings-network-device-qr-title"),
         i18n.t("settings-network-device-qr-hint"),
         420.0,
-        icons.icons.x(),
+        (i18n.t("close"), icons.icons.x()),
         SpawnWith(move |body: &mut ChildSpawner| {
             body.spawn((
                 Node {

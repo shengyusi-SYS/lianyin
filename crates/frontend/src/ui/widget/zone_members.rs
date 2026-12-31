@@ -2,6 +2,7 @@
 //! changes only this client's target; membership and playback remain distinct.
 
 pub(crate) mod audio_path;
+mod channels;
 mod device_policy;
 mod device_usage;
 pub(crate) mod dialog_surface;
@@ -10,6 +11,9 @@ mod live_details;
 mod presentation;
 mod roster;
 pub(crate) mod transfer;
+use crate::ui::playback_projection::output_names::{
+    ZoneOutputNames, default_output_name, output_display_name, output_provider,
+};
 pub(crate) use device_policy::device_policy_row;
 pub(crate) use device_usage::device_usage_row;
 pub(crate) use presentation::refresh_joined_overview;
@@ -41,7 +45,10 @@ use lianyin_share::{
         zone_control::*,
     },
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use ui_widget::{TapActivate, ThemeTextColor, tokens};
 use uuid::Uuid;
 
@@ -80,8 +87,9 @@ pub(crate) fn joined_targets(world: &World) -> &[JoinedZoneTarget] {
 #[derive(Component)]
 pub(super) struct ZoneClientMembersSection;
 
-#[derive(Component)]
+#[derive(Component, Clone, Copy)]
 pub(crate) struct JoinedZoneManagement {
+    pub overview: Entity,
     pub progress: Entity,
     pub incoming_requests: Entity,
 }
@@ -94,15 +102,6 @@ pub(crate) struct IncomingZoneRequestsChanged {
 
 #[derive(Event)]
 pub(crate) struct JoinedZoneRosterChanged;
-
-#[derive(Component)]
-struct JoinedRosterStatus;
-
-#[derive(Component)]
-pub(crate) struct ZoneOutputNames {
-    pub viewer: EndpointId,
-    pub names: HashMap<String, String>,
-}
 
 /// Last known host-side display names, kept separate from this client's live list.
 #[derive(Component, PartialEq, Eq)]
@@ -126,7 +125,7 @@ fn detail_output_names(
     let mut names = HashMap::new();
     let mut fallback = HashMap::new();
     for device in details.info.devices.iter().chain(details.output_device_names.keys()) {
-        let (provider, local_id) = live_details::output_provider(&details.target, device);
+        let (provider, local_id) = output_provider(&details.target, device);
         if let Some(name) = details
             .output_device_names
             .get(device)
@@ -164,6 +163,15 @@ pub(crate) fn can_choose_zone_peer(client: &DiscoveredClientInfo) -> bool {
                     | PeerRelationViewKind::InboundAccessible
             )
         })
+}
+
+fn known_peer_name(world: &World, peer: lianyin_share::EndpointId) -> Option<&str> {
+    let id = peer.to_string();
+    crate::emit_handler::current_discovered_clients(world)?
+        .iter()
+        .find(|client| client.endpoint_id == id)
+        .map(discovered_client_name)
+        .filter(|name| !name.trim().is_empty())
 }
 
 pub(crate) fn discovered_client_name(client: &DiscoveredClientInfo) -> &str {
@@ -361,6 +369,7 @@ pub(super) fn register(app: &mut App) {
     dialog_surface::register(app);
     transfer::register(app);
     audio_path::register(app);
+    channels::register(app);
     app.add_systems(Update, sync_detail_refresh);
     app.init_resource::<ZoneClientUiState>()
         .add_observer(on_shared_name_changed)
@@ -470,28 +479,6 @@ pub(crate) fn section() -> impl Bundle {
             padding: UiRect::top(Val::Px(8.0)),
             ..default()
         },
-    )
-}
-
-pub(crate) fn overview_section(i18n: &I18n) -> impl Bundle + use<> {
-    (
-        Node {
-            flex_direction: FlexDirection::Column,
-            width: percent(100),
-            min_width: px(0),
-            ..default()
-        },
-        children![(
-            JoinedRosterStatus,
-            Node {
-                flex_direction: FlexDirection::Column,
-                align_items: AlignItems::FlexStart,
-                row_gap: Val::Px(8.0),
-                column_gap: Val::Px(8.0),
-                ..default()
-            },
-            children![caption(i18n.t("zone-clients-loading"))],
-        )],
     )
 }
 
@@ -813,7 +800,7 @@ fn status_label(request: &ZoneJoinRequest, host: bool, i18n: &I18n) -> String {
 fn update_joined_names(
     world: &mut World,
     joined: &mut [JoinedZoneTarget],
-    snapshots: &HashMap<ZoneTarget, ZoneSharedSnapshot>,
+    snapshots: &HashMap<ZoneTarget, Arc<ZoneSharedSnapshot>>,
 ) {
     world.try_resource_scope(|world, mut state: Mut<ZoneClientUiState>| {
         let cache = world.get_resource::<crate::ui::player_state_cache::PlayerStateCache>();
@@ -927,7 +914,7 @@ fn spawn_client_dialog(
     }
     let loading = i18n.t("zone-clients-loading");
     let refresh = i18n.t("zone-clients-refresh");
-    let close = icons.icons.x();
+    let close = (i18n.t("close"), icons.icons.x());
     commands.trigger(DeferredTask::next(move |commands| {
         ui_widget::spawn_dialog(
             commands,
@@ -1002,24 +989,7 @@ fn open_details(
         .joined_names
         .get(&ev.target)
         .cloned()
-        .or_else(|| {
-            cache.as_ref().and_then(|cache| {
-                cache
-                    .observed_snapshot(&ev.target)
-                    .map(|snapshot| snapshot.name.clone())
-            })
-        })
-        .or_else(|| {
-            cache.as_ref().and_then(|cache| {
-                (cache
-                    .control_authority_snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.local_endpoint_id)
-                    == Some(ev.target.host_endpoint_id))
-                .then(|| cache.zone_roster.get(&ev.target.zone_id).cloned())
-                .flatten()
-            })
-        })
+        .or_else(|| cache.as_ref()?.zone_display_name(&ev.target).map(str::to_owned))
         .unwrap_or_else(|| i18n.t("zone-clients-details"));
     spawn_client_dialog(
         &mut commands,
@@ -1215,8 +1185,7 @@ fn load_dialog(
                 }
                 return;
             };
-            let active_tab = super::section_tabs::active_index(world, entity)
-                .unwrap_or(usize::from(matches!(&body.view, DialogView::Clients(_))));
+            let active_tab = usize::from(matches!(&body.view, DialogView::Clients(_)));
             let mut detail_names = HashMap::new();
             let mut detail_enabled = false;
             if let DialogContent::Details {
@@ -1254,12 +1223,10 @@ fn load_dialog(
                         details.members.clone_from(&snapshot.members);
                         details.output_device_names.clone_from(&snapshot.output_device_names);
                     }
-                    world.entity_mut(entity).insert(live_details::ZoneDetailBaseline {
-                        publication,
-                        snapshot: std::sync::Arc::new(snapshot),
-                    });
+                    world
+                        .entity_mut(entity)
+                        .insert(live_details::ZoneDetailBaseline { publication, snapshot });
                 }
-                live_details::prune_expansion(world, entity, &details.members);
                 let (output_names, output_fallbacks) = detail_output_names(details, &detail_names, &i18n);
                 world.entity_mut(entity).insert((output_names, output_fallbacks));
                 if live_details::apply_loaded_details(
@@ -1429,21 +1396,8 @@ fn request_row(
                 invitation::permission_name(request.initial_capabilities, i18n)
             )));
         }
-        if let Some(output) = &request.output {
-            rows.spawn((
-                caption(i18n.t("zone-clients-output")),
-                live_details::OutputLabel {
-                    target: ZoneTarget {
-                        host_endpoint_id: request.client_endpoint_id,
-                        zone_id: request.target.zone_id.clone(),
-                    },
-                    device: output.device_id.clone(),
-                    cached_name: None,
-                    prefix: Some(i18n.t("zone-clients-output")),
-                    suffix: None,
-                    provider_name: None,
-                },
-            ));
+        if let Some(label) = live_details::OutputLabel::for_request(request) {
+            rows.spawn((caption(String::new()), label));
         }
     }
     if request.status.is_terminal() {

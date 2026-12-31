@@ -41,6 +41,10 @@ impl SourceRing {
         self.progress.lock().unwrap_or_else(|err| err.into_inner())
     }
 
+    pub(super) fn has_readers(&self) -> bool {
+        self.progress().readers != 0
+    }
+
     pub(super) fn observe_presentation(&self) -> watch::Receiver<usize> {
         self.presenters.get_or_init(|| watch::channel(0).0).subscribe()
     }

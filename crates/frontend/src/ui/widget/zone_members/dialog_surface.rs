@@ -10,22 +10,12 @@ use bevy::{
 use bevy_flair::prelude::*;
 use ui_widget::design_system::{self as ds, ButtonKind};
 
-#[derive(Component, Clone, Copy)]
-pub(super) enum HeadingPart {
-    Title,
-    Subtitle,
-}
-
-impl HeadingPart {
-    pub(super) fn update(self, mut text: Mut<Text>, title: &str, subtitle: &str) {
-        let value = match self {
-            Self::Title => title,
-            Self::Subtitle => subtitle,
-        };
-        if text.0 != value {
-            value.clone_into(&mut text.0);
-        }
-    }
+/// Stable references owned by the content of one dialog. Extra pages have
+/// their own headings and never take ownership of the underlying details.
+#[derive(Component, Clone, Copy, FromTemplate)]
+pub(super) struct Heading {
+    pub title: Entity,
+    pub subtitle: Entity,
 }
 
 #[derive(Component)]
@@ -39,24 +29,6 @@ pub(crate) struct Context {
     pub opener: Entity,
 }
 
-/// Preserve native keyboard dismissal when a successful refresh retires its
-/// focused row. This belongs to the retained dialog, before removing children.
-pub(crate) fn prepare_subtree_removal(world: &mut World, subtree: Entity) {
-    let Some(focused) = world.get_resource::<InputFocus>().and_then(InputFocus::get) else {
-        return;
-    };
-    let ancestors =
-        |start| std::iter::successors(Some(start), |entity| world.get::<ChildOf>(*entity).map(ChildOf::parent));
-    if !ancestors(focused).any(|entity| entity == subtree) {
-        return;
-    }
-    let dialog = ancestors(subtree).find_map(|entity| world.get::<ds::ModalParts>(entity).map(|parts| parts.dialog));
-    if let Some(dialog) = dialog {
-        world
-            .resource_mut::<InputFocus>()
-            .set(dialog, bevy::input_focus::FocusCause::Navigated);
-    }
-}
 pub(crate) fn context(world: &World, fallback: Entity, source: Option<Entity>) -> Context {
     let source = source
         .or_else(|| world.get_resource::<InputFocus>().and_then(InputFocus::get))
@@ -121,9 +93,38 @@ pub(super) fn member_action(event: On<TapActivate>, actions: Query<&NativeMember
         commands.trigger(action);
     }
 }
+pub(super) fn node(world: &mut World, parent: Entity, class: &str) -> Entity {
+    world
+        .spawn((Node::default(), ClassList::new(class), ChildOf(parent)))
+        .id()
+}
+pub(super) fn text(world: &mut World, parent: Entity, value: String, class: &str) -> Entity {
+    world
+        .spawn((
+            Text::new(value),
+            Node::default(),
+            ClassList::new(class),
+            ChildOf(parent),
+        ))
+        .id()
+}
+pub(super) fn scene(world: &mut World, parent: Entity, value: impl Scene) -> Option<Entity> {
+    match world.spawn_scene(value) {
+        Ok(mut entity) => {
+            entity.insert(ChildOf(parent));
+            Some(entity.id())
+        }
+        Err(error) => {
+            error!(?error, "could not mount Zone detail row");
+            None
+        }
+    }
+}
+
 pub(crate) struct Shell {
     pub root: Entity,
     pub header: Entity,
+    pub heading: Entity,
     pub body: Entity,
     pub footer: Entity,
 }
@@ -149,33 +150,44 @@ pub(crate) fn spawn(world: &mut World, context: Context, title: String, subtitle
     let close_focus = (!focus_heading).then(autofocus);
     let icons = world.resource::<ResSvgIcons>().icons.clone();
     let i18n = world.resource::<I18n>().clone();
-    let root=match world.spawn_scene(ds::modal(id.into(),context.opener,bsn_list! {
-        @ds::dialog_shell(bsn_list! {
-            Node::default() ClassList::new("zone-dialog-heading") Children [
-                Node::default() ClassList::new("zone-dialog-identity") Children [
-                    Text(title) template(|_| Ok(HeadingPart::Title)) ClassList::new("zone-dialog-title") @{title_focus}
-                    -- Text(subtitle) template(|_| Ok(HeadingPart::Subtitle)) ClassList::new("zone-dialog-subtitle")
-                ]
-                -- @ds::icon_button(i18n.t("close"),bsn_list!{@ds::svg_icon(icons.x())},ButtonKind::Ghost)
-                   @{close_focus} on(close_button)
+    let ds::MountedDialog {
+        root,
+        panel: dialog,
+        slots: shell,
+    } = ds::mount_dialog(world, id, context.opener, title.clone(), ())?;
+    let heading = world.spawn_scene(bsn! {
+        Heading { title: #Title, subtitle: #Subtitle }
+        Node::default() ClassList::new("zone-dialog-heading") Children [
+            Node::default() ClassList::new("zone-dialog-identity") Children [
+                #Title Text(title) ClassList::new("zone-dialog-title") @{title_focus}
+                -- #Subtitle Text(subtitle) ClassList::new("zone-dialog-subtitle")
             ]
-        },(),())
-    })) {Ok(entity)=>entity.id(),Err(error)=>{error!(?error,"could not mount Zone dialog");return None}};
-    let Some(dialog) = world.get::<ds::ModalParts>(root).map(|parts| parts.dialog) else {
-        return None;
+            -- @ds::icon_button(i18n.t("close"),bsn_list!{@ds::svg_icon(icons.x())},ButtonKind::Ghost)
+               @{close_focus} on(close_button)
+        ]
+    });
+    let mut heading = match heading {
+        Ok(heading) => heading,
+        Err(error) => {
+            error!(?error, "could not mount zone heading");
+            world.despawn(root);
+            return None;
+        }
     };
-    let Some(shell) = world
-        .get::<Children>(dialog)
-        .and_then(|children| children.iter().find_map(|entity| world.get::<ds::DialogShell>(entity)))
-        .cloned()
-    else {
-        return None;
-    };
+    let labels = heading.take::<Heading>().expect("zone heading binds both labels");
+    let row = heading.insert(ChildOf(shell.header)).id();
+    world.entity_mut(shell.body).insert(labels);
     let inherits_player = std::iter::successors(Some(context.host), |entity| {
         world.get::<ChildOf>(*entity).map(ChildOf::parent)
     })
     .any(|entity| world.get::<crate::ui::view::player::PlayerAppearance>(entity).is_some());
     let stylesheet = crate::ui::view::player::stylesheet(world);
+    let mut classes = crate::ui::view::player::surface_classes(world);
+    classes.add("barrier");
+    classes.add("zone-dialog-barrier");
+    if id == "zone-details" {
+        classes.add("zone-details-barrier");
+    }
     // DismissibleModal already registered this root. DialogOverlay is only the
     // targeted legacy protocol; Back's legacy adapter therefore skips it.
     world.entity_mut(root).insert((
@@ -183,7 +195,7 @@ pub(crate) fn spawn(world: &mut World, context: Context, title: String, subtitle
         ZoneDialogSurface { inherits_player },
         ui_widget::DialogOverlay,
         ui_widget::ManagedDialogClose,
-        ClassList::new("barrier player zone-dialog-barrier"),
+        classes,
         Styled::new(stylesheet),
     ));
     world
@@ -217,6 +229,7 @@ pub(crate) fn spawn(world: &mut World, context: Context, title: String, subtitle
     Some(Shell {
         root,
         header: shell.header,
+        heading: row,
         body: shell.body,
         footer: shell.footer,
     })
@@ -235,7 +248,7 @@ pub(super) fn spawn_join_progress(world: &mut World, context: Context, title: St
     } else if world
         .get_resource::<crate::ui::viewport::ViewportSize>()
         .is_some_and(|size| *size < crate::ui::viewport::ViewportSize::Medium)
-        && let Some(page) = inline_page(world, &context, &title, None)
+        && let Some(page) = inline_page(world, &context, "zone-join-progress", &title, None)
     {
         page.body
     } else if let Some(shell) = spawn(world, context, title, String::new(), "zone-join-progress") {
@@ -267,8 +280,10 @@ pub(super) fn invitation_heading(
     host: bool,
     i18n: &I18n,
 ) {
-    let Some(header) = std::iter::successors(Some(content), |id| world.get::<ChildOf>(*id).map(ChildOf::parent))
-        .find_map(|entity| world.get::<ds::DialogShell>(entity).map(|s| s.header))
+    let Some(heading) = world
+        .get::<ChildOf>(content)
+        .and_then(|parent| world.get::<Heading>(parent.parent()))
+        .copied()
     else {
         return;
     };
@@ -290,24 +305,28 @@ pub(super) fn invitation_heading(
     };
     let title = i18n.t(if host { "zone-invite-sent" } else { "zone-invite-title" });
 
-    let mut children = world.query::<&Children>();
-    let ids = children
-        .query(world)
-        .iter_descendants::<Children>(header)
-        .collect::<Vec<_>>();
-    for id in ids {
-        if let Some(part) = world.get::<HeadingPart>(id).copied()
-            && let Some(label) = world.get_mut::<Text>(id)
+    for (entity, value) in [(heading.title, title), (heading.subtitle, subtitle)] {
+        if let Some(mut text) = world.get_mut::<Text>(entity)
+            && text.0 != value
         {
-            part.update(label, &title, &subtitle);
+            text.0 = value;
         }
     }
+}
+
+/// Shared by the page's Back button, Escape and system Back. A submitted
+/// change keeps the page alive until its local save result arrives.
+#[derive(Component)]
+pub(super) struct InlinePage {
+    pub back: Entity,
+    pub busy: bool,
 }
 
 /// Keep the details tree mounted, including its selected tab and scroll position.
 pub(super) fn inline_page(
     world: &mut World,
     context: &Context,
+    id: &str,
     title: &str,
     zone: Option<(ZoneTarget, String)>,
 ) -> Option<Shell> {
@@ -320,15 +339,9 @@ pub(super) fn inline_page(
     })?;
     let label = world.resource::<I18n>().t("zone-clients-back-to-details");
     let arrow = world.resource::<ResSvgIcons>().icons.arrow_left();
-    let pane = world.spawn_scene(ds::dialog_shell((), (), ())).ok()?.id();
-    let parts = world.get::<ds::DialogShell>(pane)?.clone();
-    let path = zone.is_some();
+    let (pane, parts) = ds::mount_dialog_page(world)?;
     world.entity_mut(pane).insert((
-        Name::new(if path {
-            "zone-audio-path-pane"
-        } else {
-            "zone-join-progress-pane"
-        }),
+        Name::new(format!("{id}-pane")),
         ChildOf(dialog),
         ClassList::new("ly-dialog-shell zone-detail-subpage"),
         ds::ForeignOverlay {
@@ -338,9 +351,13 @@ pub(super) fn inline_page(
     ));
     world.entity_mut(pane).observe(
         move |mut event: On<RequestClose>,
+              pages: Query<&InlinePage>,
               mut shells: Query<&mut Node, With<ds::DialogShell>>,
               mut commands: Commands| {
             event.propagate(false);
+            if pages.get(pane).is_ok_and(|page| page.busy) {
+                return;
+            }
             if let Ok([mut previous, mut current]) = shells.get_many_mut([details, pane]) {
                 previous.display = Display::Flex;
                 current.display = Display::None;
@@ -363,18 +380,14 @@ pub(super) fn inline_page(
         .insert(ClassList::new("ly-dialog-body zone-dialog-body"));
     let back = world
         .spawn((
-            Name::new(if path {
-                "zone-audio-path-back"
-            } else {
-                "zone-join-progress-back"
-            }),
+            Name::new(format!("{id}-back")),
             ChildOf(parts.header),
             Node::default(),
-            ds::icon_button_root(label, ButtonKind::Ghost),
-            children![ds::button_icon(arrow)],
+            ds::icon_button_bundle(label, arrow, ButtonKind::Ghost),
             observe(move |_: On<TapActivate>, mut commands: Commands| commands.trigger(RequestClose { source: pane })),
         ))
         .id();
+    world.entity_mut(pane).insert(InlinePage { back, busy: false });
     let identity = world
         .spawn((
             Node::default(),
@@ -406,6 +419,7 @@ pub(super) fn inline_page(
     Some(Shell {
         root: pane,
         header: parts.header,
+        heading: parts.header,
         body: parts.body,
         footer: parts.footer,
     })
@@ -420,9 +434,6 @@ pub(super) fn spawn_details(world: &mut World, context: Context, title: String, 
     let Some(shell) = spawn(world, context, title, i18n.t("settings-audio-zones"), "zone-details") else {
         return;
     };
-    world.entity_mut(shell.root).insert(ClassList::new(
-        "barrier player zone-dialog-barrier zone-details-barrier",
-    ));
     let tabs = world
         .spawn((
             Node::default(),
@@ -450,7 +461,6 @@ pub(super) fn spawn_details(world: &mut World, context: Context, title: String, 
         world,
         content,
         usize::from(matches!(&view, DialogView::Clients(_))),
-        false,
         &i18n,
     );
     let refresh = world

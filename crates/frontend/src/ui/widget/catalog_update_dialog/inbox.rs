@@ -1,9 +1,13 @@
 //! One user-opened list of the existing local catalog operations.
 use super::*;
+mod rows;
+
 use bevy::text::LineHeight;
-use bevy::ui::{Checked, InteractionDisabled};
+use bevy::ui::InteractionDisabled;
+use bevy_flair::prelude::ClassList;
+use lianyin_share::structs::catalog_metadata::CatalogUpdateSource;
 use std::collections::BTreeMap;
-use ui_widget::design_system as ds;
+use ui_widget::{design_system as ds, focus};
 
 #[derive(Event)]
 pub(crate) struct OpenMetadataUpdates;
@@ -11,8 +15,7 @@ pub(crate) struct OpenMetadataUpdates;
 #[derive(Component)]
 struct Inbox {
     generation: uuid::Uuid,
-    views: BTreeMap<String, CatalogUpdateView>,
-    selected: HashSet<String>,
+    views: BTreeMap<String, Item>,
     loading: bool,
     busy: bool,
     failed: bool,
@@ -30,31 +33,66 @@ struct Inbox {
     actions: [Entity; 2],
 }
 
-#[derive(Component)]
-struct InboxRow {
-    operation: String,
-    checkbox: Entity,
-    kind: Entity,
-    title: Entity,
-    detail: Entity,
-    action: Entity,
-    rendered: CatalogUpdateView,
+/// The inbox never displays individual differences. The detail dialog reads
+/// them from the operation when opened. Keep only the list projection here.
+#[derive(Clone)]
+struct Item {
+    revision: u64,
+    target: CatalogUpdateTarget,
+    display_name: String,
+    source: CatalogUpdateSource,
+    state: ItemState,
+    selected: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ItemState {
+    Fetching,
+    Reviewing(usize),
+    Partial { retryable: bool },
+    // Retain the revision so that a late list response cannot reopen the row.
+    Closed,
+}
+
+impl Item {
+    fn from_view(view: &CatalogUpdateView) -> Self {
+        let state = match view.phase {
+            CatalogUpdatePhase::Fetching => ItemState::Fetching,
+            CatalogUpdatePhase::Reviewing => ItemState::Reviewing(view.differences.len()),
+            CatalogUpdatePhase::Finished
+                if !view.failed_scopes.is_empty() || view.counts.failed > 0 || !view.enumeration_complete =>
+            {
+                ItemState::Partial {
+                    retryable: !view.failed_scopes.is_empty(),
+                }
+            }
+            _ => ItemState::Closed,
+        };
+        Self {
+            revision: view.revision,
+            target: view.target.clone(),
+            display_name: view.display_name.clone(),
+            source: view.source.clone(),
+            state,
+            selected: false,
+        }
+    }
+
+    fn reviewable(&self) -> bool {
+        matches!(self.state, ItemState::Reviewing(count) if count > 0)
+    }
+}
+
+impl Inbox {
+    fn selected(&self) -> impl Iterator<Item = (&String, &Item)> {
+        self.views.iter().filter(|(_, item)| item.selected)
+    }
 }
 
 #[derive(Event)]
 struct BatchDecision {
     owner: Entity,
     accept: bool,
-}
-
-fn pending(view: &CatalogUpdateView) -> bool {
-    matches!(view.phase, CatalogUpdatePhase::Fetching | CatalogUpdatePhase::Reviewing)
-        || view.phase == CatalogUpdatePhase::Finished
-            && (!view.failed_scopes.is_empty() || view.counts.failed > 0 || !view.enumeration_complete)
-}
-
-fn reviewable(view: &CatalogUpdateView) -> bool {
-    view.phase == CatalogUpdatePhase::Reviewing && !view.differences.is_empty()
 }
 
 pub(super) fn register(app: &mut App) {
@@ -66,8 +104,6 @@ pub(super) fn register(app: &mut App) {
 }
 
 pub(crate) fn menu_button(icons: crate::plugin::svg_icon::SvgIconsArc, i18n: &I18n, first: impl Scene) -> impl Bundle {
-    use bevy_flair::prelude::ClassList;
-
     (
         Name::new("library-toolbar-menu"),
         ds::compact_action_menu(
@@ -101,10 +137,7 @@ fn open(
     let Ok(layer) = popup.single() else {
         return;
     };
-    let (root, parts) = presentation::window(&mut commands, layer, 600.0);
-    commands
-        .entity(root)
-        .insert(ui_widget::ThemeBackgroundColor(tokens::ZONE_OVERLAY));
+    let (_, parts) = presentation::window(&mut commands, layer, "catalog-update-dialog");
     let owner = parts.body;
     let title = i18n.t("metadata-updates-title");
     let header_icons = icons.icons.clone();
@@ -112,7 +145,7 @@ fn open(
     commands
         .entity(parts.header)
         .insert(Children::spawn(SpawnWith(move |header: &mut ChildSpawner| {
-            presentation::inbox_header(header, title, header_icons, close)
+            presentation::header(header, title, String::new(), None, header_icons, close)
         })));
     let status_box = commands
         .spawn((
@@ -137,13 +170,13 @@ fn open(
                 height: bevy::ui::Val::Px(24.0),
                 ..Default::default()
             },
-            ui_widget::ThemeTextColor(tokens::ZONE_MUTED),
+            ui_widget::ThemeTextColor(tokens::TEXT_MUTED),
         ))
         .id();
     let status = commands
         .spawn((
             ChildOf(status_box),
-            presentation::text(i18n.t("zone-clients-loading"), 15.0, tokens::ZONE_SECONDARY),
+            presentation::text(i18n.t("zone-clients-loading"), 15.0, tokens::TEXT_SECONDARY),
             TextLayout::justify(Justify::Center),
             LineHeight::Px(21.0),
         ))
@@ -151,7 +184,7 @@ fn open(
     let list_head = commands
         .spawn((
             ChildOf(parts.body),
-            presentation::MetadataInboxPart::ListHead,
+            ClassList::new("catalog-update-head"),
             bevy::ui::Node {
                 align_items: bevy::ui::AlignItems::Center,
                 justify_content: bevy::ui::JustifyContent::SpaceBetween,
@@ -167,48 +200,41 @@ fn open(
                 border: bevy::ui::UiRect::bottom(bevy::ui::Val::Px(1.0)),
                 ..Default::default()
             },
-            ui_widget::ThemeBorderColor(tokens::ZONE_BORDER),
+            ui_widget::ThemeBorderColor(tokens::BORDER),
         ))
         .id();
     let all_label = i18n.t("metadata-updates-select-all");
     let all = commands
         .spawn((
             ChildOf(list_head),
-            presentation::MetadataInboxPart::SelectAll,
+            ClassList::new("catalog-update-all"),
             ui_widget::checkbox(
-                (
-                    tokens::ControlPalette::Zone,
-                    observe(
-                        move |event: On<bevy::ui_widgets::ValueChange<bool>>, mut commands: Commands| {
-                            let checked = event.value;
-                            commands.queue(move |world: &mut World| {
-                                if let Some(mut inbox) = world.get_mut::<Inbox>(owner)
-                                    && !inbox.busy
-                                {
-                                    inbox.selected = if checked {
-                                        inbox
-                                            .views
-                                            .values()
-                                            .filter(|view| reviewable(view))
-                                            .map(|view| view.operation_id.clone())
-                                            .collect()
-                                    } else {
-                                        HashSet::new()
-                                    };
-                                }
-                                reconcile(world, owner);
-                            });
-                        },
-                    ),
+                observe(
+                    move |event: On<bevy::ui_widgets::ValueChange<bool>>, mut commands: Commands| {
+                        let checked = event.value;
+                        commands.queue(move |world: &mut World| {
+                            let Some(mut inbox) = world.get_mut::<Inbox>(owner) else {
+                                return;
+                            };
+                            if inbox.busy || inbox.loading {
+                                return;
+                            }
+                            for item in inbox.views.values_mut() {
+                                item.selected = checked && item.reviewable();
+                            }
+                            rows::sync_checks(world, owner);
+                            sync_selection(world, owner);
+                        });
+                    },
                 ),
-                Spawn((Text::new(all_label), ThemeTextColor(tokens::ZONE_SECONDARY))),
+                Spawn((Text::new(all_label), ThemeTextColor(tokens::TEXT_SECONDARY))),
             ),
         ))
         .id();
     let pending_count = commands
         .spawn((
             ChildOf(list_head),
-            presentation::text(String::new(), 12.0, tokens::ZONE_SECONDARY),
+            presentation::text(String::new(), 12.0, tokens::TEXT_SECONDARY),
         ))
         .id();
     let rows = commands
@@ -225,7 +251,7 @@ fn open(
     let selection = commands
         .spawn((
             ChildOf(parts.footer),
-            presentation::MetadataInboxPart::Selection,
+            ClassList::new("catalog-update-selection"),
             bevy::ui::Node {
                 flex_direction: bevy::ui::FlexDirection::Column,
                 flex_grow: 1.0,
@@ -241,17 +267,17 @@ fn open(
     let selection_label = commands
         .spawn((
             ChildOf(selection),
-            presentation::text(String::new(), 13.0, tokens::ZONE_TEXT),
+            presentation::text(String::new(), 13.0, tokens::TEXT_PRIMARY),
         ))
         .id();
     commands.spawn((
         ChildOf(selection),
-        presentation::text(i18n.t("metadata-updates-preserve-manual"), 12.0, tokens::ZONE_SECONDARY),
+        presentation::text(i18n.t("metadata-updates-preserve-manual"), 12.0, tokens::TEXT_SECONDARY),
     ));
     let action_group = commands
         .spawn((
             ChildOf(parts.footer),
-            presentation::MetadataInboxPart::Actions,
+            ClassList::new("catalog-update-actions"),
             bevy::ui::Node {
                 justify_content: bevy::ui::JustifyContent::FlexEnd,
                 row_gap: bevy::ui::Val::Px(8.0),
@@ -272,7 +298,6 @@ fn open(
             commands
                 .spawn((
                     ChildOf(action_group),
-                    presentation::MetadataInboxPart::BatchAction,
                     ds::labelled_button(i18n.t(key), kind, None),
                     InteractionDisabled,
                     observe(move |_: On<TapActivate>, mut commands: Commands| {
@@ -299,24 +324,6 @@ fn open(
             ),
         ))
         .id();
-    commands.queue(move |world: &mut World| {
-        if let Some(panel) = world.get::<ChildOf>(parts.body).map(ChildOf::parent) {
-            world.entity_mut(panel).insert((
-                ui_widget::ThemeBackgroundColor(tokens::ZONE_SURFACE),
-                ui_widget::ThemeBorderColor(tokens::ZONE_BORDER),
-                ui_widget::ThemeBoxShadow(ui_widget::Elevation::SoftOverlay),
-            ));
-        }
-        if let Some(mut node) = world.get_mut::<Node>(parts.header) {
-            node.border = UiRect::ZERO;
-        }
-        world
-            .entity_mut(parts.footer)
-            .insert(ui_widget::ThemeBorderColor(tokens::ZONE_BORDER));
-        if let Some(mut node) = world.get_mut::<Node>(parts.footer) {
-            node.justify_content = JustifyContent::FlexEnd;
-        }
-    });
     let reload = commands
         .spawn((
             ChildOf(parts.body),
@@ -333,29 +340,25 @@ fn open(
         ))
         .id();
     let generation = uuid::Uuid::new_v4();
-    commands.entity(owner).insert((
-        presentation::MetadataInboxBody,
-        Inbox {
-            all,
-            list_head,
-            pending_count,
-            done,
-            reload,
-            generation,
-            views: BTreeMap::new(),
-            selected: HashSet::new(),
-            loading: true,
-            busy: false,
-            failed: false,
-            rows,
-            status,
-            status_box,
-            empty_icon,
-            selection,
-            selection_label,
-            actions: [actions[0], actions[1]],
-        },
-    ));
+    commands.entity(owner).insert(Inbox {
+        all,
+        list_head,
+        pending_count,
+        done,
+        reload,
+        generation,
+        views: BTreeMap::new(),
+        loading: true,
+        busy: false,
+        failed: false,
+        rows,
+        status,
+        status_box,
+        empty_icon,
+        selection,
+        selection_label,
+        actions: [actions[0], actions[1]],
+    });
     commands.queue(move |world: &mut World| reconcile(world, owner));
     fetch(owner, generation, &mut commands);
 }
@@ -390,7 +393,7 @@ fn fetch(owner: Entity, generation: uuid::Uuid, commands: &mut Commands) {
             match result {
                 Ok(views) => {
                     for view in views {
-                        merge_current(world, owner, view);
+                        merge_current(world, owner, view.operation_id.clone(), Item::from_view(&view));
                     }
                 }
                 Err(error) => {
@@ -407,16 +410,11 @@ fn fetch(owner: Entity, generation: uuid::Uuid, commands: &mut Commands) {
 pub(super) fn forget_library_targets(world: &mut World, library_ids: &HashSet<String>) {
     let mut changed = Vec::new();
     for (owner, mut inbox) in world.query::<(Entity, &mut Inbox)>().iter_mut(world) {
-        let Inbox { views, selected, .. } = &mut *inbox;
-        let before = views.len();
-        views.retain(|operation_id, view| {
-            let keep = !matches!(&view.target, CatalogUpdateTarget::Library(id) if library_ids.contains(id));
-            if !keep {
-                selected.remove(operation_id);
-            }
-            keep
-        });
-        if views.len() != before {
+        let before = inbox.views.len();
+        inbox
+            .views
+            .retain(|_, item| !matches!(&item.target, CatalogUpdateTarget::Library(id) if library_ids.contains(id)));
+        if inbox.views.len() != before {
             changed.push(owner);
         }
     }
@@ -425,55 +423,50 @@ pub(super) fn forget_library_targets(world: &mut World, library_ids: &HashSet<St
     }
 }
 
-fn merge_current(world: &mut World, owner: Entity, view: CatalogUpdateView) -> bool {
-    if world.resource::<CatalogUpdateUi>().target_removed(&view.target) {
+fn merge_current(world: &mut World, owner: Entity, operation: String, item: Item) -> bool {
+    if world.resource::<CatalogUpdateUi>().target_removed(&item.target) {
         return false;
     }
     world
         .get_mut::<Inbox>(owner)
-        .is_some_and(|mut inbox| merge(&mut inbox, view))
+        .is_some_and(|mut inbox| merge(&mut inbox, operation, item))
 }
 
-fn merge(inbox: &mut Inbox, view: CatalogUpdateView) -> bool {
-    if inbox
-        .views
-        .get(&view.operation_id)
-        .is_some_and(|old| old.revision >= view.revision)
-    {
-        return false;
+fn merge(inbox: &mut Inbox, operation: String, mut item: Item) -> bool {
+    item.selected = item.reviewable();
+    if let Some(current) = inbox.views.get_mut(&operation) {
+        if current.revision >= item.revision {
+            return false;
+        }
+        if current.reviewable() {
+            item.selected &= current.selected;
+        }
+        *current = item;
+    } else {
+        if let Some((id, _)) = inbox.views.iter().find(|(_, old)| old.target == item.target) {
+            if id > &operation {
+                return false;
+            }
+            let previous = id.clone();
+            inbox.views.remove(&previous);
+        }
+        inbox.views.insert(operation, item);
     }
-    if inbox
-        .views
-        .values()
-        .any(|old| old.target == view.target && old.operation_id > view.operation_id)
-    {
-        return false;
-    }
-    inbox
-        .views
-        .retain(|_, old| old.target != view.target || old.operation_id == view.operation_id);
-    let was_reviewing = inbox.views.get(&view.operation_id).is_some_and(reviewable);
-    if !was_reviewing && reviewable(&view) {
-        inbox.selected.insert(view.operation_id.clone());
-    }
-    if !reviewable(&view) {
-        inbox.selected.remove(&view.operation_id);
-    }
-    inbox.views.insert(view.operation_id.clone(), view);
     true
 }
 
 fn presented(event: On<PresentCatalogUpdate>, mut commands: Commands, roots: Query<Entity, With<Inbox>>) {
-    deliver(event.0.clone(), &mut commands, &roots);
+    deliver(&event.0, &mut commands, &roots);
 }
 fn changed(event: On<CatalogUpdateChanged>, mut commands: Commands, roots: Query<Entity, With<Inbox>>) {
-    deliver(event.0.clone(), &mut commands, &roots);
+    deliver(&event.0, &mut commands, &roots);
 }
-fn deliver(view: CatalogUpdateView, commands: &mut Commands, roots: &Query<Entity, With<Inbox>>) {
+fn deliver(view: &CatalogUpdateView, commands: &mut Commands, roots: &Query<Entity, With<Inbox>>) {
     for owner in roots.iter() {
-        let view = view.clone();
+        let item = Item::from_view(view);
+        let operation = view.operation_id.clone();
         commands.queue(move |world: &mut World| {
-            if merge_current(world, owner, view) {
+            if merge_current(world, owner, operation, item) {
                 reconcile(world, owner);
             }
         });
@@ -486,12 +479,7 @@ fn batch(event: On<BatchDecision>, mut inboxes: Query<&mut Inbox>, mut commands:
     if inbox.busy || inbox.loading {
         return;
     }
-    let views = inbox
-        .views
-        .values()
-        .filter(|view| inbox.selected.contains(&view.operation_id) && reviewable(view))
-        .cloned()
-        .collect::<Vec<_>>();
+    let views: Vec<_> = inbox.selected().map(|(id, item)| (id.clone(), item.revision)).collect();
     if views.is_empty() {
         return;
     }
@@ -503,11 +491,11 @@ fn batch(event: On<BatchDecision>, mut inboxes: Query<&mut Inbox>, mut commands:
     commands.trigger(AsyncTask::spawn(async move |ivk| {
         let mut results = Vec::new();
         let mut failed = false;
-        for view in views {
+        for (operation_id, view_revision) in views {
             let result = ivk
                 .decide_catalog_update(DecideCatalogUpdateInvoke {
-                    operation_id: view.operation_id,
-                    view_revision: view.revision,
+                    operation_id,
+                    view_revision,
                     decision: if accept {
                         CatalogUpdateDecision::AcceptRemaining
                     } else {
@@ -534,7 +522,7 @@ fn batch(event: On<BatchDecision>, mut inboxes: Query<&mut Inbox>, mut commands:
                 inbox.busy = false;
                 inbox.failed = failed || latest.is_err();
                 for view in results.into_iter().chain(latest.unwrap_or_default()) {
-                    merge_current(world, owner, view);
+                    merge_current(world, owner, view.operation_id.clone(), Item::from_view(&view));
                 }
             }
             reconcile(world, owner);
@@ -543,61 +531,24 @@ fn batch(event: On<BatchDecision>, mut inboxes: Query<&mut Inbox>, mut commands:
     }));
 }
 
-fn target_kind(view: &CatalogUpdateView, i18n: &I18n) -> String {
-    i18n.t(match &view.target {
-        CatalogUpdateTarget::Library(_) => "metadata-updates-library",
-        CatalogUpdateTarget::Musiclist(_) => "metadata-updates-musiclist",
-        CatalogUpdateTarget::ZoneExact { .. } => "metadata-updates-zone",
-    })
-}
-
-fn detail_label(view: &CatalogUpdateView, i18n: &I18n) -> String {
-    let source = match &view.source {
-        lianyin_share::structs::catalog_metadata::CatalogUpdateSource::Peer { endpoint_id } => {
-            lianyin_share::structs::identity::peer_display_name(None, endpoint_id)
-        }
-        lianyin_share::structs::catalog_metadata::CatalogUpdateSource::External { .. } => {
-            i18n.t("metadata-updates-external")
-        }
-    };
-    let mut args = fluent_bundle::FluentArgs::new();
-    args.set("source", source);
-    args.set("count", view.differences.len() as i64);
-    i18n.t_args(
-        if view.phase == CatalogUpdatePhase::Reviewing {
-            "metadata-updates-item-summary"
-        } else if view.phase == CatalogUpdatePhase::Fetching {
-            "metadata-updates-item-fetching"
-        } else {
-            "metadata-updates-item-failed"
-        },
-        &args,
-    )
-}
-
 fn reconcile(world: &mut World, owner: Entity) {
     let Some(inbox) = world.get::<Inbox>(owner) else { return };
-    let (rows, status, status_box, empty_icon, selection, actions, busy, loading, failed) = (
+    let (rows, status, status_box, empty_icon, loading, failed) = (
         inbox.rows,
         inbox.status,
         inbox.status_box,
         inbox.empty_icon,
-        inbox.selection,
-        inbox.actions,
-        inbox.busy,
         inbox.loading,
         inbox.failed,
     );
-    let mut views = inbox
+    let mut views: Vec<_> = inbox
         .views
-        .values()
-        .filter(|view| pending(view))
-        .cloned()
-        .collect::<Vec<_>>();
-    views.sort_by_key(|view| !reviewable(view));
-    let selected = inbox.selected.clone();
+        .iter()
+        .filter(|(_, item)| item.state != ItemState::Closed)
+        .map(|(id, item)| (id.clone(), item.reviewable()))
+        .collect();
+    views.sort_by_key(|(_, reviewable)| !reviewable);
     let i18n = world.resource::<I18n>().clone();
-    let icons = world.resource::<ResSvgIcons>().icons.clone();
     let status_text = if failed {
         i18n.t("metadata-updates-failed")
     } else if loading {
@@ -607,7 +558,6 @@ fn reconcile(world: &mut World, owner: Entity) {
     } else {
         String::new()
     };
-    let pending_len = views.iter().filter(|view| reviewable(view)).count();
     let has_items = !views.is_empty();
     if let Some(mut node) = world.get_mut::<Node>(status_box) {
         let padding = if has_items {
@@ -633,245 +583,54 @@ fn reconcile(world: &mut World, owner: Entity) {
             layout.justify = next;
         }
     }
-    set_visible(world, status_box, !status_text.is_empty());
-    set_visible(world, empty_icon, !has_items && !loading && !failed);
-    set_visible(world, rows, has_items);
+    ds::set_flex_visible(world, status_box, !status_text.is_empty());
+    ds::set_flex_visible(world, empty_icon, !has_items && !loading && !failed);
+    let fallback = ds::containing_dialog(world, owner).unwrap_or(owner);
+    focus::set_flex(world, rows, has_items, fallback);
     set_text(world, status, status_text);
-    let previous = world
-        .get::<Children>(rows)
-        .map(|children| children.iter().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let mut existing = previous
-        .iter()
-        .filter_map(|entity| Some((world.get::<InboxRow>(*entity)?.operation.clone(), *entity)))
-        .collect::<HashMap<_, _>>();
-    let mut ordered = Vec::new();
-    for view in views {
-        let id = view.operation_id.clone();
-        let row = if let Some(row) = existing.remove(&id) {
-            let Some(parts) = world.get::<InboxRow>(row) else {
-                continue;
-            };
-            let (checkbox, kind, title, detail, action, old) = (
-                parts.checkbox,
-                parts.kind,
-                parts.title,
-                parts.detail,
-                parts.action,
-                parts.rendered.clone(),
-            );
-            set_checked(world, checkbox, selected.contains(&id));
-            set_visible(world, checkbox, reviewable(&view));
-            set_visible(world, kind, reviewable(&view));
-            set_disabled(world, checkbox, busy || !reviewable(&view));
-            set_text(world, kind, target_kind(&view, &i18n));
-            set_text(world, title, view.display_name.clone());
-            set_detail(world, detail, &view, &i18n);
-            if old.phase != view.phase || old.revision != view.revision {
-                world.entity_mut(action).despawn_children();
-                world.entity_mut(action).with_children(|parent| {
-                    parent.spawn(item_action(owner, view.clone(), &i18n, icons.clone()));
-                });
-                world
-                    .entity_mut(row)
-                    .get_mut::<InboxRow>()
-                    .map(|mut parts| parts.rendered = view.clone());
-            }
-            row
-        } else {
-            let row = world
-                .spawn((
-                    (
-                        bevy::ui::Node {
-                            align_items: bevy::ui::AlignItems::Center,
-                            row_gap: bevy::ui::Val::Px(12.0),
-                            column_gap: bevy::ui::Val::Px(12.0),
-                            width: bevy::ui::Val::Percent(100.0),
-                            padding: bevy::ui::UiRect::vertical(bevy::ui::Val::Px(14.0)),
-                            border: bevy::ui::UiRect::bottom(bevy::ui::Val::Px(1.0)),
-                            ..Default::default()
-                        },
-                        crate::ui::viewport::WidthLayout(|node, viewport| {
-                            node.padding.bottom = if viewport >= crate::ui::viewport::ViewportSize::Medium {
-                                bevy::ui::Val::Px(16.0)
-                            } else {
-                                bevy::ui::Val::Px(14.0)
-                            };
-                            node.padding.top = if viewport >= crate::ui::viewport::ViewportSize::Medium {
-                                bevy::ui::Val::Px(16.0)
-                            } else {
-                                bevy::ui::Val::Px(14.0)
-                            };
-                        }),
-                    ),
-                    ui_widget::ThemeBorderColor(tokens::ZONE_BORDER),
-                ))
-                .id();
-            let operation = id.clone();
-            let checkbox = world
-                .spawn((
-                    ChildOf(row),
-                    ui_widget::checkbox(
-                        (
-                            tokens::ControlPalette::Zone,
-                            observe(
-                                move |event: On<bevy::ui_widgets::ValueChange<bool>>, mut commands: Commands| {
-                                    let operation = operation.clone();
-                                    let checked = event.value;
-                                    commands.queue(move |world: &mut World| {
-                                        if let Some(mut inbox) = world.get_mut::<Inbox>(owner)
-                                            && !inbox.busy
-                                        {
-                                            if checked && inbox.views.get(&operation).is_some_and(reviewable) {
-                                                inbox.selected.insert(operation);
-                                            } else {
-                                                inbox.selected.remove(&operation);
-                                            }
-                                        }
-                                        reconcile(world, owner);
-                                    });
-                                },
-                            ),
-                        ),
-                        (),
-                    ),
-                ))
-                .id();
-            set_checked(world, checkbox, selected.contains(&id));
-            set_visible(world, checkbox, reviewable(&view));
-            set_disabled(world, checkbox, busy || !reviewable(&view));
-            let text = world
-                .spawn((
-                    ChildOf(row),
-                    bevy::ui::Node {
-                        flex_direction: bevy::ui::FlexDirection::Column,
-                        flex_grow: 1.0,
-                        flex_shrink: 1.0,
-                        flex_basis: bevy::ui::Val::Percent(0.0),
-                        min_width: bevy::ui::Val::Px(0.0),
-                        row_gap: bevy::ui::Val::Px(5.0),
-                        column_gap: bevy::ui::Val::Px(5.0),
-                        ..Default::default()
-                    },
-                ))
-                .id();
-            let heading = world
-                .spawn((
-                    ChildOf(text),
-                    bevy::ui::Node {
-                        flex_wrap: bevy::ui::FlexWrap::Wrap,
-                        align_items: bevy::ui::AlignItems::Center,
-                        row_gap: bevy::ui::Val::Px(8.0),
-                        column_gap: bevy::ui::Val::Px(8.0),
-                        min_width: bevy::ui::Val::Px(0.0),
-                        ..Default::default()
-                    },
-                ))
-                .id();
-            let kind = world
-                .spawn((
-                    ChildOf(heading),
-                    presentation::text(target_kind(&view, &i18n), 12.0, tokens::ZONE_SECONDARY),
-                    LineHeight::Px(21.7),
-                ))
-                .id();
-            set_visible(world, kind, reviewable(&view));
-            let title = world
-                .spawn((
-                    ChildOf(heading),
-                    presentation::text(view.display_name.clone(), 14.0, tokens::ZONE_TEXT),
-                    LineHeight::Px(21.7),
-                ))
-                .id();
-            let detail = world
-                .spawn((
-                    ChildOf(text),
-                    presentation::text(String::new(), 12.0, tokens::ZONE_SECONDARY),
-                    LineHeight::Px(18.6),
-                ))
-                .id();
-            set_detail(world, detail, &view, &i18n);
-            let action = world
-                .spawn((
-                    ChildOf(row),
-                    bevy::ui::Node {
-                        flex_shrink: 0.0,
-                        ..Default::default()
-                    },
-                ))
-                .with_children(|parent| {
-                    parent.spawn(item_action(owner, view.clone(), &i18n, icons.clone()));
-                })
-                .id();
-            world.entity_mut(row).insert(InboxRow {
-                operation: id,
-                checkbox,
-                kind,
-                title,
-                detail,
-                action,
-                rendered: view,
-            });
-            row
-        };
-        ordered.push(row);
-    }
-    for row in existing.into_values() {
-        world.despawn(row);
-    }
-    for (index, row) in ordered.iter().enumerate() {
-        let reviewing = world.get::<InboxRow>(*row).is_some_and(|row| reviewable(&row.rendered));
-        let previous_reviewing = index
-            .checked_sub(1)
-            .and_then(|i| ordered.get(i))
-            .and_then(|row| world.get::<InboxRow>(*row))
-            .is_some_and(|row| reviewable(&row.rendered));
-        let next_reviewing = ordered
-            .get(index + 1)
-            .and_then(|row| world.get::<InboxRow>(*row))
-            .is_some_and(|row| reviewable(&row.rendered));
-        let first_work = !reviewing && (index == 0 || previous_reviewing);
-        if let Some(mut node) = world.get_mut::<Node>(*row) {
-            let border = if index + 1 < ordered.len() && reviewing == next_reviewing {
-                px(1)
-            } else {
-                px(0)
-            };
-            if node.border.bottom != border {
-                node.border.bottom = border;
-            }
-            let top = if first_work { px(1) } else { px(0) };
-            let margin = if first_work { px(8) } else { px(0) };
-            if node.border.top != top {
-                node.border.top = top;
-            }
-            if node.margin.top != margin {
-                node.margin.top = margin;
-            }
-        }
-    }
-    if previous != ordered {
-        world.entity_mut(rows).replace_children(&ordered);
-    }
-    let selected_count = world.get::<Inbox>(owner).map_or(0, |inbox| {
-        inbox
-            .views
-            .values()
-            .filter(|view| reviewable(view) && inbox.selected.contains(&view.operation_id))
-            .count()
-    });
-    let Some(inbox) = world.get::<Inbox>(owner) else { return };
-    let (all, list_head, pending_count, selection_label, done, reload) = (
+    rows::sync(world, owner, rows, views, fallback, &i18n);
+
+    let inbox = world.get::<Inbox>(owner).unwrap();
+    let (all, list_head, pending_count, selection, done, reload, actions, busy) = (
         inbox.all,
         inbox.list_head,
         inbox.pending_count,
-        inbox.selection_label,
+        inbox.selection,
         inbox.done,
         inbox.reload,
+        inbox.actions,
+        inbox.busy,
     );
-    let count = inbox.views.values().filter(|view| reviewable(view)).count();
-    set_checked(world, all, count > 0 && selected_count == count);
-    let indeterminate = selected_count > 0 && selected_count < count;
+    let count = sync_selection(world, owner);
+    ds::set_disabled(world, all, busy || loading || count == 0);
+    focus::set_flex(world, list_head, count > 0, fallback);
+    let mut pending_args = fluent_bundle::FluentArgs::new();
+    pending_args.set("count", count as i64);
+    set_text(
+        world,
+        pending_count,
+        i18n.t_args("metadata-updates-pending", &pending_args),
+    );
+    focus::set_flex(world, done, count == 0 && !busy, fallback);
+    focus::set_flex(world, reload, failed, fallback);
+    ds::set_disabled(world, reload, busy || loading);
+    for action in actions {
+        focus::set_flex(world, action, count > 0, fallback);
+    }
+    ds::set_flex_visible(world, selection, count > 0);
+}
+
+fn sync_selection(world: &mut World, owner: Entity) -> usize {
+    let inbox = world.get::<Inbox>(owner).unwrap();
+    let (all, selection_label, actions, busy) = (inbox.all, inbox.selection_label, inbox.actions, inbox.busy);
+    let (mut total, mut selected_count) = (0, 0_usize);
+    for item in inbox.views.values().filter(|item| item.reviewable()) {
+        total += 1;
+        selected_count += usize::from(item.selected);
+    }
+    let complete = total > 0 && selected_count == total;
+    ds::set_checked(world, all, complete);
+    let indeterminate = selected_count > 0 && !complete;
     if world.get::<ui_widget::CheckboxIndeterminate>(all).is_some() != indeterminate {
         if indeterminate {
             world.entity_mut(all).insert(ui_widget::CheckboxIndeterminate);
@@ -879,94 +638,24 @@ fn reconcile(world: &mut World, owner: Entity) {
             world.entity_mut(all).remove::<ui_widget::CheckboxIndeterminate>();
         }
     }
-    set_disabled(world, all, busy || loading || count == 0);
-    set_visible(world, all, count > 0);
-    set_visible(world, list_head, count > 0);
-    let mut pending_args = fluent_bundle::FluentArgs::new();
-    pending_args.set("count", pending_len as i64);
-    set_text(
-        world,
-        pending_count,
-        i18n.t_args("metadata-updates-pending", &pending_args),
-    );
-    set_visible(world, done, count == 0 && !busy);
-    set_visible(world, reload, failed);
-    set_disabled(world, reload, busy || loading);
-    for action in actions {
-        set_visible(world, action, count > 0);
-    }
-    set_visible(world, selection, count > 0);
     let mut args = fluent_bundle::FluentArgs::new();
     args.set("count", selected_count as i64);
-    set_text(world, selection_label, i18n.t_args("metadata-updates-selected", &args));
+    let caption = world.resource::<I18n>().t_args("metadata-updates-selected", &args);
+    set_text(world, selection_label, caption);
     for action in actions {
-        set_disabled(world, action, busy || selected_count == 0);
+        ds::set_disabled(world, action, busy || selected_count == 0);
     }
+    total
 }
 
-fn item_action(
-    owner: Entity,
-    view: CatalogUpdateView,
-    i18n: &I18n,
-    icons: crate::plugin::svg_icon::SvgIconsArc,
-) -> impl Bundle {
-    let fetching = view.phase == CatalogUpdatePhase::Fetching;
-    let retryable = view.phase == CatalogUpdatePhase::Finished && !view.failed_scopes.is_empty();
-    let label = i18n.t(if fetching {
-        "catalog-update-stop-short"
-    } else if retryable {
-        "catalog-update-retry"
-    } else {
-        "metadata-updates-view"
-    });
-    let (button, hovered, tab, mut classes) = ds::button_root(ds::ButtonKind::Ghost);
-    classes.add("touch-target");
-    (
-        button,
-        hovered,
-        tab,
-        classes,
-        children![
-            ds::button_label(label),
-            (
-                ds::button_icon(icons.chevron_right()),
-                if fetching || retryable {
-                    Visibility::Hidden
-                } else {
-                    Visibility::Inherited
-                }
-            ),
-        ],
-        observe(
-            move |_: On<TapActivate>, mut commands: Commands, inboxes: Query<&Inbox>| {
-                if !inboxes.get(owner).is_ok_and(|inbox| !inbox.busy) {
-                    return;
-                }
-                if fetching {
-                    commands.trigger(cancel_task(view.operation_id.clone(), view.target.clone()));
-                } else if retryable {
-                    commands.queue({
-                        let view = view.clone();
-                        move |world: &mut World| retry(world, owner, view)
-                    });
-                } else {
-                    commands.trigger(OpenCatalogUpdate(view.target.clone()));
-                }
-            },
-        ),
-    )
-}
-
-fn retry(world: &mut World, owner: Entity, view: CatalogUpdateView) {
+fn retry(world: &mut World, owner: Entity, operation_id: String, revision: u64) {
     let Some(mut inbox) = world.get_mut::<Inbox>(owner) else {
         return;
     };
     if inbox.busy
         || inbox.loading
-        || !inbox.views.get(&view.operation_id).is_some_and(|current| {
-            current.revision == view.revision
-                && current.phase == CatalogUpdatePhase::Finished
-                && !current.failed_scopes.is_empty()
+        || !inbox.views.get(&operation_id).is_some_and(|current| {
+            current.revision == revision && matches!(current.state, ItemState::Partial { retryable: true })
         })
     {
         return;
@@ -977,7 +666,7 @@ fn retry(world: &mut World, owner: Entity, view: CatalogUpdateView) {
     world.trigger(AsyncTask::spawn(async move |ivk| {
         let result = ivk
             .retry_catalog_update(RetryCatalogUpdateInvoke {
-                operation_id: view.operation_id,
+                operation_id,
                 request_id: uuid::Uuid::now_v7().to_string(),
             })
             .await;
@@ -987,6 +676,12 @@ fn retry(world: &mut World, owner: Entity, view: CatalogUpdateView) {
                 && inbox.generation == generation
             {
                 inbox.busy = false;
+                // Publish only after this inbox has consumed the reply. Its own
+                // event then deduplicates by revision, just like an earlier Emit.
+                if let Ok(view) = &result {
+                    merge_current(world, owner, view.operation_id.clone(), Item::from_view(view));
+                }
+                reconcile(world, owner);
             }
             match result {
                 Ok(view) => world.trigger(PresentCatalogUpdate(view)),
@@ -998,7 +693,6 @@ fn retry(world: &mut World, owner: Entity, view: CatalogUpdateView) {
                     });
                 }
             }
-            reconcile(world, owner);
         });
         Ok(queue)
     }));
@@ -1011,41 +705,14 @@ fn set_text(world: &mut World, entity: Entity, value: String) {
         text.0 = value;
     }
 }
-fn set_checked(world: &mut World, entity: Entity, value: bool) {
-    let old = world.get::<Checked>(entity).is_some();
-    if old != value {
-        if value {
-            world.entity_mut(entity).insert(Checked);
-        } else {
-            world.entity_mut(entity).remove::<Checked>();
-        }
-    }
-}
-fn set_disabled(world: &mut World, entity: Entity, value: bool) {
-    let old = world.get::<InteractionDisabled>(entity).is_some();
-    if old != value {
-        if value {
-            world.entity_mut(entity).insert(InteractionDisabled);
-        } else {
-            world.entity_mut(entity).remove::<InteractionDisabled>();
-        }
-    }
-}
-
-fn set_visible(world: &mut World, entity: Entity, visible: bool) {
-    let next = if visible { Display::Flex } else { Display::None };
-    if let Some(mut node) = world.get_mut::<Node>(entity)
-        && node.display != next
-    {
-        node.display = next;
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::{Tasks, app, view};
+    use super::rows::InboxRow;
     use super::*;
-    use lianyin_share::structs::invoke::Ivk;
+    use bevy::ui::Checked;
+    use lianyin_share::structs::{catalog_metadata::CatalogUpdateFailedScope, invoke::Ivk};
 
     // T2: the actual window reads unseen operations through Invoke, keeps row
     // identity on Emit, then commits its selected batch through the same owner.
@@ -1095,26 +762,12 @@ mod tests {
             .query_filtered::<Entity, With<Inbox>>()
             .single(app.world())
             .unwrap();
-        let panel = app.world().get::<ChildOf>(owner).unwrap().parent();
-        let parts = *app.world().get::<presentation::WindowParts>(panel).unwrap();
-        assert_eq!(
-            app.world().get::<Node>(parts.body).unwrap().padding,
-            UiRect::new(px(24), px(24), px(8), px(24))
-        );
-        let title_font = app
-            .world_mut()
-            .query_filtered::<&TextFont, With<presentation::InboxHeaderTitle>>()
-            .single(app.world())
-            .unwrap();
-        assert_eq!(title_font.font_size, bevy::text::FontSize::Px(22.0));
         let inbox = app.world().get::<Inbox>(owner).unwrap();
         let rows = inbox.rows;
         let all = inbox.all;
         let done = inbox.done;
-        let selection = inbox.selection;
-        let actions = inbox.actions;
         assert_eq!(app.world().get::<Text>(inbox.selection_label).unwrap().0, "1 selected");
-        assert_eq!(inbox.selected.len(), 1);
+        assert_eq!(inbox.selected().count(), 1);
         let initial_rows = app.world().get::<Children>(rows).unwrap().iter().collect::<Vec<_>>();
         let work_row = app.world().get::<InboxRow>(initial_rows[1]).unwrap();
         assert_eq!(work_row.operation, second.operation_id);
@@ -1127,29 +780,13 @@ mod tests {
             app.world().get::<Text>(work_row.detail).unwrap().0,
             "Fetching metadata…"
         );
-        app.insert_resource(crate::ui::viewport::ViewportSize::Compact);
-        app.update();
-        assert_eq!(
-            app.world().get::<Node>(parts.footer).unwrap().flex_direction,
-            FlexDirection::Column
-        );
-        assert_eq!(
-            app.world().get::<Node>(selection).unwrap().flex_direction,
-            FlexDirection::Row
-        );
-        assert_eq!(app.world().get::<Node>(all).unwrap().min_height, px(44));
-        assert!(
-            actions
-                .iter()
-                .all(|entity| app.world().get::<Node>(*entity).unwrap().flex_grow == 1.0)
-        );
         second.revision = 2;
         second.phase = CatalogUpdatePhase::Reviewing;
         app.world_mut().trigger(CatalogUpdateChanged(second.clone()));
         app.world_mut().flush();
         let inbox = app.world().get::<Inbox>(owner).unwrap();
         assert_eq!(app.world().get::<Text>(inbox.selection_label).unwrap().0, "2 selected");
-        assert_eq!(inbox.selected.len(), 2);
+        assert_eq!(inbox.selected().count(), 2);
         assert!(app.world().get::<Checked>(all).is_some());
         let original = app.world().get::<Children>(rows).unwrap().iter().collect::<Vec<_>>();
         assert_eq!(original.len(), 2);
@@ -1170,6 +807,7 @@ mod tests {
                 .starts_with("From ")
         );
         let first_checkbox = first_row.checkbox;
+        let first_action = first_row.action;
         app.world_mut().trigger(bevy::ui_widgets::ValueChange {
             source: first_checkbox,
             value: false,
@@ -1199,11 +837,11 @@ mod tests {
             app.world().get::<bevy::a11y::AccessibilityNode>(all).unwrap().toggled(),
             Some(accesskit::Toggled::True)
         );
-        assert_eq!(app.world().get::<Inbox>(owner).unwrap().selected.len(), 2);
+        assert_eq!(app.world().get::<Inbox>(owner).unwrap().selected().count(), 2);
         app.world_mut().trigger(bevy::ui_widgets::ToggleChecked { entity: all });
         app.world_mut().flush();
         app.update();
-        assert!(app.world().get::<Inbox>(owner).unwrap().selected.is_empty());
+        assert!(app.world().get::<Inbox>(owner).unwrap().selected().next().is_none());
         assert!(app.world().get::<ui_widget::CheckboxIndeterminate>(all).is_none());
         assert_eq!(*app.world().get::<Visibility>(mark).unwrap(), Visibility::Hidden);
         assert_eq!(
@@ -1223,13 +861,10 @@ mod tests {
         first.display_name = "Updated scope".into();
         app.world_mut().trigger(CatalogUpdateChanged(first.clone()));
         app.world_mut().flush();
-        assert!(
-            !app.world()
-                .get::<Inbox>(owner)
-                .unwrap()
-                .selected
-                .contains(&first.operation_id)
-        );
+        let updated = app.world().get::<InboxRow>(original[0]).unwrap();
+        assert_eq!(updated.action, first_action);
+        assert_eq!(app.world().get::<Text>(updated.title).unwrap().0, first.display_name);
+        assert!(!app.world().get::<Inbox>(owner).unwrap().views[&first.operation_id].selected);
         app.world_mut().trigger(bevy::ui_widgets::ValueChange {
             source: first_checkbox,
             value: true,
@@ -1310,16 +945,16 @@ mod tests {
         {
             let mut inbox = app.world_mut().get_mut::<Inbox>(owner).unwrap();
             inbox.loading = false;
-            merge(&mut inbox, failed.clone());
+            merge(&mut inbox, failed.operation_id.clone(), Item::from_view(&failed));
         }
         reconcile(app.world_mut(), owner);
         let inbox = app.world().get::<Inbox>(owner).unwrap();
         assert_eq!(app.world().get::<Node>(inbox.list_head).unwrap().display, Display::None);
-        assert!(inbox.selected.is_empty());
+        assert!(inbox.selected().next().is_none());
         let row = app.world().get::<Children>(inbox.rows).unwrap()[0];
         let row = app.world().get::<InboxRow>(row).unwrap();
         assert_eq!(app.world().get::<Node>(row.checkbox).unwrap().display, Display::None);
-        let button = app.world().get::<Children>(row.action).unwrap()[0];
+        let button = row.action;
         assert!(app.world().get::<Children>(button).unwrap().iter().any(|child| {
             app.world()
                 .get::<Text>(child)
@@ -1346,12 +981,7 @@ mod tests {
         app.world_mut().flush();
         let inbox = app.world().get::<Inbox>(owner).unwrap();
         assert!(!inbox.busy);
-        assert!(
-            inbox
-                .views
-                .values()
-                .any(|view| view.phase == CatalogUpdatePhase::Fetching)
-        );
+        assert!(inbox.views.values().any(|view| view.state == ItemState::Fetching));
     }
 
     #[tokio::test]
@@ -1392,51 +1022,5 @@ mod tests {
         let inbox = app.world_mut().query::<&Inbox>().single(app.world()).unwrap();
         assert_eq!(inbox.views.keys().map(String::as_str).collect::<Vec<_>>(), ["other"]);
         assert_eq!(app.world().get::<Children>(inbox.rows).unwrap().len(), 1);
-    }
-}
-
-fn set_detail(world: &mut World, entity: Entity, view: &CatalogUpdateView, i18n: &I18n) {
-    use crate::ui::source_label::SourceLabel;
-    if !reviewable(view) {
-        if let Ok(mut entity) = world.get_entity_mut(entity) {
-            entity.remove::<SourceLabel>();
-        }
-        set_text(
-            world,
-            entity,
-            i18n.t(match view.phase {
-                CatalogUpdatePhase::Fetching => "catalog-update-fetching",
-                CatalogUpdatePhase::Reviewing => "catalog-update-background",
-                _ => "catalog-update-partial",
-            }),
-        );
-        return;
-    }
-    if let lianyin_share::structs::catalog_metadata::CatalogUpdateSource::Peer { endpoint_id } = &view.source {
-        let mut args = fluent_bundle::FluentArgs::new();
-        args.set("count", view.differences.len() as i64);
-        let status = i18n.t_args(
-            if view.phase == CatalogUpdatePhase::Reviewing {
-                "metadata-updates-review-count"
-            } else if view.phase == CatalogUpdatePhase::Fetching {
-                "catalog-update-fetching"
-            } else {
-                "catalog-update-partial"
-            },
-            &args,
-        );
-        let label = SourceLabel::new(endpoint_id, "")
-            .prefix(format!("{} ", i18n.t_args("metadata-updates-source", &args)))
-            .suffix(format!(" · {status}"));
-        let text = label.text(world);
-        set_text(world, entity, text);
-        if world.get::<SourceLabel>(entity) != Some(&label) {
-            world.entity_mut(entity).insert(label);
-        }
-    } else {
-        if let Ok(mut entity) = world.get_entity_mut(entity) {
-            entity.remove::<SourceLabel>();
-        }
-        set_text(world, entity, detail_label(view, i18n));
     }
 }

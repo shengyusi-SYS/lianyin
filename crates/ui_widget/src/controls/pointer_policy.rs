@@ -14,8 +14,8 @@ use bevy::{
         pointer::{PointerButton, PointerId},
     },
     prelude::*,
-    ui::Pressed,
-    ui_widgets::{ActivateOnPress, SliderDragState},
+    ui::{InteractionDisabled, Pressed},
+    ui_widgets::{ActivateOnPress, SliderDragState, Tab},
 };
 use std::collections::HashMap;
 
@@ -28,6 +28,7 @@ pub enum PointerPolicy {
     Native,
 }
 const TAP_DISTANCE: f32 = 8.0;
+const TAP_DISTANCE_SQUARED: f32 = TAP_DISTANCE * TAP_DISTANCE;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PressKey {
     pointer: PointerId,
@@ -234,7 +235,7 @@ fn eligible(world: &World, event: &PointerClick) -> bool {
         && press
             .maximum_squared
             .max(press.start.distance_squared(event.pointer.position))
-            <= TAP_DISTANCE * TAP_DISTANCE
+            <= TAP_DISTANCE_SQUARED
 }
 pub(crate) fn cleanup(
     mut guard: ResMut<DragGuard>,
@@ -242,6 +243,8 @@ pub(crate) fn cleanup(
     targets: Targets,
     windows: Query<&Window>,
     pressed: Query<(), With<Pressed>>,
+    tabs: Query<&ChildOf, With<Tab>>,
+    disabled: Query<(), With<InteractionDisabled>>,
     sliders: Query<&SliderDragState>,
     mut captures: Option<ResMut<PointerCaptureMap>>,
     mut commands: Commands,
@@ -273,6 +276,23 @@ pub(crate) fn cleanup(
                 && focused(&press.target, |entity| {
                     windows.get(entity).ok().map(|window| window.focused)
                 });
+            // Bevy tabs select on click and don't set Pressed. Derive only their
+            // visual feedback from the same pointer lifetime and tap threshold.
+            if active
+                && key.button == PointerButton::Primary
+                && let Ok(parent) = tabs.get(press.owner)
+            {
+                let down = press.maximum_squared <= TAP_DISTANCE_SQUARED
+                    && !disabled.contains(press.owner)
+                    && !disabled.contains(parent.parent());
+                if down != pressed.contains(press.owner) {
+                    if down {
+                        commands.entity(press.owner).insert(Pressed);
+                    } else {
+                        commands.entity(press.owner).remove::<Pressed>();
+                    }
+                }
+            }
             (!active).then(|| (*key, press.owner, press.pointer.clone(), press.hit.clone()))
         })
         .collect::<Vec<_>>();
@@ -287,7 +307,10 @@ pub(crate) fn cleanup(
             continue;
         }
         let pointer_still_active = guard.presses.keys().any(|active| active.pointer == key.pointer);
-        if !pointer_still_active && (pressed.contains(owner) || sliders.get(owner).is_ok_and(|drag| drag.dragging)) {
+        if !pointer_still_active
+            && !tabs.contains(owner)
+            && (pressed.contains(owner) || sliders.get(owner).is_ok_and(|drag| drag.dragging))
+        {
             commands.trigger(PointerCancel {
                 entity: owner,
                 pointer,

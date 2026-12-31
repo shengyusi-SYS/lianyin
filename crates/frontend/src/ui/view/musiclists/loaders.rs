@@ -113,12 +113,8 @@ pub(super) fn load_local_musiclists_task(expected_generation: u64) -> AsyncTask 
                     )
                 })
                 .collect();
-            let (section, _) = crate::ui::widget::section_tabs::show_retained_section(
-                world,
-                content_entity,
-                super::MusiclistSection::Local,
-                content_entity,
-            );
+            let (section, _) =
+                ui_widget::show_retained_section(world, content_entity, super::MusiclistSection::Local, content_entity);
             super::retained_cards::update_local_cards(world, section, data, icons, is_mobile);
             world
                 .entity_mut(section)
@@ -146,7 +142,7 @@ pub(super) fn load_favorited_musiclists_task(expected_generation: u64) -> AsyncT
             if let Some(mut state) = world.get_resource_mut::<FavoriteMusiclistManualSyncUiState>() {
                 state.reconcile_favorites(favorites.iter().map(|favorite| favorite.meta.music_list.id.as_str()));
             }
-            let (section, _) = crate::ui::widget::section_tabs::show_retained_section(
+            let (section, _) = ui_widget::show_retained_section(
                 world,
                 content_entity,
                 super::MusiclistSection::Favorites,

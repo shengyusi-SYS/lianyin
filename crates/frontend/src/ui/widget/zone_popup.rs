@@ -40,8 +40,6 @@ pub(crate) struct NativeZoneSurface;
 
 use bevy::prelude::*;
 
-pub(crate) use build::ZoneSyncDetailView;
-
 pub(crate) use handlers::ZonePopupRoster;
 pub(crate) use handlers::apply_zone_popup_player_state;
 pub(crate) use handlers::{patch_remote_quick_card, refresh_remote_quick_card, remote_quick_command};
@@ -341,4 +339,4 @@ pub(crate) enum RemoteQuickPartKind {
 pub(crate) struct RemoteQuickParts(Vec<(Entity, RemoteQuickPartKind)>);
 
 #[derive(Component)]
-pub(crate) struct RemoteQuickDisplayedNumber(u64);
+pub(crate) struct RemoteQuickDisplayed<T: Send + Sync + 'static>(T);

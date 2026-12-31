@@ -213,10 +213,10 @@ fn sync_control_bar_cover_from_projected_state(
     if requires_reset && !preparing && state.cover_hash.as_deref().is_none_or(str::is_empty) {
         if let Some(music_id) = state.music_id.clone() {
             let source = crate::playback_media::PlaybackMediaSource::from_world(world);
-            world.commands().trigger(AsyncTask::spawn(async move |ivk| {
-                source.ensure_cover(&ivk, String::new(), Some(music_id)).await?;
-                Ok(CommandQueue::default())
-            }));
+            world.commands().trigger(
+                crate::ui::widget::playback_cover::PlaybackCoverRequest::new(source, String::new(), Some(music_id))
+                    .task(),
+            );
         }
     }
 

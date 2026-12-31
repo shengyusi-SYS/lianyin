@@ -28,7 +28,7 @@ pub(in crate::db::sqlite_store) const READ_BINDINGS: &str = "WITH requested AS (
         WHERE alias.basis = 'content' AND (requested.basis IS NULL OR requested.basis = 'content')
 )";
 
-fn content_key_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<FileContentKey>> {
+pub(super) fn content_key_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<FileContentKey>> {
     let digest: Option<String> = row.get(index)?;
     digest
         .map(|digest| {

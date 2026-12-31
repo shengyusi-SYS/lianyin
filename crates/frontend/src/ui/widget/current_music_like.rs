@@ -109,14 +109,15 @@ pub(crate) fn sync_player_music_like(
 
     let snapshot = projection.as_deref().and_then(CurrentZonePlaybackProjection::snapshot);
     let show_button = snapshot.is_none_or(crate::playback_display::uses_song_metadata);
-    let display = if show_button { Display::Flex } else { Display::None };
     for (button, ..) in &ui.buttons {
-        if let Ok((Some(node), ..)) = ui.hierarchy.get(button)
-            && node.display != display
-        {
-            let mut node = node.clone();
-            node.display = display;
-            commands.entity(button).insert(node);
+        if let Ok((Some(node), _, parent)) = ui.hierarchy.get(button) {
+            ui_widget::focus::sync_flex(
+                &mut commands,
+                button,
+                node,
+                show_button,
+                parent.map_or(button, ChildOf::parent),
+            );
         }
     }
     if !show_button {

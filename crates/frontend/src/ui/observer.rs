@@ -6,7 +6,7 @@ use bevy::prelude::*;
 
 use crate::ui::view::library_detail::pending_play;
 
-pub(crate) mod cache_actions;
+pub(crate) mod file_actions;
 pub mod play_library;
 pub mod playback_failure;
 pub(crate) mod source_sharing_hint;

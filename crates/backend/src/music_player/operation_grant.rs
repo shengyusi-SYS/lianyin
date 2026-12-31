@@ -4,6 +4,7 @@
 use super::{
     input_authority::{AcceptedZoneCommand, InputAuthority},
     selection::SelectionGuard,
+    sync::lifecycle_clock::PreciseLifecycleInstant,
     types::{
         CommittedPreciseExecution, Generation, PreciseCommitError, PreciseOperationKind, StreamId, ZoneId,
         ZoneLifetimeId,
@@ -26,6 +27,7 @@ enum OperationOrigin {
         revision: u64,
         scope: PreciseCommittedScope,
         lineage_nonce: Uuid,
+        recovery_expires_at: Option<PreciseLifecycleInstant>,
     },
 }
 
@@ -37,19 +39,17 @@ struct PreciseCommittedScope {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct PreciseContinuationProof {
-    zone_id: ZoneId,
-    authority_revision: u64,
-    committed_scope: PreciseCommittedScope,
-    lineage_nonce: Uuid,
-}
+pub(crate) struct PreciseContinuationProof(PreciseContinuationPermit);
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PreciseContinuationPermit {
     zone_id: ZoneId,
     authority_revision: u64,
     committed_scope: PreciseCommittedScope,
     lineage_nonce: Uuid,
+    // Only an automatic restart inherits the original expiry. The Zone
+    // settles it against the presented position at retirement.
+    pub(super) recovery_expires_at: Option<PreciseLifecycleInstant>,
 }
 
 impl PreciseOperationGrant {
@@ -160,6 +160,15 @@ impl PreciseOperationGrant {
         matches!(self.origin, OperationOrigin::Continuation { .. })
     }
 
+    pub(crate) fn recovery_expires_at(&self) -> Option<PreciseLifecycleInstant> {
+        match self.origin {
+            OperationOrigin::Continuation {
+                recovery_expires_at, ..
+            } => recovery_expires_at,
+            _ => None,
+        }
+    }
+
     pub(crate) fn authority_revision(&self) -> u64 {
         match &self.origin {
             OperationOrigin::Input(authority) => authority.revision(),
@@ -175,6 +184,7 @@ impl PreciseOperationGrant {
         generation: Generation,
     ) -> PreciseContinuationProof {
         let authority_revision = self.authority_revision();
+        let recovery_expires_at = self.recovery_expires_at();
         let lineage_nonce = match self.origin {
             OperationOrigin::Continuation {
                 scope, lineage_nonce, ..
@@ -188,7 +198,7 @@ impl PreciseOperationGrant {
             }
             _ => Uuid::now_v7(),
         };
-        PreciseContinuationProof {
+        PreciseContinuationProof(PreciseContinuationPermit {
             zone_id: self.zone_id,
             authority_revision,
             committed_scope: PreciseCommittedScope {
@@ -197,7 +207,8 @@ impl PreciseOperationGrant {
                 generation,
             },
             lineage_nonce,
-        }
+            recovery_expires_at,
+        })
     }
 }
 
@@ -207,20 +218,16 @@ impl PreciseContinuationProof {
         zone_id: &ZoneId,
         execution: &CommittedPreciseExecution,
     ) -> Result<PreciseContinuationPermit, PreciseCommitError> {
-        if self.zone_id != *zone_id
-            || self.committed_scope.execution_id != execution.execution_id
-            || self.committed_scope.stream_id != execution.stream_id
-            || self.committed_scope.generation != execution.generation
-            || execution.authority_revision != self.authority_revision
+        let permit = self.0;
+        if permit.zone_id != *zone_id
+            || permit.committed_scope.execution_id != execution.execution_id
+            || permit.committed_scope.stream_id != execution.stream_id
+            || permit.committed_scope.generation != execution.generation
+            || execution.authority_revision != permit.authority_revision
         {
             return Err(PreciseCommitError::StaleExecution);
         }
-        Ok(PreciseContinuationPermit {
-            zone_id: self.zone_id,
-            authority_revision: self.authority_revision,
-            committed_scope: self.committed_scope,
-            lineage_nonce: self.lineage_nonce,
-        })
+        Ok(permit)
     }
 }
 
@@ -237,7 +244,11 @@ impl PreciseContinuationPermit {
         {
             return Err(PreciseCommitError::StaleExecution);
         }
-        self.grant(zone_id, PreciseOperationKind::TrackReplacement)
+        self.grant(
+            zone_id,
+            PreciseOperationKind::TrackReplacement,
+            Some(deadline.expires_at),
+        )
     }
 
     pub(crate) fn authorize_internal_replacement(
@@ -245,13 +256,14 @@ impl PreciseContinuationPermit {
         zone_id: &ZoneId,
         operation: PreciseOperationKind,
     ) -> Result<PreciseOperationGrant, PreciseCommitError> {
-        self.grant(zone_id, operation)
+        self.grant(zone_id, operation, None)
     }
 
     fn grant(
         &self,
         zone_id: &ZoneId,
         operation: PreciseOperationKind,
+        recovery_expires_at: Option<PreciseLifecycleInstant>,
     ) -> Result<PreciseOperationGrant, PreciseCommitError> {
         if self.zone_id != *zone_id {
             return Err(PreciseCommitError::StaleExecution);
@@ -263,6 +275,7 @@ impl PreciseContinuationPermit {
                 revision: self.authority_revision,
                 scope: self.committed_scope.clone(),
                 lineage_nonce: self.lineage_nonce,
+                recovery_expires_at,
             },
         })
     }

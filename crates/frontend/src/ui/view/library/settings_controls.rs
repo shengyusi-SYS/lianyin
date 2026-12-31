@@ -37,12 +37,13 @@ struct LibrarySettingSwitch {
     busy: bool,
 }
 
-pub(crate) fn controls<B: Bundle>(
+pub(crate) fn mount<B: Bundle>(
+    parent: &mut ChildSpawner,
     library: &Library,
     i18n: &I18n,
     auto_update: Option<B>,
     chevron: Option<bevy_resvg::prelude::UiSvg>,
-) -> impl Bundle {
+) {
     let id = library.meta.id.clone();
     let shared = library.private.shared;
     let policy = library.private.scan_policy;
@@ -51,69 +52,80 @@ pub(crate) fn controls<B: Bundle>(
         .source
         .as_ref()
         .is_some_and(|source| source.mode == SharedContentMode::Favorited);
-    let retention = (!library.private.is_default
-        && library.parent_id.is_none()
-        && (library.private.source.is_none() || subscribed))
-        .then(|| crate::ui::widget::audio_retention::row(i18n, Some(id.clone()), policy.retention, chevron.clone()));
-    let location = (library.private.source.is_none()
-        && library.private.external.is_none()
-        && !library.private.is_default)
-        .then(|| {
-            let selected = location_key(policy.network_mount);
-            settings_row_with_real_select(
-                i18n.t("library-resource-location"),
-                "",
-                SelectProps {
-                    selected: Some(selected.into()),
-                    options: vec![
-                        SelectOption::new("local", i18n.t("library-resource-location-local")),
-                        SelectOption::new("network", i18n.t("library-location-network")),
-                    ],
-                    chevron: chevron.map(|icon| icon.0),
-                    ..default()
-                },
-                (
-                    LibraryPolicySelect {
-                        library_id: id.clone(),
-                        committed: selected,
-                    },
-                    observe(on_policy_selected),
-                ),
-                false,
-            )
-        });
-    let watch = (i18n.t("library-auto-watch"), i18n.t("library-auto-watch-hint"));
-    let basic = (i18n.t("library-basic-mode"), i18n.t("library-basic-mode-hint"));
-    let share = i18n.t(if subscribed {
-        "library-dialog-share-local"
-    } else {
-        "library-share-title"
-    });
-    (
-        Name::new("catalog_library_options"),
-        Node::default(),
-        ClassList::new("ordinary-library-options"),
-        Children::spawn(SpawnWith(move |parent: &mut ChildSpawner| {
-            if let Some(location) = location {
-                parent.spawn(location);
-            }
-            if let Some(retention) = retention {
-                parent.spawn(retention);
-            }
+    if !library.private.is_default && (library.private.source.is_none() || subscribed) {
+        parent
+            .spawn((
+                Node::default(),
+                ClassList::new("ordinary-library-options ordinary-library-policy"),
+            ))
+            .with_children(|rows| {
+                if library.private.source.is_none() && library.private.external.is_none() {
+                    let selected = location_key(policy.network_mount);
+                    rows.spawn(settings_row_with_real_select(
+                        i18n.t("library-resource-location"),
+                        "",
+                        SelectProps {
+                            selected: Some(selected.into()),
+                            options: vec![
+                                SelectOption::new("local", i18n.t("library-resource-location-local")),
+                                SelectOption::new("network", i18n.t("library-location-network")),
+                            ],
+                            chevron: chevron.as_ref().map(|icon| icon.0.clone()),
+                            ..default()
+                        },
+                        (
+                            ui_widget::ControlledSelect,
+                            LibraryPolicySelect { library_id: id.clone() },
+                            observe(on_policy_selected),
+                        ),
+                        false,
+                    ));
+                }
+                rows.spawn(crate::ui::widget::audio_retention::row(
+                    i18n,
+                    Some(id.clone()),
+                    policy.retention,
+                    chevron,
+                ));
+            });
+    }
+    parent
+        .spawn((
+            Name::new("catalog_library_options"),
+            Node::default(),
+            ClassList::new("ordinary-library-options"),
+        ))
+        .with_children(|rows| {
             if let Some(auto_update) = auto_update {
-                parent.spawn(auto_update);
+                rows.spawn(auto_update);
             }
             if !subscribed && policy.watch_supported {
-                parent.spawn(row(watch.0, watch.1, id.clone(), Setting::Watch, policy.auto_watch));
+                rows.spawn(row(
+                    i18n.t("library-auto-watch"),
+                    i18n.t("library-auto-watch-hint"),
+                    id.clone(),
+                    Setting::Watch,
+                    policy.auto_watch,
+                ));
             }
             if !subscribed {
-                parent.spawn(row(basic.0, basic.1, id.clone(), Setting::Basic, policy.basic_mode));
+                rows.spawn(row(
+                    i18n.t("library-basic-mode"),
+                    i18n.t("library-basic-mode-hint"),
+                    id.clone(),
+                    Setting::Basic,
+                    policy.basic_mode,
+                ));
             }
-            if !crate::local_preview(parent.world_mut()) {
-                parent.spawn(row(share, String::new(), id, Setting::Shared, shared));
+            if !crate::local_preview(rows.world_mut()) {
+                let share = i18n.t(if subscribed {
+                    "library-dialog-share-local"
+                } else {
+                    "library-share-title"
+                });
+                rows.spawn(row(share, String::new(), id, Setting::Shared, shared));
             }
-        })),
-    )
+        });
 }
 
 fn row(label: String, description: String, library_id: String, setting: Setting, enabled: bool) -> impl Bundle {
@@ -200,7 +212,6 @@ fn finish(world: &mut World, entity: Entity, library_id: &str, result: anyhow::R
 #[derive(Component)]
 struct LibraryPolicySelect {
     library_id: String,
-    committed: &'static str,
 }
 
 fn location_key(network: bool) -> &'static str {
@@ -209,15 +220,14 @@ fn location_key(network: bool) -> &'static str {
 
 fn on_policy_selected(
     event: On<SelectChanged>,
-    mut controls: Query<(&LibraryPolicySelect, &mut Select), Without<InteractionDisabled>>,
+    controls: Query<(&LibraryPolicySelect, &Select), Without<InteractionDisabled>>,
     mut commands: Commands,
 ) {
     let source = event.source;
-    let Ok((control, mut select)) = controls.get_mut(source) else {
+    let Ok((control, select)) = controls.get(source) else {
         return;
     };
-    select.selected = Some(control.committed.into());
-    if event.value == control.committed {
+    if select.selected.as_ref() == Some(&event.value) {
         return;
     }
     let patch = SetLibraryScanPolicyInvoke {
@@ -247,10 +257,10 @@ fn on_policy_selected(
 // Changing the folder location also changes an inherited quick-scan default.
 fn sync_policy(world: &mut World, library_id: &str, policy: LibraryScanPolicy) {
     crate::ui::widget::audio_retention::sync(world, Some(library_id), policy.retention);
-    for (mut control, mut select) in world.query::<(&mut LibraryPolicySelect, &mut Select)>().iter_mut(world) {
-        if control.library_id == library_id {
-            control.committed = location_key(policy.network_mount);
-            select.selected = Some(control.committed.into());
+    for (control, mut select) in world.query::<(&LibraryPolicySelect, &mut Select)>().iter_mut(world) {
+        let key = location_key(policy.network_mount);
+        if control.library_id == library_id && select.selected.as_deref() != Some(key) {
+            select.selected = Some(key.into());
         }
     }
     let mut switches = world.query::<(Entity, &LibrarySettingSwitch)>();

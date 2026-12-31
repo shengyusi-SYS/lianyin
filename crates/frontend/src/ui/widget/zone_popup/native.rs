@@ -483,7 +483,12 @@ fn local_expanded(viewer: EndpointId, data: ZoneItemData, icons: SvgIconsArc, i1
     };
     let title = crate::playback_display::display_title(data.current_track_title.as_deref(), &fallback);
     let artist = crate::playback_display::display_artist(data.current_track_artist.as_deref(), &fallback);
-    let summary = build::zone_device_summary(&data.device_ids, data.sync_snapshot.as_ref(), &i18n);
+    let summary = crate::ui::playback_projection::outputs::OutputSummary::new(
+        &zone,
+        &data.device_ids,
+        data.sync_snapshot.as_ref(),
+    )
+    .label(&i18n);
     let disabled = zone_popup_controls_disabled(data.can_accept_controls, data.is_available);
     let demand_target = target.clone();
     let open_details = details(target.clone());
@@ -526,7 +531,7 @@ pub(crate) fn remote(
     membership_id: uuid::Uuid,
     name: String,
     host: String,
-    snapshot: Option<ZoneSharedSnapshot>,
+    snapshot: Option<std::sync::Arc<ZoneSharedSnapshot>>,
     icons: SvgIconsArc,
     i18n: I18n,
 ) -> impl Scene {
@@ -535,7 +540,7 @@ pub(crate) fn remote(
         viewer,
         target: target.clone(),
         membership_id,
-        snapshot: snapshot.map(std::sync::Arc::new),
+        snapshot,
     };
     let label = crate::ui::widget::zone_members::ZoneTargetName {
         target: target.clone(),

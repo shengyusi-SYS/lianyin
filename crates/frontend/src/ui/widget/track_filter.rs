@@ -4,9 +4,12 @@ use bevy::{
     input::{ButtonState, keyboard::KeyboardInput},
     input_focus::{FocusCause, FocusedInput, InputFocus},
     prelude::*,
-    text::EditableText,
 };
-use ui_widget::{TapActivate, TextInputValue, design_system::ForeignOverlay};
+use bevy_flair::prelude::ClassList;
+use ui_widget::{
+    TapActivate,
+    design_system::{self as ds, ForeignOverlay},
+};
 
 /// A new query retires interactive results immediately. While typing, keep
 /// the existing loading row until results or a different status replace it.
@@ -52,12 +55,53 @@ impl SearchDebounceTimer {
 /// A labelled, single-line filter uses the same editing, selection, placeholder
 /// and input-method behaviour as the other native fields.
 pub(crate) fn editor(label: String, props: ui_widget::TextInputProps) -> impl Bundle {
+    (ui_widget::dialog_input(props), input_label(label))
+}
+
+fn input_label(label: String) -> bevy::a11y::AccessibilityNode {
     let mut accessibility = accesskit::Node::new(accesskit::Role::TextInput);
     accessibility.set_label(label);
-    (
-        ui_widget::dialog_input(props),
-        bevy::a11y::AccessibilityNode(accessibility),
-    )
+    bevy::a11y::AccessibilityNode(accessibility)
+}
+
+/// Catalog search and song filtering share one field. The queue has its own
+/// compact toolbar but uses the same clear action and keyboard behaviour.
+pub(crate) fn mount_catalog_field(
+    world: &mut World,
+    row: Entity,
+    placeholder: String,
+    clear_label: String,
+    icons: &crate::plugin::svg_icon::SvgIconsArc,
+) -> Entity {
+    world.entity_mut(row).insert(ClassList::new("ly-search-box"));
+    let editor = world
+        .spawn((
+            ChildOf(row),
+            input_label(placeholder.clone()),
+            ds::search_field(
+                ui_widget::TextInputProps {
+                    placeholder,
+                    ..super::user_text_input::search()
+                },
+                icons.search(),
+            ),
+        ))
+        .id();
+    let clear = world
+        .spawn((
+            ChildOf(row),
+            Name::new("search-field-clear"),
+            ds::icon_button_bundle(clear_label, icons.x(), ds::ButtonKind::Ghost),
+            ZIndex(1),
+            Node {
+                position_type: PositionType::Absolute,
+                right: Val::ZERO,
+                ..default()
+            },
+        ))
+        .id();
+    ui_widget::bind_clear_button(world, editor, clear);
+    editor
 }
 
 #[derive(Component, Clone, Copy)]
@@ -69,42 +113,29 @@ pub(crate) struct TrackFilter {
 
 impl TrackFilter {
     pub fn attach(world: &mut World, row: Entity, editor: Entity, opener: Entity) -> Self {
+        ui_widget::focus::set_flex(world, row, false, opener);
         world.entity_mut(editor).observe(escape);
         // Back registers a global stacking layer. Lift the whole row so the
         // editor cannot intercept pointer hits intended for its clear button.
-        world.entity_mut(row).insert_children(0, &[editor]).observe(close);
+        world.entity_mut(row).observe(close);
         Self { editor, row, opener }
     }
 
     pub fn reset(self, world: &mut World) {
-        if let Some(mut input) = world.get_mut::<EditableText>(self.editor) {
-            input.pending_edits.clear();
-        }
-        if let Some(mut value) = world.get_mut::<TextInputValue>(self.editor) {
-            value.0.clear();
-        }
+        ui_widget::clear_text_input(world, self.editor);
     }
 
     pub fn toggle(self, world: &mut World) {
-        let Some(mut row) = world.get_mut::<Node>(self.row) else {
+        let Some(row) = world.get::<Node>(self.row) else {
             return;
         };
         let opening = row.display == Display::None;
-        row.display = if opening { Display::Flex } else { Display::None };
+        ui_widget::focus::set_flex(world, self.row, opening, self.opener);
         if !opening {
             self.reset(world);
         }
-        self.focus(world, opening);
-    }
-
-    pub fn clear(self, world: &mut World) {
-        self.reset(world);
-        self.focus(world, true);
-    }
-
-    fn focus(self, world: &mut World, editing: bool) {
         if let Some(mut focus) = world.get_resource_mut::<InputFocus>() {
-            focus.set(if editing { self.editor } else { self.opener }, FocusCause::Pressed);
+            focus.set(if opening { self.editor } else { self.opener }, FocusCause::Pressed);
         }
     }
 

@@ -287,6 +287,11 @@ async fn favorited_musiclist_refresh_retains_scroll_and_card_identity() {
         app.world().resource::<OpenedDetails>().0,
         vec![("favorite".into(), "Renamed favorite".into(), true)]
     );
+    use bevy::input_focus::{FocusCause, InputFocus};
+    app.init_resource::<InputFocus>();
+    app.world_mut()
+        .resource_mut::<InputFocus>()
+        .set(button, FocusCause::Navigated);
     value.sync_meta.source_state = lianyin_share::structs::sharing::FavoriteSourceState::SourceDeleted;
     apply(&mut app, loaders::load_favorited_musiclists_task(1), |request| {
         let Ivk::GetFavoritedMusiclists(reply) = request else {
@@ -300,6 +305,8 @@ async fn favorited_musiclist_refresh_retains_scroll_and_card_identity() {
         app.world().get_entity(button).is_err(),
         "confirmed deleted source loses its refresh action without remounting the card"
     );
+    assert_eq!(app.world().resource::<InputFocus>().get(), Some(detail));
+    assert!(app.world().get::<super::DetailButton>(detail).is_some());
     assert_eq!(app.world().get::<ScrollPosition>(scroll).unwrap().y, 91.0);
     apply(&mut app, loaders::load_favorited_musiclists_task(1), |request| {
         let Ivk::GetFavoritedMusiclists(reply) = request else {
@@ -311,7 +318,7 @@ async fn favorited_musiclist_refresh_retains_scroll_and_card_identity() {
     assert!(app.world().get_entity(first).is_err());
     let empty = app
         .world_mut()
-        .query_filtered::<Entity, With<super::FavoriteEmpty>>()
+        .query_filtered::<Entity, With<crate::ui::catalog_refresh::CatalogEmptyState>>()
         .single(app.world())
         .unwrap();
     app.world_mut().clear_trackers();

@@ -1,15 +1,53 @@
 //! A source descriptor specifies which ordered occurrences go into the queue.
 //! Provider choices belong to playback and must not affect that identity.
-use lianyin_share::structs::invoke::{LibraryPlayScope, SourceSortDescriptor};
 
 use super::sqlite_store::{sort_field_from_str, sort_field_to_str, sort_order_to_str};
 use super::{AppDb, CompleteSourceDescriptor, MusicId, MusicList, SortField, SortOrder};
 use anyhow::{Result, ensure};
 use lianyin_share::structs::{
+    invoke::{LibraryPlayScope, ResourceFileTarget, SourceSortDescriptor},
     music::CatalogTrackRef,
     music_list::{ListKind, SourceType},
-    zone_control::{ZoneQueueSubmission, ZoneQueueSubmissionEntry},
+    zone_control::{
+        SourceQueueReusePolicy, ZoneQueueEdit, ZoneQueueSource, ZoneQueueSubmission, ZoneQueueSubmissionEntry,
+    },
 };
+
+const OPENED_FILES: &str = "opened_files";
+
+/// One queue per standalone playlist. Its path is local to the opener,
+/// so only a stable opaque key belongs in a shared workspace.
+pub(crate) fn file_source(endpoint: lianyin_share::EndpointId, file: &ResourceFileTarget) -> Result<ZoneQueueSource> {
+    let filter = match file {
+        ResourceFileTarget::Opened(batch) => {
+            let mut filter = serde_json::json!({"purpose": OPENED_FILES});
+            if let [path] = batch.files.as_slice()
+                && batch.skipped_files == 0
+                && crate::playlist_file::parser::playlist_format(path).is_some()
+            {
+                let key = blake3::hash(lianyin_share::normalize_path(path).as_bytes());
+                filter["playlist"] = key.to_string().into();
+            }
+            filter
+        }
+        ResourceFileTarget::Cache(_) => serde_json::json!({"purpose": "audio_cache"}),
+        ResourceFileTarget::Library { .. } => serde_json::json!({"purpose": "resource_file"}),
+    };
+    Ok(ZoneQueueSource::from_scope(
+        endpoint,
+        SourceType::Explicit,
+        filter,
+        SourceQueueReusePolicy::SameBaselineSequence,
+    )?)
+}
+
+/// User edits take ownership of the opened-files queue. A playback mode
+/// change preserves the queue contents and therefore its reuse scope.
+pub(super) fn detach_on_edit(filter: &serde_json::Value, edit: &ZoneQueueEdit) -> bool {
+    let source = filter.pointer("/zone_source/source_filter").unwrap_or(filter);
+    source.get("purpose").and_then(|purpose| purpose.as_str()) == Some(OPENED_FILES)
+        && !matches!(edit, ZoneQueueEdit::SetPlaybackOrder { .. })
+}
 
 pub(crate) fn source_sort_json(sort: &SourceSortDescriptor) -> serde_json::Value {
     serde_json::json!({

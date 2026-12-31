@@ -1,16 +1,13 @@
 //! 专辑、艺术家目录共用偏移分页、排序、失败重试和卡片网格。
 use crate::router_setup::*;
-use crate::ui::catalog_refresh::{
-    self, CatalogCountText, CatalogEmptyState, CatalogQueryState, CatalogQueryToken, CatalogResults, RefreshCatalogView,
-};
+use crate::ui::catalog_refresh::{self, CatalogQueryState, CatalogQueryToken, CatalogResults, RefreshCatalogView};
+use crate::ui::view::catalog_header;
+use crate::ui::view::catalog_sort;
 use crate::{
     invoke_sender::InvokeSender,
     ui::widget::{
         empty_state::catalog_empty,
-        pooled_card_grid::{
-            CardItem, LocalCardItems, PooledCardGridBundle, PooledCardGridInner, append_card_items,
-            card_grid_content_height, create_catalog_card, initial_card_visible_range, replace_card_items,
-        },
+        pooled_card_grid::{CardItem, PooledCardGrid, append_card_items, replace_card_items},
         sort_dialog::{OpenSortDialog, SortDialogOption, SortSelected},
     },
 };
@@ -24,7 +21,7 @@ use lianyin_share::structs::{
     music_list::SortOrder,
     query::{AlbumSortField, ArtistSortField},
 };
-use ui_widget::{TapActivate, ThemeTextColor, tokens};
+use ui_widget::TapActivate;
 
 const BATCH: usize = 200;
 
@@ -49,24 +46,17 @@ impl DirectorySort {
         }
     }
 
-    fn options(self) -> &'static [(Self, &'static str)] {
-        use DirectorySort::{Album, Artist};
-        use SortOrder::{Asc, Desc};
+    fn options(self, i18n: &crate::i18n::I18n) -> Vec<SortDialogOption> {
         match self {
-            Album(..) => &[
-                (Album(AlbumSortField::Name, Asc), "sort-name-asc"),
-                (Album(AlbumSortField::Name, Desc), "sort-name-desc"),
-                (Album(AlbumSortField::Artist, Asc), "sort-artist-asc"),
-                (Album(AlbumSortField::Artist, Desc), "sort-artist-desc"),
-                (Album(AlbumSortField::TrackCount, Asc), "sort-track-count-asc"),
-                (Album(AlbumSortField::TrackCount, Desc), "sort-track-count-desc"),
-            ],
-            Artist(..) => &[
-                (Artist(ArtistSortField::Name, Asc), "sort-name-asc"),
-                (Artist(ArtistSortField::Name, Desc), "sort-name-desc"),
-                (Artist(ArtistSortField::TrackCount, Asc), "sort-track-count-asc"),
-                (Artist(ArtistSortField::TrackCount, Desc), "sort-track-count-desc"),
-            ],
+            Self::Album(field, order) => catalog_sort::options(i18n, catalog_sort::albums(), (field, order)),
+            Self::Artist(field, order) => catalog_sort::options(i18n, catalog_sort::artists(), (field, order)),
+        }
+    }
+
+    fn select(self, index: usize) -> Option<Self> {
+        match self {
+            Self::Album(..) => catalog_sort::albums().nth(index).map(|(f, o, _)| Self::Album(f, o)),
+            Self::Artist(..) => catalog_sort::artists().nth(index).map(|(f, o, _)| Self::Artist(f, o)),
         }
     }
 }
@@ -130,7 +120,7 @@ pub(in crate::ui) fn on_sort_selected(
     if ev.event().page_tag != current.tag() {
         return;
     }
-    let Some(&(sort, _)) = current.options().get(ev.event().index) else {
+    let Some(sort) = current.select(ev.event().index) else {
         return;
     };
     commands.queue(move |world: &mut World| {
@@ -244,7 +234,7 @@ async fn load(
                 items.extend(
                     page.items
                         .into_iter()
-                        .map(|info| CardItem::Album(super::albums::album_card_item(info, &unknown))),
+                        .map(|info| CardItem::Album(super::albums::album_card_item(info, &unknown, ""))),
                 );
                 (page.total, page.has_more)
             }
@@ -285,7 +275,8 @@ async fn load(
             mount_results(world, entity, sort, items, total, i18n);
             loaded
         } else {
-            let Some(grid) = catalog_refresh::card_grid(world, entity) else {
+            let parts = catalog_refresh::layout_nodes(world, entity);
+            let Some(&grid) = parts.iter().find(|&&id| world.get::<PooledCardGrid>(id).is_some()) else {
                 return;
             };
             let count = match window {
@@ -297,14 +288,14 @@ async fn load(
                 }
                 Window::Sort | Window::Refresh => {
                     if matches!(window, Window::Sort) {
-                        catalog_refresh::reset_scroll(world, entity);
+                        catalog_refresh::reset_scroll(world, &parts);
                     }
                     replace_card_items(world, grid, items);
-                    catalog_refresh::show_empty_state(world, entity, loaded == 0);
+                    catalog_refresh::show_empty_state(world, &parts, loaded == 0);
                     loaded
                 }
             };
-            super::music::update_category_count(world, entity, total, sort.count_key());
+            super::music::update_category_count(world, &parts, total);
             count
         };
         world
@@ -323,7 +314,6 @@ fn mount_results(
     scope_total: usize,
     i18n: crate::i18n::I18n,
 ) {
-    let total_count = card_items.len();
     let artist = matches!(sort, DirectorySort::Artist(..));
     let tag = sort.tag();
     let (title, empty, hint) = if artist {
@@ -339,57 +329,30 @@ fn mount_results(
     let empty_hint = i18n.t(hint);
     let icons = world.resource::<crate::plugin::svg_icon::ResSvgIcons>().icons.clone();
 
-    let empty_state = total_count == 0;
-    let breakpoint = world.resource::<crate::ui::viewport::ViewportSize>();
-    let layout = crate::ui::widget::pooled_card_grid::catalog_card_layout(breakpoint, 800.0, artist);
-    let (columns, dims) = (layout.columns, layout.dims);
-    let visible_range = initial_card_visible_range(total_count, columns, &dims);
-    let data_source = LocalCardItems::new(card_items);
-    let pooled_cards: Vec<_> = data_source
-        .0
-        .iter()
-        .enumerate()
-        .take(visible_range.end)
-        .skip(visible_range.start)
-        .map(|(i, item)| create_catalog_card(i, item, columns, &dims, &icons, &i18n, artist))
-        .collect();
-    let content_height = card_grid_content_height(total_count, columns, &dims);
+    let empty_state = card_items.is_empty();
 
     // 工具栏
     let toolbar = (
         Name::new(format!("{tag}_toolbar")),
-        super::music::catalog_header(),
+        catalog_header::toolbar(),
         children![
-            super::music::catalog_back(&i18n, &icons),
+            catalog_header::back(&i18n, &icons),
             (
                 Name::new(format!("{tag}_title_container")),
-                super::music::catalog_heading(),
+                catalog_header::heading(),
                 children![
-                    super::music::catalog_title(title_label.clone()),
-                    (
-                        CatalogCountText,
-                        Text::new(super::music::category_count(&i18n, scope_total, sort.count_key())),
-                        ui_widget::ui_text_font(13.0),
-                        bevy::text::LineHeight::RelativeToFont(1.5),
-                        ThemeTextColor(tokens::TEXT_MUTED),
-                    ),
+                    catalog_header::toolbar_title(title_label.clone()),
+                    super::music::category_count_label(&i18n, scope_total, sort.count_key()),
                 ],
             ),
             // 排序按钮
             (
-                super::music::catalog_sort_button(&i18n, &icons),
+                catalog_header::sort(&i18n, &icons),
                 bevy::ui_widgets::observe({
                     let i18n = i18n.clone();
                     move |ev: On<TapActivate>, mut commands: Commands, q: Query<&DirectorySort>| {
-                        let current = q.get(container_id).ok();
-                        let options: Vec<SortDialogOption> = sort
-                            .options()
-                            .iter()
-                            .map(|(choice, key)| SortDialogOption {
-                                label: i18n.t(key),
-                                is_current: current == Some(choice),
-                            })
-                            .collect();
+                        let Ok(current) = q.get(container_id) else { return };
+                        let options = current.options(&i18n);
                         commands.trigger(OpenSortDialog {
                             opener: ev.entity,
                             presentation: crate::ui::widget::sort_dialog::SortDialogPresentation::Catalog,
@@ -420,60 +383,17 @@ fn mount_results(
                 }
                 {
                     builder.spawn((
-                        CatalogEmptyState,
+                        super::music::catalog_empty_viewport(),
                         Name::new(format!("{tag}_empty_state")),
-                        (
-                            Node {
-                                flex_direction: FlexDirection::Column,
-                                flex_grow: 1.0,
-                                flex_shrink: 1.0,
-                                flex_basis: Val::Percent(0.0),
-                                padding: UiRect::new(Val::Px(12.0), Val::Px(12.0), Val::ZERO, Val::Px(16.0)),
-                                ..default()
-                            },
-                            crate::ui::viewport::WidthLayout(|node, viewport| {
-                                node.padding.bottom = if viewport >= crate::ui::viewport::ViewportSize::Medium {
-                                    Val::Px(24.0)
-                                } else {
-                                    Val::Px(16.0)
-                                };
-                                node.padding.left = if viewport >= crate::ui::viewport::ViewportSize::Medium {
-                                    Val::Px(40.0)
-                                } else {
-                                    Val::Px(12.0)
-                                };
-                                node.padding.right = if viewport >= crate::ui::viewport::ViewportSize::Medium {
-                                    Val::Px(40.0)
-                                } else {
-                                    Val::Px(12.0)
-                                };
-                            }),
-                        ),
                         children![catalog_empty(empty_title, empty_hint)],
                     ));
                 }
                 {
-                    let inner_content = (
-                        Name::new(format!("{tag}_grid_inner")),
-                        PooledCardGridInner,
-                        Node {
-                            position_type: PositionType::Relative,
-                            width: Val::Percent(100.0),
-                            height: Val::Px(content_height),
-                            min_height: Val::Px(content_height),
-                            flex_shrink: 0.0,
-                            ..default()
-                        },
-                        Children::spawn(SpawnIter(pooled_cards.into_iter())),
-                    );
-
                     let grid = (
                         Name::new(format!("{tag}_grid")),
-                        data_source,
                         catalog_refresh::catalog_scroll(container_id),
-                        PooledCardGridBundle::new(total_count, columns, dims).catalog(artist),
+                        PooledCardGrid::catalog(card_items, format!("{tag}_grid_inner")),
                         super::music::catalog_scroll_style(),
-                        Children::spawn(Spawn(inner_content)),
                     );
 
                     builder.spawn((
@@ -490,5 +410,6 @@ fn mount_results(
 
     let mut container = world.entity_mut(container_id);
     container.despawn_children().insert(Children::spawn(content));
-    catalog_refresh::show_empty_state(world, container_id, empty_state);
+    let parts = catalog_refresh::layout_nodes(world, container_id);
+    catalog_refresh::show_empty_state(world, &parts, empty_state);
 }

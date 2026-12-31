@@ -157,6 +157,23 @@ pub enum LibraryInitialScan {
     StartFailed,
 }
 
+/// Explicit local conversion, independent of playback retention and directory scans.
+pub struct ImportCueInvoke {
+    pub path: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImportCueReturn {
+    MainLibraryUnavailable,
+    InvalidImage,
+    DestinationConflict,
+    Published {
+        library_id: LibraryId,
+        reused: bool,
+        initial_scan: LibraryInitialScan,
+    },
+}
+
 pub struct AddLibraryReturn {
     pub msg: String,
     pub library_id: LibraryId,
@@ -413,6 +430,9 @@ pub struct CreateMusiclistInvoke {
     pub description: String,
     #[serde(default)]
     pub note: String,
+    /// One-time local input. Only the imported artwork hash belongs to the collection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_upload_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -749,6 +769,9 @@ pub struct DbStats {
     pub audio_retention: crate::structs::settings::AudioRetention,
     pub main_shared: bool,
     pub skip_lossy_upscales: bool,
+    pub automatic_auxiliary_fetch: bool,
+    pub retain_referenced_covers: bool,
+    pub catalog_update_policy: crate::structs::settings::CatalogUpdatePolicy,
     pub cleanup_libraries: Vec<LibraryMeta>,
 }
 
@@ -835,6 +858,8 @@ pub type SaveToLibraryReturn = CatalogEditOutcome;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ResourceFileTarget {
+    /// A single OS open request, in delivery order. Paths stay on the local device.
+    Opened(crate::frontend_wake::ForegroundActivation),
     Cache(CachedAudioRef),
     Library {
         original_id: MusicId,

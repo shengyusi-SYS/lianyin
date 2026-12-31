@@ -66,16 +66,14 @@ impl GlassTarget {
     fn optics(self, prefs: &Preferences) -> GlassOptics {
         match self {
             Self::Fullscreen => prefs.value.glass.optics,
-            Self::Shell(ShellGlassPane::Playback) => prefs.shell_glass.playback,
-            Self::Shell(ShellGlassPane::Navigation) => prefs.shell_glass.navigation,
+            Self::Shell(pane) => pane.optics(&prefs.shell_glass),
         }
     }
 
     fn optics_mut(self, prefs: &mut Preferences) -> &mut GlassOptics {
         match self {
             Self::Fullscreen => &mut prefs.value.glass.optics,
-            Self::Shell(ShellGlassPane::Playback) => &mut prefs.shell_glass.playback,
-            Self::Shell(ShellGlassPane::Navigation) => &mut prefs.shell_glass.navigation,
+            Self::Shell(pane) => pane.optics_mut(&mut prefs.shell_glass),
         }
     }
 
@@ -84,10 +82,7 @@ impl GlassTarget {
             Self::Fullscreen => prefs.value.glass = PlayerGlassSettings::default(),
             Self::Shell(pane) => {
                 let defaults = ShellGlassSettings::default();
-                match pane {
-                    ShellGlassPane::Playback => prefs.shell_glass.playback = defaults.playback,
-                    ShellGlassPane::Navigation => prefs.shell_glass.navigation = defaults.navigation,
-                }
+                *pane.optics_mut(&mut prefs.shell_glass) = pane.optics(&defaults);
                 prefs.shell_glass.blur = defaults.blur;
             }
         }

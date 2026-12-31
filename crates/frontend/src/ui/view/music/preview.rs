@@ -126,34 +126,25 @@ pub(in crate::ui::view) fn reconcile_preview(
     rows: Vec<PreviewRow>,
     message: Option<(String, &'static str)>,
 ) {
-    let previous: Vec<_> = world
-        .get::<Children>(parent)
-        .into_iter()
-        .flat_map(|children| children.iter())
-        .collect();
-    let mut existing: std::collections::HashMap<_, _> = previous
-        .iter()
-        .filter_map(|&entity| world.get::<PreviewRow>(entity).map(|row| (row.key.clone(), entity)))
-        .collect();
+    let mut existing = ui_widget::retained::by_key(world, parent, |row: &PreviewRow| row.key.clone());
     let mut order = Vec::with_capacity(rows.len() + usize::from(message.is_some()));
     if let Some((message, class)) = message {
-        let label = previous
-            .iter()
-            .copied()
-            .find(|&entity| world.get::<PreviewMessage>(entity).is_some())
-            .unwrap_or_else(|| {
-                world
-                    .spawn((
-                        ChildOf(parent),
-                        PreviewMessage,
-                        Text::default(),
-                        ClassList::new(class),
-                        ui_widget::ui_text_font(12.0),
-                        ThemeTextColor(tokens::TEXT_MUTED),
-                        Pickable::IGNORE,
-                    ))
-                    .id()
-            });
+        let label = ui_widget::retained::rows::<PreviewMessage>(world, parent)
+            .next()
+            .map(|(e, _)| e);
+        let label = label.unwrap_or_else(|| {
+            world
+                .spawn((
+                    ChildOf(parent),
+                    PreviewMessage,
+                    Text::default(),
+                    ClassList::new(class),
+                    ui_widget::ui_text_font(12.0),
+                    ThemeTextColor(tokens::TEXT_MUTED),
+                    Pickable::IGNORE,
+                ))
+                .id()
+        });
         if let Some(mut text) = world.get_mut::<Text>(label) {
             text.set_if_neq(Text::new(message));
         }
@@ -174,19 +165,7 @@ pub(in crate::ui::view) fn reconcile_preview(
         };
         order.push(entity);
     }
-    let retained: std::collections::HashSet<_> = order.iter().copied().collect();
-    for entity in previous {
-        if !retained.contains(&entity) {
-            ui_widget::focus::leave_subtree(world, entity, parent);
-            world.despawn(entity);
-        }
-    }
-    if world
-        .get::<Children>(parent)
-        .is_none_or(|children| children.as_ref() != order.as_slice())
-    {
-        world.entity_mut(parent).replace_children(&order);
-    }
+    ui_widget::retained::sync(world, parent, &order, parent);
 }
 
 fn update_preview_row(world: &mut World, entity: Entity, row: PreviewRow) {
@@ -214,7 +193,7 @@ fn update_preview_row(world: &mut World, entity: Entity, row: PreviewRow) {
                 if let Some(mut text) = world.get_mut::<Text>(child) {
                     text.set_if_neq(Text::new(row.summary.clone().unwrap_or_default()));
                 }
-                set_preview_display(world, child, row.summary.as_ref().is_some_and(|text| !text.is_empty()));
+                ds::set_flex_visible(world, child, row.summary.as_ref().is_some_and(|text| !text.is_empty()));
             }
             _ if cover_changed && world.get::<CatalogCover>(child).is_some() => {
                 CatalogCover::bind(world, child, row.style.cover().unwrap_or_default().to_owned(), None);
@@ -226,15 +205,6 @@ fn update_preview_row(world: &mut World, entity: Entity, row: PreviewRow) {
         world.entity_mut(entity).insert(row.link.clone());
     }
     world.entity_mut(entity).insert(row);
-}
-
-fn set_preview_display(world: &mut World, entity: Entity, visible: bool) {
-    let display = if visible { Display::Flex } else { Display::None };
-    if let Some(mut node) = world.get_mut::<Node>(entity)
-        && node.display != display
-    {
-        node.display = display;
-    }
 }
 
 fn spawn_preview_row(world: &mut World, parent: Entity, row: PreviewRow, icons: &SvgIconsArc) -> Entity {
@@ -558,7 +528,7 @@ impl CollectedCard {
         let mut hashes = covers.into_iter();
         for (i, entity) in self.covers.into_iter().enumerate() {
             let hash = hashes.next().unwrap_or_default();
-            set_preview_display(world, entity, i == 0 || !hash.is_empty());
+            ds::set_flex_visible(world, entity, i == 0 || !hash.is_empty());
             CatalogCover::bind(world, entity, hash, None);
         }
     }
@@ -639,16 +609,18 @@ pub(super) fn spawn_collected(
     CollectedCard { summary, covers }
 }
 
-pub(super) fn spawn_category_hit(world: &mut World, card: Entity, title: String, link: PageLink) {
+pub(super) fn spawn_category_hit(world: &mut World, card: Entity, title: String, link: PageLink) -> Entity {
     let (button, hovered, tab, _, accessibility) = ds::icon_button_root(title, ButtonKind::Ghost);
-    world.spawn((
-        ChildOf(card),
-        button,
-        hovered,
-        tab,
-        accessibility,
-        Node::default(),
-        ClassList::new("button ghost ordinary-music-category-hit"),
-        link,
-    ));
+    world
+        .spawn((
+            ChildOf(card),
+            button,
+            hovered,
+            tab,
+            accessibility,
+            Node::default(),
+            ClassList::new("button ghost ordinary-music-category-hit"),
+            link,
+        ))
+        .id()
 }

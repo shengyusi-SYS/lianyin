@@ -1,6 +1,9 @@
 //! Entity-local cover identity shared by the playback bar and Zone popup.
+mod recovery;
 use bevy::{asset::AssetId, prelude::*};
 use image::DynamicImage;
+pub(crate) use recovery::Request as PlaybackCoverRequest;
+pub(super) use recovery::retry_visible;
 
 use super::control_bar::{UiControlBarCover, UiZoneId};
 use super::cover_images::{CoverImages, CoverLoadResult};
@@ -28,11 +31,16 @@ impl PendingPlaybackCover {
 pub(crate) struct PlaybackCoverLoads {
     sender: crossbeam_channel::Sender<CoverLoadResult>,
     receiver: crossbeam_channel::Receiver<CoverLoadResult>,
+    retries: recovery::Retries,
 }
 impl Default for PlaybackCoverLoads {
     fn default() -> Self {
         let (sender, receiver) = crossbeam_channel::unbounded();
-        Self { sender, receiver }
+        Self {
+            sender,
+            receiver,
+            retries: default(),
+        }
     }
 }
 
@@ -261,12 +269,11 @@ pub(crate) fn apply_cover_loads(world: &mut World) {
     }
     if !missing.is_empty() {
         let source = PlaybackMediaSource::from_world(world);
-        world.commands().trigger(AsyncTask::spawn(async move |ivk| {
-            for hash in missing {
-                let _ = source.ensure_cover(&ivk, hash, None).await;
-            }
-            Ok(bevy::ecs::world::CommandQueue::default())
-        }));
+        for hash in missing {
+            world
+                .commands()
+                .trigger(PlaybackCoverRequest::new(source.clone(), hash, None).task());
+        }
     }
 }
 
@@ -290,8 +297,11 @@ fn request_palette_for_binding(world: &mut World, entity: Entity, hash: String, 
 pub(crate) fn on_remote_covers_downloaded(
     event: On<crate::ui::ui_event::RemoteCoversDownloaded>,
     targets: Query<(Entity, &RemotePlaybackCover, &UiZoneId)>,
+    projection: Option<Res<crate::ui::playback_projection::current_zone::CurrentZonePlaybackProjection>>,
+    mut loads: ResMut<PlaybackCoverLoads>,
     mut commands: Commands,
 ) {
+    loads.retries.published(&event.0, projection.as_deref());
     let targets: Vec<_> = targets
         .iter()
         .filter(|(_, cover, _)| cover.active && event.0.cover_hashes.contains(&cover.hash))
@@ -302,7 +312,7 @@ pub(crate) fn on_remote_covers_downloaded(
     }
     commands.queue(move |world: &mut World| {
         for (entity, hash, zone) in targets {
-            if !target_is_displayed(world, entity)
+            if !ui_widget::focus::is_displayed(world, entity)
                 || !world
                     .get::<RemotePlaybackCover>(entity)
                     .is_some_and(|cover| cover.active && cover.hash == hash)
@@ -327,20 +337,8 @@ pub(crate) fn cancel_pending_cover(world: &mut World, entity: Entity) {
     }
 }
 
-pub(crate) fn target_is_displayed(world: &World, entity: Entity) -> bool {
-    std::iter::successors(Some(entity), |entity| {
-        world.get::<ChildOf>(*entity).map(|parent| parent.0)
-    })
-    .all(|entity| {
-        world
-            .get::<Node>(entity)
-            .is_none_or(|node| node.display != Display::None)
-            && world.get::<Visibility>(entity) != Some(&Visibility::Hidden)
-    })
-}
-
 pub(crate) fn request_remote_cover(world: &mut World, entity: Entity) {
-    if !target_is_displayed(world, entity) {
+    if !ui_widget::focus::is_displayed(world, entity) {
         return;
     }
     let Some(mut cover) = world.get_mut::<RemotePlaybackCover>(entity) else {
@@ -357,10 +355,9 @@ pub(crate) fn request_remote_cover(world: &mut World, entity: Entity) {
     let hash = cover.hash.clone();
     // The original Handler publishes bytes and RemoteCoversDownloaded before returning.
     // Unknown hashes are followed through the adopted metadata publication instead.
-    world.commands().trigger(AsyncTask::spawn(async move |ivk| {
-        let _ = source.ensure_cover(&ivk, hash, None).await;
-        Ok(bevy::ecs::world::CommandQueue::default())
-    }));
+    world
+        .commands()
+        .trigger(PlaybackCoverRequest::new(source, hash, None).task());
 }
 
 #[cfg(test)]

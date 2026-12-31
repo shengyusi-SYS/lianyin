@@ -571,7 +571,6 @@ pub fn build_identity(world: &mut World, parent: Entity, _params: &PageArgs) -> 
             weight: bevy::text::FontWeight::MEDIUM,
             ..default()
         },
-        ui_widget::ThemedText,
         ui_widget::ThemeTextColor(ui_widget::tokens::TEXT_MUTED),
     ));
 
@@ -1021,7 +1020,6 @@ fn build_doc_modal(
             },
             bevy::text::LineHeight::RelativeToFont(1.25),
         ),
-        ui_widget::ThemedText,
         ui_widget::ThemeTextColor(ui_widget::tokens::TEXT_PRIMARY),
     ));
 
@@ -1029,12 +1027,15 @@ fn build_doc_modal(
         .spawn((
             ChildOf(header),
             Name::new("setup-document-close"),
-            ui_widget::design_system::icon_button_root(i18n.t("close"), ui_widget::design_system::ButtonKind::Ghost),
+            ui_widget::design_system::icon_button_bundle(
+                i18n.t("close"),
+                svgs.x(),
+                ui_widget::design_system::ButtonKind::Ghost,
+            ),
             Node {
                 flex_shrink: 0.0,
                 ..default()
             },
-            children![ui_widget::design_system::button_icon(svgs.x())],
         ))
         .id();
     if let Some(mut focus) = world.get_resource_mut::<bevy::input_focus::InputFocus>() {
@@ -1082,7 +1083,6 @@ fn build_doc_modal(
                     },
                     bevy::text::LineHeight::RelativeToFont(1.625),
                 ),
-                ui_widget::ThemedText,
                 ui_widget::ThemeTextColor(ui_widget::tokens::TEXT_PRIMARY),
             ));
         }
@@ -1100,7 +1100,6 @@ fn build_doc_modal(
             },
             bevy::text::LineHeight::RelativeToFont(1.625),
         ),
-        ui_widget::ThemedText,
         ui_widget::ThemeTextColor(ui_widget::tokens::TEXT_SECONDARY),
     ));
 
@@ -1128,7 +1127,6 @@ fn build_doc_modal(
                     ..default()
                 },
             ),
-            ui_widget::ThemedText,
             ui_widget::ThemeTextColor(ui_widget::tokens::TEXT_PRIMARY),
         ));
         for p_key in paragraph_keys {
@@ -1142,7 +1140,6 @@ fn build_doc_modal(
                     },
                     bevy::text::LineHeight::RelativeToFont(1.625),
                 ),
-                ui_widget::ThemedText,
                 ui_widget::ThemeTextColor(ui_widget::tokens::TEXT_SECONDARY),
             ));
         }

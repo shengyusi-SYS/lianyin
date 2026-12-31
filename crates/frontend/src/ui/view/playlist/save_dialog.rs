@@ -28,13 +28,7 @@ pub(super) struct OpenSavePlaylistAsMusiclistDialog {
 }
 
 #[derive(Component)]
-pub(super) struct SavePlaylistAsMusiclistNameInput;
-
-#[derive(Component)]
 pub(super) struct SavePlaylistAsMusiclistDialogOverlay;
-
-#[derive(Component)]
-pub(super) struct SavePlaylistAsMusiclistDialogContainer;
 
 #[derive(Resource, Default)]
 pub(super) struct SavePlaylistAsMusiclistDialogState {
@@ -43,7 +37,6 @@ pub(super) struct SavePlaylistAsMusiclistDialogState {
 
     pub queue: Option<ZoneQueueRef>,
     pub generation: u64,
-    pub default_name: String,
     pub container_id: Option<Entity>,
 }
 
@@ -102,7 +95,6 @@ pub(super) fn on_open_save_playlist_as_musiclist_dialog(
     dialog_state.generation = dialog_state.generation.wrapping_add(1);
     let generation = dialog_state.generation;
     dialog_state.queue = Some(queue.clone());
-    dialog_state.default_name = playlist_name.clone();
     dialog_state.container_id = Some(ev.container_id);
     let container_id = ev.container_id;
 
@@ -112,10 +104,9 @@ pub(super) fn on_open_save_playlist_as_musiclist_dialog(
         SavePlaylistAsMusiclistDialogOverlay,
         ui_widget::ManagedDialogClose,
     ));
-    commands.entity(panel).insert((
-        Name::new("SavePlaylistAsMusiclistDialogContainer"),
-        SavePlaylistAsMusiclistDialogContainer,
-    ));
+    commands
+        .entity(panel)
+        .insert(Name::new("SavePlaylistAsMusiclistDialogContainer"));
     commands
         .entity(slots.header)
         .insert(ui_widget::design_system::dialog_heading(
@@ -125,14 +116,11 @@ pub(super) fn on_open_save_playlist_as_musiclist_dialog(
         ));
     commands.entity(slots.body).insert(children![ui_widget::dialog_field(
         field_name.as_str(),
-        (
-            SavePlaylistAsMusiclistNameInput,
-            ui_widget::dialog_input(ui_widget::TextInputProps {
-                placeholder,
-                initial_value: playlist_name,
-                ..crate::ui::widget::user_text_input::required_name()
-            }),
-        ),
+        ui_widget::dialog_input(ui_widget::TextInputProps {
+            placeholder,
+            initial_value: playlist_name,
+            ..crate::ui::widget::user_text_input::required_name()
+        }),
     )]);
     commands.entity(slots.footer).insert(children![
         (
@@ -155,7 +143,7 @@ pub(super) fn on_open_save_playlist_as_musiclist_dialog(
                 move |ev: On<Activate>,
                       mut commands: Commands,
                       mut dialog_state: ResMut<SavePlaylistAsMusiclistDialogState>,
-                      inputs: Query<&ui_widget::TextInputValue, With<SavePlaylistAsMusiclistNameInput>>,
+                      form: ui_widget::DialogForm,
                       drag_state: Option<Res<PlaylistDragState>>,
                       sorts: Query<&PlaylistCurrentSort>,
                       contexts: Query<&super::PlaylistPageSourceContext>,
@@ -178,7 +166,7 @@ pub(super) fn on_open_save_playlist_as_musiclist_dialog(
                         return;
                     }
 
-                    let input = inputs.iter().next().map(|input| input.0.as_str()).unwrap_or_default();
+                    let Some(input) = form.text(ev.entity) else { return };
                     let Ok(name) = lianyin_share::user_text::normalize_required_name(input) else {
                         crate::ui::widget::user_text_input::show_invalid_warning(&mut commands, &i18n);
                         return;
@@ -299,7 +287,6 @@ pub(super) fn dismiss_save_playlist_as_musiclist_dialog(
     dialog_state.submitting = false;
 
     dialog_state.queue = None;
-    dialog_state.default_name.clear();
     dialog_state.container_id = None;
 
     for entity in &overlays {
@@ -386,7 +373,6 @@ mod tests {
             target: crate::zone_test_support::target("zone-a"),
             queue_id: "playlist-1".into(),
         });
-        state.default_name = "Focus Mix".to_string();
         drop(state);
 
         app.world_mut().commands().trigger(DismissSavePlaylistAsMusiclistDialog);
@@ -399,6 +385,5 @@ mod tests {
         assert!(!state.open);
         assert!(!state.submitting);
         assert!(state.queue.is_none());
-        assert!(state.default_name.is_empty());
     }
 }

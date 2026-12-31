@@ -50,8 +50,11 @@ fn mount(app: &mut App, shared: bool) -> Entity {
     let mut library = Library::empty("root".into());
     library.private.shared = shared;
     library.private.scan_policy.watch_supported = true;
-    let controls = controls(&library, app.world().resource::<I18n>(), None::<()>, None);
-    app.world_mut().spawn(controls).id()
+    let i18n = app.world().resource::<I18n>().clone();
+    app.world_mut()
+        .spawn(Node::default())
+        .with_children(|parent| super::mount(parent, &library, &i18n, None::<()>, None))
+        .id()
 }
 
 #[test]

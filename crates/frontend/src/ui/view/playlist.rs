@@ -175,7 +175,7 @@ struct PlaylistDropdownPanel;
 /// 该页面工作台的播放列表元数据，供所属选择器使用。
 #[derive(Component, Clone, Default)]
 struct AllPlaylistsMeta {
-    queues: Vec<ZoneQueueInfo>,
+    queues: std::sync::Arc<[ZoneQueueInfo]>,
     revision: u64,
     target: Option<ZoneTarget>,
     observed_publication: Option<(uuid::Uuid, u64)>,
@@ -184,7 +184,7 @@ struct AllPlaylistsMeta {
 impl From<lianyin_share::structs::zone_control::ZoneQueues> for AllPlaylistsMeta {
     fn from(directory: lianyin_share::structs::zone_control::ZoneQueues) -> Self {
         Self {
-            queues: directory.queues,
+            queues: directory.queues.into(),
             revision: directory.revision,
             target: Some(directory.target),
             observed_publication: None,
@@ -1507,11 +1507,7 @@ async fn builder(
                             },
                             ..default()
                         },
-                        crate::ui::viewport::ViewportWidthLayout(|node, width, viewport| {
-                            let inset = Val::Px(ordinary_page_inset(width, viewport));
-                            node.padding.left = inset;
-                            node.padding.right = inset;
-                        }),
+                        crate::ui::layout::ordinary_page_padding(),
                     ),
                     Children::spawn(SpawnWith(move |builder: &mut ChildSpawner| {
                         builder.spawn(inner_content);

@@ -18,41 +18,37 @@ pub(super) fn mount(
     title: String,
     class: &'static str,
 ) -> Option<ds::DialogShell> {
-    let shell_root = match world.spawn_scene(ds::dialog_shell((), (), ())) {
-        Ok(entity) => entity.id(),
-        Err(error) => {
-            tracing::error!(?error, name, "could not mount target picker");
-            return None;
-        }
-    };
-    let shell = world
-        .get::<ds::DialogShell>(shell_root)
-        .expect("target picker shell")
-        .clone();
-    let mut classes = ClassList::new("dialog ly-standard-dialog");
-    classes.add(class);
+    let ds::MountedDialog { slots, .. } = mount_panel(world, overlay, name, title.clone(), class)?;
+    world.spawn((ChildOf(slots.header), Text(title), ClassList::new("ly-dialog-title")));
+    Some(slots)
+}
+
+/// These overlays own their close policy even before their data arrives.
+pub(super) fn mount_panel(
+    world: &mut World,
+    overlay: Entity,
+    name: &'static str,
+    title: String,
+    class: &'static str,
+) -> Option<ds::MountedDialog> {
+    let (shell_root, shell) = ds::mount_dialog_page(world)?;
+    crate::ui::popup::style_standard_page(world, shell);
     let panel = world
         .spawn((
             ChildOf(overlay),
             Name::new(name),
-            ds::modal_surface(title.clone()),
+            ds::modal_surface(title),
             Node::default(),
-            classes,
+            ClassList::new_with_classes(["dialog", "ly-standard-dialog", class]),
         ))
         .id();
     world.entity_mut(shell_root).insert(ChildOf(panel));
     world
         .entity_mut(overlay)
         .insert((ds::ModalParts { dialog: panel }, ds::ModalFocusScope));
-    world
-        .entity_mut(shell.header)
-        .insert(ClassList::new("ly-dialog-header ly-standard-dialog-header"));
-    world.spawn((ChildOf(shell.header), Text(title), ClassList::new("ly-dialog-title")));
-    world
-        .entity_mut(shell.body)
-        .insert(ClassList::new("ly-dialog-body ly-standard-dialog-body"));
-    world
-        .entity_mut(shell.footer)
-        .insert(ClassList::new("ly-dialog-footer ly-standard-dialog-footer"));
-    Some(shell)
+    Some(ds::MountedDialog {
+        root: overlay,
+        panel,
+        slots: shell,
+    })
 }

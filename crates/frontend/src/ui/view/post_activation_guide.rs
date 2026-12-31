@@ -22,7 +22,7 @@ use lianyin_share::structs::{
     musiclist_display::MusicListDisplayMeta,
 };
 use tracing::warn;
-use ui_widget::{TapActivate, ThemeTextColor, ThemedText, tokens};
+use ui_widget::{TapActivate, ThemeTextColor, tokens};
 
 use crate::{
     lifecycle::{GuiLifecycleState, SetupPhaseResource},
@@ -609,7 +609,6 @@ fn spawn_library_page(
             ..default()
         },
         Text::new(i18n.t("post-guide-import-needs-library")),
-        ThemedText,
         TextFont {
             font_size: bevy::text::FontSize::Px(13.0),
             ..default()
@@ -652,7 +651,6 @@ fn spawn_music_section_header(world: &mut World, parent: Entity, title: String) 
             },
             children![(
                 Text::new(title),
-                ThemedText,
                 TextFont {
                     font_size: bevy::text::FontSize::Px(16.0),
                     weight: bevy::text::FontWeight::SEMIBOLD,
@@ -790,15 +788,7 @@ fn reconcile_guide_cards<C: Component + PartialEq>(
     id: impl Fn(&C) -> &str,
     mut spawn_card: impl FnMut(&mut World, &C) -> Entity,
 ) {
-    let previous: Vec<_> = world
-        .get::<Children>(target)
-        .into_iter()
-        .flat_map(Children::iter)
-        .collect();
-    let mut existing: std::collections::HashMap<_, _> = previous
-        .iter()
-        .filter_map(|&row| Some((id(world.get::<C>(row)?).to_owned(), row)))
-        .collect();
+    let mut existing = ui_widget::retained::by_key(world, target, |item: &C| id(item).to_owned());
     let ordered: Vec<_> = items
         .into_iter()
         .map(|item| {
@@ -812,13 +802,7 @@ fn reconcile_guide_cards<C: Component + PartialEq>(
             row
         })
         .collect();
-    if previous != ordered {
-        let retained: std::collections::HashSet<_> = ordered.iter().copied().collect();
-        for row in previous.into_iter().filter(|row| !retained.contains(row)) {
-            world.despawn(row);
-        }
-        world.entity_mut(target).replace_children(&ordered);
-    }
+    ui_widget::retained::sync(world, target, &ordered, target);
 }
 
 fn render_guide_library_projection(world: &mut World, target: Entity, libraries: Vec<Library>) {
@@ -1275,7 +1259,7 @@ fn load_remote_clients(
             Some(clients) => Ok(clients),
             None => ivk.get_discovered_clients().await.map(Into::into),
         };
-        let candidates = ivk.get_discovery_candidates().await.unwrap_or_default();
+        let mut candidates = ivk.get_discovery_candidates().await.unwrap_or_default();
         let commercial_access = ivk
             .get_commercial_authorization()
             .await
@@ -1293,6 +1277,7 @@ fn load_remote_clients(
             owner.in_flight = None;
             let follow_up = std::mem::take(&mut owner.dirty);
             drop(owner);
+            settings::LoadingCandidates::finish(world, target, &mut candidates);
             if follow_up {
                 world
                     .commands()
@@ -1333,7 +1318,7 @@ fn load_remote_clients(
                 match clients {
                     Ok(clients) => {
                         entity.insert(Children::spawn(Spawn(settings::onboarding_remote_clients_region(
-                            clients.to_vec(),
+                            clients,
                             candidates,
                             commercial_access,
                             pending,
@@ -1452,6 +1437,7 @@ fn on_reload_remote_clients_guide(
             .map(crate::display_invalidation::DisplayInvalidation::client_read)
             .unwrap_or_default()
     });
+    commands.entity(target).insert(settings::LoadingCandidates::default());
     commands.trigger(load_remote_clients(
         target,
         pending.current(target),
@@ -1869,7 +1855,7 @@ mod tests {
         app.world_mut()
             .entity_mut(target)
             .insert(Children::spawn(Spawn(settings::onboarding_remote_clients_region(
-                Vec::new(),
+                Default::default(),
                 Vec::new(),
                 CommercialAccessView::LocalOnly,
                 settings::DeviceListState {

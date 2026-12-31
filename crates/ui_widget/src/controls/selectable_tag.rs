@@ -26,7 +26,7 @@ use bevy_resvg::prelude::UiSvg;
 
 use crate::{
     font_styles::InheritableFont,
-    theme::{ThemeBackgroundColor, ThemeFontColor, ThemeToken, ThemedText},
+    theme::{ThemeBackgroundColor, ThemeFontColor, ThemeToken},
     tokens,
 };
 
@@ -66,7 +66,7 @@ pub fn selectable_tag<M: Component>(label: impl Into<String>, marker: M, selecte
         ThemeBackgroundColor(bg),
         ThemeFontColor(text),
         InheritableFont::new(12.0),
-        children![(Text::new(label), ThemedText)],
+        children![Text::new(label)],
     )
 }
 
@@ -107,7 +107,7 @@ pub fn selectable_tag_with_icon<M: Component>(
                     ..Default::default()
                 },
             ));
-            spawner.spawn((Text::new(label), ThemedText));
+            spawner.spawn(Text::new(label));
         })),
     )
 }

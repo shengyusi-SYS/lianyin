@@ -1,20 +1,17 @@
 use crate::router_setup::*;
+use crate::ui::view::catalog_header;
+use crate::ui::view::catalog_sort;
 use bevy::prelude::*;
-use lianyin_share::structs::invoke::remote_library_sort_is_supported;
 use lianyin_share::structs::library::{Library, LibraryMeta};
-use lianyin_share::structs::music_list::{SortField, SortOrder};
 
-use super::{LIBRARY_DETAIL_SORT_OPTIONS, LibraryDetailCurrentSort, PAGE_TAG};
+use super::{LibraryDetailCurrentSort, PAGE_TAG};
 use super::{LibraryDetailPageInstanceId, pending_play::RemoteLibraryAllSubtreePending};
 use crate::plugin::svg_icon::SvgIconsArc;
 use crate::router_setup::{R_LIBRARY, R_LIBRARY_DETAIL, ResLibraryDetailContext};
-use crate::ui::catalog_refresh::{CatalogCountText, CatalogEmptyState, CatalogResults};
+use crate::ui::catalog_refresh::CatalogResults;
 use crate::ui::ui_component::UiPlayLibraryBtn;
-use crate::ui::widget::pooled_card_grid::{
-    CardItem, LibraryFolderCardItem, LocalCardItems, PooledCardGridBundle, PooledCardGridInner, RemoteCoverContext,
-    card_grid_content_height, library_folder_layout,
-};
-use crate::ui::widget::sort_dialog::{OpenSortDialog, SortDialogOption};
+use crate::ui::widget::pooled_card_grid::{CardItem, LibraryFolderCardItem, PooledCardGrid, RemoteCoverContext};
+use crate::ui::widget::sort_dialog::OpenSortDialog;
 use bevy_flair::prelude::ClassList;
 use ui_widget::design_system::{self as ds, ButtonKind};
 use ui_widget::{PooledListBundle, TapActivate, ThemeTextColor, tokens};
@@ -32,25 +29,6 @@ pub(super) enum LibraryDetailBackTarget {
 #[derive(Component)]
 pub(crate) struct LibraryDetailLoadingStatusText {
     pub page_entity: Entity,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LibraryDetailSortOptionMeta {
-    pub field: SortField,
-    pub order: SortOrder,
-    pub label_key: &'static str,
-}
-
-pub(crate) fn build_library_detail_sort_options(is_remote: bool) -> Vec<LibraryDetailSortOptionMeta> {
-    LIBRARY_DETAIL_SORT_OPTIONS
-        .iter()
-        .filter(|(field, _, _)| !is_remote || remote_library_sort_is_supported(*field))
-        .map(|(field, order, label_key)| LibraryDetailSortOptionMeta {
-            field: *field,
-            order: *order,
-            label_key,
-        })
-        .collect()
 }
 
 pub(crate) fn execute_library_detail_back(
@@ -114,27 +92,12 @@ pub(super) fn header_section(
     (
         Name::new("library_detail_header"),
         ClassList::new("ordinary-library-detail-header"),
-        super::super::music::catalog_header(),
+        catalog_header::toolbar(),
         children![
             (
                 Name::new("library_detail_back"),
-                ds::icon_button_root(i18n.t("library-detail-back"), ButtonKind::Ghost),
-                Node {
-                    margin: UiRect::left(Val::Px(-8.0)),
-                    ..default()
-                },
-                children![(
-                    icons.chevron_left(),
-                    Node {
-                        width: Val::Px(20.0),
-                        height: Val::Px(20.0),
-                        ..default()
-                    },
-                    TextColor::default(),
-                    Pickable::IGNORE
-                )],
+                catalog_header::back_button(&i18n, &icons),
                 bevy::ui_widgets::observe({
-                    let back_target = back_target.clone();
                     move |_ev: On<TapActivate>,
                           mut ctx: ResMut<ResLibraryDetailContext>,
                           mut router: PageNavigator,
@@ -151,15 +114,13 @@ pub(super) fn header_section(
                 }),
             ),
             (
-                super::super::music::catalog_heading(),
+                catalog_header::heading(),
                 children![
-                    super::super::music::catalog_title(title),
-                    (
-                        CatalogCountText,
-                        Text::new(super::super::music::track_count(&i18n, library.stats.music_count)),
-                        ui_widget::ui_text_font(13.0),
-                        bevy::text::LineHeight::RelativeToFont(1.5),
-                        ThemeTextColor(tokens::TEXT_MUTED),
+                    catalog_header::toolbar_title(title),
+                    super::super::music::category_count_label(
+                        &i18n,
+                        library.stats.music_count as usize,
+                        "music-index-track-count"
                     ),
                 ],
             ),
@@ -179,20 +140,16 @@ pub(super) fn header_section(
                     ),
                     (
                         Name::new("library_detail_sort"),
-                        crate::ui::view::music::catalog_sort_button(&i18n, &icons),
+                        catalog_header::sort(&i18n, &icons),
                         bevy::ui_widgets::observe({
                             let i18n = i18n.clone();
                             move |ev: On<TapActivate>, mut commands: Commands, q: Query<&LibraryDetailCurrentSort>| {
-                                let current = q.get(container_id).ok();
-                                let options: Vec<SortDialogOption> = build_library_detail_sort_options(is_remote_sort)
-                                    .into_iter()
-                                    .map(|option| SortDialogOption {
-                                        label: i18n.t(option.label_key),
-                                        is_current: current.is_some_and(|c| {
-                                            c.sort_field == option.field && c.sort_order == option.order
-                                        }),
-                                    })
-                                    .collect();
+                                let Ok(current) = q.get(container_id) else { return };
+                                let options = catalog_sort::options(
+                                    &i18n,
+                                    catalog_sort::library(is_remote_sort),
+                                    (current.sort_field, current.sort_order),
+                                );
                                 commands.trigger(OpenSortDialog {
                                     opener: ev.entity,
                                     presentation: crate::ui::widget::sort_dialog::SortDialogPresentation::Catalog,
@@ -203,9 +160,7 @@ pub(super) fn header_section(
                         }),
                     ),
                     (
-                        ds::icon_button_root(i18n.t("library-detail-play-all"), ButtonKind::Primary),
-                        Node::default(),
-                        children![ds::button_icon(icons.play_filled())],
+                        catalog_header::play_all(&i18n, &icons),
                         UiPlayLibraryBtn {
                             id: library.meta.id,
                             name: library.meta.name,
@@ -299,49 +254,32 @@ pub(super) fn folder_section(
     let folder_title = i18n.t("library-stat-folders");
     let card_items = folder_card_items(&i18n, libs, endpoint_id.as_deref());
     let total_count = card_items.len();
-    let crate::ui::widget::pooled_card_grid::ResolvedCardLayout { columns, dims } =
-        library_folder_layout(800.0, total_count);
-    let content_height = card_grid_content_height(total_count, columns, &dims);
-
-    let grid_inner = (
-        Name::new("library_detail_folders_inner"),
-        PooledCardGridInner,
-        Node {
-            position_type: PositionType::Relative,
-            width: Val::Percent(100.0),
-            height: Val::Px(content_height),
-            min_height: Val::Px(content_height),
-            flex_shrink: 0.0,
-            ..default()
-        },
-    );
-
     let grid = (
         Name::new("library_detail_folders_grid"),
         LibraryDetailPart::FolderGrid,
-        PooledCardGridBundle::external(total_count, columns, dims, scroll_entity, scroll_entity),
-        LocalCardItems::new(card_items),
+        PooledCardGrid::folders(card_items, scroll_entity),
         Node {
             flex_direction: FlexDirection::Column,
             width: Val::Percent(100.0),
             ..default()
         },
-        Children::spawn(Spawn(grid_inner)),
     );
 
     (
         LibraryDetailPart::FolderPanel,
         Name::new("library_detail_folders"),
         ui_widget::CollapsiblePanel { expanded: true },
-        Node {
-            display: if total_count == 0 { Display::None } else { Display::Flex },
-            flex_direction: FlexDirection::Column,
-            row_gap: Val::ZERO,
-            // The following track heading already contributes 4 px of its own.
-            margin: UiRect::new(Val::ZERO, Val::ZERO, Val::Px(16.0), Val::Px(16.0)),
-            flex_shrink: 0.0,
-            ..default()
-        },
+        ui_widget::focus::flex_node(
+            Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::ZERO,
+                // The following track heading already contributes 4 px of its own.
+                margin: UiRect::new(Val::ZERO, Val::ZERO, Val::Px(16.0), Val::Px(16.0)),
+                flex_shrink: 0.0,
+                ..default()
+            },
+            total_count > 0,
+        ),
         children![
             super::super::music::catalog_related_header(folder_title, &icons),
             (
@@ -370,23 +308,17 @@ pub(super) fn music_section<B: Bundle + 'static>(
     icons: SvgIconsArc,
     scroll_entity: Entity,
 ) -> impl Bundle {
-    let play_icon = icons.play_filled();
-    let (button, hovered, tab, mut classes) = ds::button_root(ButtonKind::Primary);
-    classes.add("ordinary-library-play-current");
-
     (
         Name::new("library_detail_music_section"),
         LibraryDetailPart::Music,
-        Node {
-            display: if effective_count == 0 {
-                Display::None
-            } else {
-                Display::Flex
+        ui_widget::focus::flex_node(
+            Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::ZERO,
+                ..default()
             },
-            flex_direction: FlexDirection::Column,
-            row_gap: Val::ZERO,
-            ..default()
-        },
+            effective_count > 0,
+        ),
         Children::spawn(SpawnWith(move |spawner: &mut ChildSpawner| {
             spawner.spawn((
                 Node {
@@ -415,21 +347,17 @@ pub(super) fn music_section<B: Bundle + 'static>(
                         ),],
                     ),
                     (
-                        button,
-                        hovered,
-                        tab,
-                        classes,
-                        Node::default(),
+                        ds::labelled_button(
+                            i18n.t("library-detail-play-current"),
+                            ButtonKind::Primary,
+                            Some(icons.play_filled())
+                        ),
                         UiPlayLibraryBtn {
                             id: lib_id,
                             name: lib_name,
                             all: false,
                             endpoint_id
                         },
-                        children![
-                            ds::button_icon(play_icon),
-                            ds::button_label(i18n.t("library-detail-play-current"))
-                        ],
                     ),
                 ],
             ));
@@ -446,87 +374,6 @@ pub(super) fn music_section<B: Bundle + 'static>(
             ));
         })),
     )
-}
-
-pub(super) fn empty_state_section(i18n: crate::i18n::I18n, icons: SvgIconsArc) -> impl Bundle {
-    (
-        CatalogEmptyState,
-        Node {
-            flex_direction: FlexDirection::Column,
-            align_items: AlignItems::Center,
-            justify_content: JustifyContent::Center,
-            row_gap: Val::Px(16.0),
-            column_gap: Val::Px(16.0),
-            padding: UiRect::axes(Val::Px(20.0), Val::Px(64.0)),
-            ..default()
-        },
-        children![
-            (
-                icons.folder_open(),
-                Node {
-                    width: Val::Px(56.0),
-                    height: Val::Px(56.0),
-                    ..default()
-                },
-                ThemeTextColor(tokens::TEXT_MUTED),
-            ),
-            (
-                Text::new(i18n.t("library-detail-empty-folder")),
-                TextFont {
-                    font_size: bevy::text::FontSize::Px(14.0),
-                    ..default()
-                },
-                ThemeTextColor(tokens::TEXT_MUTED),
-            ),
-        ],
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn library_detail_remote_read_sort_options_hide_local_only_fields() {
-        let remote = build_library_detail_sort_options(true);
-
-        assert!(remote.iter().all(|opt| opt.label_key != "sort-date-added-asc"));
-        assert!(remote.iter().all(|opt| opt.label_key != "sort-date-added-desc"));
-    }
-
-    #[test]
-    fn library_detail_file_modified_sort_options_are_local_only_with_exact_labels() {
-        let local = build_library_detail_sort_options(false);
-        let remote = build_library_detail_sort_options(true);
-        let expected = [
-            LibraryDetailSortOptionMeta {
-                field: SortField::FileModified,
-                order: SortOrder::Asc,
-                label_key: "sort-file-modified-asc",
-            },
-            LibraryDetailSortOptionMeta {
-                field: SortField::FileModified,
-                order: SortOrder::Desc,
-                label_key: "sort-file-modified-desc",
-            },
-        ];
-
-        for option in expected {
-            assert!(local.contains(&option), "local detail must expose {option:?}");
-            assert!(!remote.contains(&option), "remote detail must hide {option:?}");
-        }
-    }
-
-    #[test]
-    fn library_detail_file_modified_sort_options_locales_use_file_semantics() {
-        let zh = include_str!("../../../../assets/locales/zh-CN/common.ftl");
-        let en = include_str!("../../../../assets/locales/en/common.ftl");
-
-        assert!(zh.contains("sort-file-modified-asc = 文件修改时间升序"));
-        assert!(zh.contains("sort-file-modified-desc = 文件修改时间降序"));
-        assert!(en.contains("sort-file-modified-asc = File modified ascending"));
-        assert!(en.contains("sort-file-modified-desc = File modified descending"));
-    }
 }
 
 #[cfg(test)]

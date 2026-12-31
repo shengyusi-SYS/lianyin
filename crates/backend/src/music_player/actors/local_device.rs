@@ -13,7 +13,9 @@ use tokio_util::sync::CancellationToken;
 
 use lianyin_share::structs::clock::{Generation, StreamId};
 use lianyin_share::structs::device_sync_status::ParticipantEpoch;
-use lianyin_share::structs::request::{OutputPlaybackBudget, TeardownZoneExecutionResponse};
+use lianyin_share::structs::request::{
+    OutputPlaybackBudget, PlaybackOutputFailure, RenewZoneExecutionLivenessResponse, TeardownZoneExecutionResponse,
+};
 use lianyin_share::structs::transport_profile::TransportProfileMetadata;
 
 use crate::device_access::{PCM_STREAM_REGISTRY, RetiredStreamBindings, execution_tuple_matches};
@@ -22,15 +24,13 @@ use crate::music_player::http_range_reader::SourceWorkerTasks;
 use crate::music_player::sync::pcm_chunk::SyncPcmChunk;
 use crate::music_player::types::{
     AttachedPcmStreamRuntime, DeviceId, DeviceManagerMessage, ExecutionLivenessGrant, ExecutionLivenessScope,
-    LocalDeviceMessage, OutputExecutionTeardownError, OutputRouteFailureReason, PipelineData, PreciseAttachError,
-    PreciseExecutionMapping, PreciseOutputReservation, PreciseTransportRole, RendererOutputScope, SessionId,
-    SessionLifecycleReason, StreamExecutionTuple, TrackInfo, ZoneMessage,
+    LocalDeviceMessage, OutputClock, OutputExecutionTeardownError, OutputRouteFailureReason, PipelineData,
+    PreciseAttachError, PreciseExecutionMapping, PreciseOutputReservation, PreciseOutputSettings, PreciseTransportRole,
+    RendererOutputScope, SessionId, SessionLifecycleReason, StreamExecutionTuple,
 };
 
-use error::PreciseSyncDrainCompletion;
 pub(crate) use file_supply::FileFeedExecutor;
 pub use file_supply::{FileOutputPreparation, OutputFile};
-use seek_output::execution_tuple;
 pub use state::LocalDeviceArguments;
 use state::*;
 
@@ -53,16 +53,13 @@ fn precise_attach_state_matches(
     incoming_reservation: &PreciseOutputReservation,
     existing_transport: Option<&TransportProfileMetadata>,
     incoming_transport: &TransportProfileMetadata,
-    existing_device_delay: Option<crate::music_player::types::PreciseDeviceDelayUs>,
-    incoming_device_delay: crate::music_player::types::PreciseDeviceDelayUs,
-    existing_target_queue_depth_ms: Option<i64>,
-    incoming_target_queue_depth_ms: i64,
+    existing_settings: Option<&PreciseOutputSettings>,
+    incoming_settings: &PreciseOutputSettings,
 ) -> bool {
     existing_scope == Some(incoming_scope)
         && existing_reservation == Some(incoming_reservation)
         && existing_transport == Some(incoming_transport)
-        && existing_device_delay == Some(incoming_device_delay)
-        && existing_target_queue_depth_ms == Some(incoming_target_queue_depth_ms)
+        && existing_settings == Some(incoming_settings)
 }
 
 fn precise_attach_tuple_allowed(
@@ -155,35 +152,9 @@ impl Actor for LocalDevice {
                 Self::set_pipeline_volume(state, &session_id, volume, execution);
             }
 
-            LocalDeviceMessage::ResumeOutputRoute {
-                observed_version,
-                reply,
-            } => {
-                let result = if let Some(manager) = &state.device_manager {
-                    match ractor::call!(manager, |reply| DeviceManagerMessage::ResumeOutputRoute {
-                        device_id: state.device_id.clone(),
-                        observed_version,
-                        expected_actor_id: Some(myself.get_id()),
-                        expected_session_id: None,
-                        reply,
-                    }) {
-                        Ok(Some(policy)) => Ok(lianyin_share::structs::request::ResumeOutputRouteResponse {
-                            released: !policy.headphones_disconnected,
-                            policy,
-                        }),
-                        Ok(None) => Err(crate::endpoint_client::DeviceControlError::RuntimeUnavailable(
-                            "output route changed".into(),
-                        )),
-                        Err(error) => Err(crate::endpoint_client::DeviceControlError::Transport(anyhow::anyhow!(
-                            error
-                        ))),
-                    }
-                } else {
-                    Err(crate::endpoint_client::DeviceControlError::RuntimeUnavailable(
-                        "output owner unavailable".into(),
-                    ))
-                };
-                let _ = reply.send(result);
+            LocalDeviceMessage::ResumeRemoteOutputRoute { reply, .. } => {
+                // The Zone sends local policy changes directly to DeviceManager.
+                let _ = reply.send(false);
             }
 
             LocalDeviceMessage::GetActorInstanceId(reply) => {
@@ -234,8 +205,7 @@ impl Actor for LocalDevice {
                 output_reservation,
                 transport_role,
                 transport_metadata,
-                device_delay,
-                target_queue_depth_ms,
+                settings,
                 reuse_output_from,
                 reply,
             } => {
@@ -310,8 +280,6 @@ impl Actor for LocalDevice {
                             output_scope: existing_scope,
                             output_reservation: existing_reservation,
                             transport_metadata: existing_tm,
-                            device_delay: existing_delay,
-                            target_queue_depth_ms: existing_tqd,
                             ..
                         } = &existing.data;
                         if !precise_attach_state_matches(
@@ -321,10 +289,8 @@ impl Actor for LocalDevice {
                             &output_reservation,
                             existing_tm.as_ref(),
                             &transport_metadata,
-                            *existing_delay,
-                            device_delay,
-                            *existing_tqd,
-                            target_queue_depth_ms,
+                            existing_runtime.as_ref().map(|runtime| runtime.output_settings()),
+                            &settings,
                         ) {
                             let _ = reply.send(Err(PreciseAttachError::LeaseExpired));
                             return Ok(());
@@ -367,18 +333,14 @@ impl Actor for LocalDevice {
                     output_scope: candidate_scope,
                     runtime_binding_identity: cand_rbi,
                     transport_metadata: cand_tm,
-                    device_delay: cand_delay,
-                    target_queue_depth_ms: cand_tqd,
                     broadcast_sender: cand_bs,
                     ..
                 } = &mut candidate.data;
                 *candidate_scope = Some(output_scope.clone());
                 *cand_rbi = Some(runtime_binding_identity);
                 *cand_tm = Some(transport_metadata.clone());
-                *cand_delay = Some(device_delay);
-                *cand_tqd = Some(target_queue_depth_ms);
                 let mut file_overlays = None;
-                let (broadcast_sender, endpoint_clock_capability, uses_zone_clock) = match transport_role {
+                let (broadcast_sender, clock) = match transport_role {
                     PreciseTransportRole::File {
                         input,
                         clock,
@@ -402,65 +364,30 @@ impl Actor for LocalDevice {
                             Some(overlays.unwrap_or_else(|| {
                                 crate::music_player::sync::file_overlay::FileOverlayBus::new(format)
                             }));
-                        match clock {
-                            crate::music_player::types::FileSupplyClock::Zone => (None, None, true),
-                            crate::music_player::types::FileSupplyClock::Peer(cap) => (None, cap, false),
-                        }
+                        (None, clock)
                     }
                     PreciseTransportRole::ZoneBroadcastConsumer { broadcast_sender, .. } => {
-                        (Some(broadcast_sender), None, true)
+                        (Some(broadcast_sender), OutputClock::Zone)
                     }
                     PreciseTransportRole::RemoteStreamReceiver {
                         endpoint_clock_capability,
                         ..
-                    } => (None, endpoint_clock_capability, false),
+                    } => (None, OutputClock::Peer(endpoint_clock_capability)),
                 };
                 *cand_bs = broadcast_sender;
 
-                // 从 ::local:: pipeline 复制输出探测数据到候选 pipeline。
-                // 从旧 pipeline 复制 zone_ref 和 current_track 到候选。
-                // 这些字段在 PerSessionPipeline 上，重新 Attach 时会被候选的 None 值覆盖，
-                // Zone source owner now owns AutoNext; consumers only report scoped boundary/failure facts.
-                if let Some(old) = state.pipelines.get(&session_id) {
-                    candidate.zone_ref = old.zone_ref.clone();
-                    candidate.current_track = old.current_track.clone();
-                }
-
                 // 5. 在候选上创建 cpal stream（consumer/remote buffer）
-                let attach_result = if uses_zone_clock {
-                    Self::attach_precise_sync_consumer(
-                        state,
-                        &mut candidate,
-                        &session_id,
-                        output_scope.clone(),
-                        stream_id,
-                        generation,
-                        participant_epoch,
-                        device_delay,
-                        target_queue_depth_ms,
-                        defer_start,
-                        Some(myself.clone()),
-                        reuse_output_from,
-                    )
-                    .await
-                } else {
-                    Self::attach_remote_stream_buffer(
-                        state,
-                        &mut candidate,
-                        &session_id,
-                        output_scope,
-                        stream_id,
-                        generation,
-                        participant_epoch,
-                        device_delay,
-                        target_queue_depth_ms,
-                        defer_start,
-                        Some(myself.clone()),
-                        endpoint_clock_capability,
-                        reuse_output_from,
-                    )
-                    .await
-                };
+                let attach_result = Self::attach_canonical_audio_path(
+                    state,
+                    &mut candidate,
+                    output_scope,
+                    execution,
+                    settings,
+                    clock,
+                    defer_start,
+                    reuse_output_from,
+                )
+                .await;
 
                 if let Err(error) = attach_result {
                     // 候选创建失败：销毁候选（不碰旧 pipeline），不推进 tombstone
@@ -605,8 +532,6 @@ impl Actor for LocalDevice {
                     execution_id,
                     authority_revision,
                 };
-                let renderer_terminal_zone = pipeline.zone_ref.clone();
-                let renderer_terminal_device_id = state.device_id.clone();
 
                 let PipelineData {
                     broadcast_sender,
@@ -658,7 +583,7 @@ impl Actor for LocalDevice {
                 let broadcast_consumer = if *precise_output_open {
                     match broadcast_sender.clone() {
                         Some(sender) => match broadcast_transport_format {
-                            Some((track_rate, _)) => Some((sender, track_rate)),
+                            Some(_) => Some(sender),
                             None => {
                                 tracing::warn!(
                                     device_id = %state.device_id,
@@ -696,48 +621,8 @@ impl Actor for LocalDevice {
                     return Ok(());
                 }
 
-                let callback: Arc<
-                    dyn Fn(
-                            crate::music_player::sendspin_adapter::output::RendererTerminalObservation,
-                            Option<lianyin_share::structs::request::PlaybackOutputFailure>,
-                        ) + Send
-                        + Sync,
-                > = if let Some(zone) = renderer_terminal_zone {
-                    let terminal_mapping = mapping.clone();
-                    let terminal_scope = scope;
-                    let terminal_device_id = renderer_terminal_device_id;
-                    Arc::new(move |observation, failure| {
-                        if let Some(boundary_zone_us) = terminal_mapping.project_media_boundary(observation.boundary_us)
-                        {
-                            let _ = zone.cast(ZoneMessage::PreciseExecutionEvent(
-                                crate::music_player::types::PreciseExecutionEvent::PresentationBoundary {
-                                    execution_id: terminal_scope.execution_id,
-                                    authority_revision: terminal_scope.authority_revision,
-                                    device_id: terminal_device_id.clone(),
-                                    participant_epoch: terminal_scope.participant_epoch,
-                                    boundary_zone_us,
-                                },
-                            ));
-                        }
-                        let _ = zone.cast(ZoneMessage::PreciseExecutionEvent(
-                            crate::music_player::types::PreciseExecutionEvent::ParticipantFailed {
-                                execution_id: terminal_scope.execution_id,
-                                authority_revision: terminal_scope.authority_revision,
-                                device_id: terminal_device_id.clone(),
-                                participant_epoch: terminal_scope.participant_epoch,
-                                failure: failure
-                                    .map(Into::into)
-                                    .unwrap_or(crate::music_player::types::PreciseParticipantFailure::RendererTerminal),
-                            },
-                        ));
-                    })
-                } else {
-                    // Remote receivers have no local Zone actor, but the watch must still sample
-                    // their sync diagnostics. They do not emit local Zone terminal events.
-                    Arc::new(|_, _| {})
-                };
                 let decoded_progress = pipeline.file.as_ref().map(|file| Arc::clone(&file.decoded_progress));
-                if let Err(error) = runtime.install_renderer_terminal_watch(decoded_progress, callback) {
+                if let Err(error) = runtime.install_renderer_terminal_watch(decoded_progress) {
                     tracing::warn!(device_id = %state.device_id, %error, "failed to install renderer terminal watch");
                     let _ = reply.send(Err(error));
                     return Ok(());
@@ -768,199 +653,18 @@ impl Actor for LocalDevice {
                 }
                 runtime.install_execution(scope, mapping.clone());
 
-                // Phase B: subscribe to Zone broadcast + start per-device consumer
-                if *precise_output_open {
-                    if let Some((broadcast_sender_val, track_rate)) = broadcast_consumer {
-                        // 重置 stop_flag：上轮 Clear 可能已将其设为 true，新 consumer 需要干净标志
-                        push_stop_flag.store(false, Ordering::Release);
-                        // 中止旧 consumer：暂停/恢复或 Seek 重建时新 ScheduleStart 会创建新 consumer，
-                        // 旧 consumer 必须中止，否则会双流叠加导致 receiver_count>1、队列溢出、破音
-                        let prev_receiver_count_before_abort = broadcast_sender_val.receiver_count();
-                        if let Some(old_handle) = broadcast_consumer_handle.take() {
-                            old_handle.abort();
-                            tracing::debug!(
-                                device_id = %state.device_id,
-                                prev_receiver_count = prev_receiver_count_before_abort,
-                                "PreciseSync: old consumer aborted"
-                            );
-                        }
-                        let mut chunk_rx = broadcast_sender_val.subscribe();
-                        let receiver_count = broadcast_sender_val.receiver_count();
-                        tracing::debug!(
-                            device_id = %state.device_id,
-                            receiver_count,
-                            "PreciseSync: consumer subscribed to Zone broadcast"
-                        );
-                        let stop_flag = Arc::clone(push_stop_flag);
-                        let device_id_consumer = state.device_id.clone();
-                        let myself_consumer = myself.clone();
-                        let runtime_truth_consumer = Arc::clone(&runtime);
-                        let zone_ref_consumer = pipeline.zone_ref.clone();
-                        let session_id_consumer = session_id.clone();
-                        let execution_id_consumer = execution_id;
-                        let authority_revision_consumer = authority_revision;
-                        let participant_epoch_consumer = participant_epoch;
-                        let mapping_consumer = mapping.clone();
-
-                        let consumer_handle = tokio::spawn(async move {
-                            const CONSUMER_DIAGNOSTIC_INTERVAL_CHUNKS: u64 = 200;
-                            let mut chunks_received: u64 = 0;
-                            let mut stopped = false;
-                            let mut errored = false;
-                            let mut failure = crate::music_player::types::PreciseParticipantFailure::TransportMalformed;
-                            let mut runtime_error_message = None;
-
-                            loop {
-                                let chunk = match Self::precise_sync_receive_chunk(
-                                    &mut chunk_rx,
-                                    &stop_flag,
-                                    &device_id_consumer,
-                                )
-                                .await
-                                {
-                                    Ok(Some(chunk)) => chunk,
-                                    Ok(None) => {
-                                        stopped = true;
-                                        break;
-                                    }
-                                    Err(error) => {
-                                        failure = crate::music_player::types::PreciseParticipantFailure::TransportDisconnected;
-                                        runtime_error_message = Some(error.to_string());
-                                        errored = true;
-                                        break;
-                                    }
-                                };
-
-                                if stop_flag.load(Ordering::Acquire) {
-                                    stopped = true;
-                                    break;
-                                }
-
-                                if Self::precise_sync_is_eof_marker(&chunk) {
-                                    if let Err(error) = runtime_truth_consumer.finish_pcm_input() {
-                                        failure = Self::precise_pcm_enqueue_failure(
-                                            &error,
-                                            runtime_truth_consumer.output_failure(),
-                                        );
-                                        runtime_error_message = Some(format!("canonical PCM finish failed: {error}"));
-                                        errored = true;
-                                    }
-                                    break;
-                                }
-
-                                chunks_received += 1;
-
-                                let input_frames = match chunk.validate_semantics() {
-                                    Ok(semantics) => semantics.frame_count,
-                                    Err(error) => {
-                                        tracing::error!(
-                                            device_id = %device_id_consumer,
-                                            error = %error,
-                                            bytes = chunk.data.len(),
-                                            "precise sync transport chunk failed semantic validation"
-                                        );
-                                        runtime_error_message = Some(format!(
-                                            "precise sync transport chunk failed semantic validation: {error}"
-                                        ));
-                                        errored = true;
-                                        break;
-                                    }
-                                };
-
-                                if let Err(error) = runtime_truth_consumer.enqueue_pcm(chunk) {
-                                    failure = Self::precise_pcm_enqueue_failure(
-                                        &error,
-                                        runtime_truth_consumer.output_failure(),
-                                    );
-                                    runtime_error_message = Some(format!("canonical PCM enqueue failed: {error}"));
-                                    errored = true;
-                                    break;
-                                }
-                                if chunks_received == 1 {
-                                    tracing::debug!(
-                                        device_id = %device_id_consumer,
-                                        chunks_received,
-                                        track_rate,
-                                        input_frames,
-                                        "PreciseSync transport chunk 已直接进入 canonical Sendspin player"
-                                    );
-                                } else if chunks_received % CONSUMER_DIAGNOSTIC_INTERVAL_CHUNKS == 0 {
-                                    tracing::trace!(
-                                        device_id = %device_id_consumer,
-                                        chunks_received,
-                                        track_rate,
-                                        input_frames,
-                                        "PreciseSync consumer pacing"
-                                    );
-                                }
-                            }
-
-                            if !stopped {
-                                if let (Some(zone), Ok(source_boundary)) =
-                                    (&zone_ref_consumer, runtime_truth_consumer.media_boundary_us())
-                                {
-                                    if let Some(boundary_zone_us) =
-                                        mapping_consumer.project_media_boundary(source_boundary)
-                                    {
-                                        let _ = zone.cast(ZoneMessage::PreciseExecutionEvent(
-                                            crate::music_player::types::PreciseExecutionEvent::PresentationBoundary {
-                                                execution_id: execution_id_consumer,
-                                                authority_revision: authority_revision_consumer,
-                                                device_id: device_id_consumer.clone(),
-                                                participant_epoch: participant_epoch_consumer,
-                                                boundary_zone_us,
-                                            },
-                                        ));
-                                    }
-                                }
-                            }
-                            if errored {
-                                if let Some(zone) = &zone_ref_consumer {
-                                    let _ = zone.cast(ZoneMessage::PreciseExecutionEvent(
-                                        crate::music_player::types::PreciseExecutionEvent::ParticipantFailed {
-                                            execution_id: execution_id_consumer,
-                                            authority_revision: authority_revision_consumer,
-                                            device_id: device_id_consumer.clone(),
-                                            participant_epoch: participant_epoch_consumer,
-                                            failure,
-                                        },
-                                    ));
-                                }
-                            }
-
-                            if let Some(message) = runtime_error_message {
-                                stop_flag.store(true, Ordering::Release);
-                                runtime_truth_consumer.deactivate();
-                                let _ = myself_consumer.cast(LocalDeviceMessage::RuntimeError {
-                                    session_id: Some(session_id_consumer),
-                                    msg: message,
-                                });
-                            }
-
-                            let drain_completion =
-                                Self::precise_sync_drain_completion(stopped, errored, chunks_received);
-                            if Self::precise_sync_should_report_device_track_finished(stopped, errored, chunks_received)
-                            {
-                                tracing::debug!(device_id = %device_id_consumer, chunks_received, "consumer drain 完成（自然结束）");
-                            } else {
-                                match drain_completion {
-                                    PreciseSyncDrainCompletion::NaturalFinish => {}
-                                    PreciseSyncDrainCompletion::Stopped => {
-                                        tracing::debug!(device_id = %device_id_consumer, chunks_received, "consumer drain: 由 stop_flag 触发停止（不通知切歌）");
-                                    }
-                                    PreciseSyncDrainCompletion::Errored => {
-                                        tracing::error!(device_id = %device_id_consumer, chunks_received, "consumer drain: 运行时错误停止（不通知切歌）");
-                                    }
-                                    PreciseSyncDrainCompletion::Empty => {
-                                        tracing::warn!(device_id = %device_id_consumer, "consumer drain: 未收到任何 chunk");
-                                    }
-                                }
-                            }
-                        });
-
-                        // Store consumer handle for cleanup
-                        *broadcast_consumer_handle = Some(consumer_handle);
+                if let Some(sender) = broadcast_consumer {
+                    if let Some(old) = broadcast_consumer_handle.take() {
+                        old.abort();
                     }
+                    push_stop_flag.store(false, Ordering::Release);
+                    // Subscribe before acknowledging ScheduleStart so no first packet is lost.
+                    *broadcast_consumer_handle = Some(tokio::spawn(Self::consume_broadcast(
+                        sender.subscribe(),
+                        Arc::clone(push_stop_flag),
+                        state.device_id.clone(),
+                        Arc::clone(&runtime),
+                    )));
                 }
 
                 tracing::debug!(device_id = %state.device_id, "PreciseSync: broadcast consumer started + cpal gate activated");
@@ -1044,56 +748,18 @@ impl Actor for LocalDevice {
                             .and_then(|result| result.termination())
                     });
                 if let Some(fact) = terminal {
-                    let _ = reply.send(
-                        lianyin_share::structs::request::RenewZoneExecutionLivenessResponse::OutputTerminated(fact),
-                    );
+                    let _ = reply.send(RenewZoneExecutionLivenessResponse::OutputTerminated(fact));
                     return Ok(());
                 }
                 let now = state.lifecycle_clock.now();
-                // Rejection must not secretly extend the remote lease. Sample the
-                // exact execution before committing its deadline or watchdog.
-                let ack = state
-                    .pipelines
-                    .get(&session_id)
-                    .and_then(|pipeline| pipeline.execution_liveness_ack(scope));
-                let accepted = if ack.is_none() {
-                    false
-                } else if let Some(pipeline) = state.pipelines.get_mut(&session_id) {
-                    if pipeline.current_binding() != Some(execution_tuple(scope))
-                        || pipeline.cleanup_binding().is_some()
-                        || pipeline.seek_output_deadline.is_some_and(|deadline| now >= deadline)
-                    {
-                        false
-                    } else if let Some(grant) = pipeline.execution_liveness.as_mut() {
-                        grant.renew(scope, now)
-                    } else {
-                        pipeline.execution_liveness = Some(ExecutionLivenessGrant::new(scope, now));
-                        true
-                    }
-                } else {
-                    false
+                let Some(pipeline) = state.pipelines.get_mut(&session_id) else {
+                    let _ = reply.send(RenewZoneExecutionLivenessResponse::Rejected);
+                    return Ok(());
                 };
-                let response = if accepted {
-                    let mut ack = ack.expect("accepted renewal has an exact execution sample");
-                    if let Some(PerSessionPipeline {
-                        data:
-                            PipelineData {
-                                attached_pcm_runtime: Some(runtime),
-                                ..
-                            },
-                        ..
-                    }) = state.pipelines.get(&session_id)
-                    {
-                        let feedback = runtime.output_latency_feedback(output_budget);
-                        if output_budget.is_some() || feedback.file_mix_lead_us.is_some() {
-                            ack.latency = Some(feedback);
-                        }
-                    }
-                    lianyin_share::structs::request::RenewZoneExecutionLivenessResponse::Accepted(ack)
-                } else {
-                    lianyin_share::structs::request::RenewZoneExecutionLivenessResponse::Rejected
-                };
-                if accepted && let Some(pipeline) = state.pipelines.get_mut(&session_id) {
+                let response = pipeline
+                    .renew_execution(scope, now, output_budget)
+                    .unwrap_or(RenewZoneExecutionLivenessResponse::Rejected);
+                if matches!(response, RenewZoneExecutionLivenessResponse::Accepted(_)) {
                     pipeline.seek_output_deadline = None;
                     if let Some(previous) = pipeline.execution_liveness_watchdog.take() {
                         previous.abort();
@@ -1232,15 +898,7 @@ impl Actor for LocalDevice {
                 let _ = reply.send(sessions);
             }
 
-            LocalDeviceMessage::SetZoneRef { session_id, zone_ref } => {
-                if let Some(pipeline) = state.pipelines.get_mut(&session_id) {
-                    pipeline.zone_ref = Some(zone_ref);
-                }
-            }
-
-            LocalDeviceMessage::RuntimeError { session_id, msg } => {
-                Self::handle_runtime_error(state, session_id, msg).await;
-            }
+            LocalDeviceMessage::SetRemoteZoneRef { .. } => {}
 
             LocalDeviceMessage::ResetGenerationTombstone => {
                 // 全局清除所有 session tombstone（核选项）。
@@ -1440,28 +1098,44 @@ impl LocalDevice {
         }
     }
 
-    fn precise_pcm_enqueue_failure(
-        error: &anyhow::Error,
-        fault: Option<lianyin_share::structs::request::PlaybackOutputFailure>,
-    ) -> crate::music_player::types::PreciseParticipantFailure {
-        use crate::music_player::sendspin_adapter::pcm::{CanonicalPcmEnqueueError, Gate0PcmEnqueueOutcome};
-        use crate::music_player::types::PreciseParticipantFailure;
-        use sendspin::audio::EnqueueOutcome;
-        match error.downcast_ref::<CanonicalPcmEnqueueError>() {
-            Some(CanonicalPcmEnqueueError(Gate0PcmEnqueueOutcome::Enqueue(EnqueueOutcome::Closed))) => {
-                if fault == Some(lianyin_share::structs::request::PlaybackOutputFailure::RouteInvalidated) {
-                    PreciseParticipantFailure::RouteInvalidated
-                } else {
-                    PreciseParticipantFailure::RendererTerminal
+    /// The original output owns failure and final media position until the
+    /// Zone settles this execution. A feeder must never evict by session id.
+    async fn consume_broadcast(
+        mut rx: tokio::sync::broadcast::Receiver<SyncPcmChunk>,
+        stop: Arc<AtomicBool>,
+        device_id: DeviceId,
+        runtime: Arc<AttachedPcmStreamRuntime>,
+    ) {
+        let result: anyhow::Result<()> = async {
+            let mut delivery = runtime.output_delivery(Some(&stop))?;
+            while delivery.running() {
+                let chunk = match Self::precise_sync_receive_chunk(&mut rx, &stop, &device_id).await {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => break,
+                    Err(error) => {
+                        if delivery.running() {
+                            runtime.record_stream_failure(PlaybackOutputFailure::StreamInterrupted);
+                        }
+                        return Err(error);
+                    }
+                };
+                if Self::precise_sync_is_eof_marker(&chunk) {
+                    delivery.finish().await?;
+                    break;
+                }
+                if !delivery.chunk(&chunk).await? {
+                    break;
                 }
             }
-            Some(CanonicalPcmEnqueueError(Gate0PcmEnqueueOutcome::Enqueue(EnqueueOutcome::StaleScope))) => {
-                PreciseParticipantFailure::RendererTerminal
-            }
-            Some(CanonicalPcmEnqueueError(Gate0PcmEnqueueOutcome::Enqueue(EnqueueOutcome::Full { .. }))) => {
-                PreciseParticipantFailure::PcmStreamFailed
-            }
-            _ => PreciseParticipantFailure::TransportMalformed,
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result
+            && runtime.is_active()
+            && !stop.load(Ordering::Acquire)
+        {
+            let failure = runtime.record_pcm_rejection(&error);
+            tracing::warn!(%device_id, ?failure, %error, "broadcast output stopped");
         }
     }
 

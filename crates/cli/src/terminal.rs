@@ -196,12 +196,28 @@ impl Terminal {
     }
 }
 
-pub(super) async fn query(command: CliCommand) -> Result<serde_json::Value> {
+async fn request(command: CliCommand) -> Result<CliResponse> {
     let response = super::send_cli_command(uuid::Uuid::now_v7().to_string(), command).await;
     if !response.ok {
         return Err(RequestFailed(response).into());
     }
-    response.data.ok_or_else(|| anyhow!("missing CLI response data"))
+    Ok(response)
+}
+
+pub(super) async fn query(command: CliCommand) -> Result<serde_json::Value> {
+    request(command)
+        .await?
+        .data
+        .ok_or_else(|| anyhow!("missing CLI response data"))
+}
+
+pub(super) async fn submit_and_observe(command: CliCommand, ctx: &super::output::Context) -> Result<()> {
+    let response = request(command.clone()).await?;
+    let exit = match super::wait::observe_submission(&command, &response, ctx).await? {
+        Some(exit) => exit,
+        None => super::render(response, false, Some(&command), ctx),
+    };
+    rendered(exit)
 }
 
 pub(super) fn failure(error: anyhow::Error, json: bool, ctx: &super::output::Context) -> ExitCode {

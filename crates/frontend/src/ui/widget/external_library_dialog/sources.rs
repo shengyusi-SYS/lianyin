@@ -50,6 +50,7 @@ pub(in crate::ui::widget) enum SourceFocus {
     Saved(String),
     Server(ExternalSourceKind),
     Folder(bool),
+    Cue,
 }
 
 #[derive(Component)]
@@ -66,7 +67,8 @@ pub(super) fn install(app: &mut App) {
     app.add_observer(load_sources)
         .add_observer(open_scope)
         .add_observer(load_scopes)
-        .add_observer(external_folder_selected);
+        .add_observer(external_folder_selected)
+        .add_observer(super::cue::selected);
 }
 
 pub(super) fn choose(
@@ -81,6 +83,7 @@ pub(super) fn choose(
     let i18n = i18n.clone();
     let close = icons.icons.x();
     let folder = icons.icons.folder();
+    let cue = icons.icons.list_music();
     let arrow = icons.icons.chevron_right();
     let server = icons.icons.server();
     #[cfg(not(target_os = "ios"))]
@@ -107,8 +110,7 @@ pub(super) fn choose(
             "external-source-chooser",
             origin,
             (i18n.t("external-source-add"), description),
-            i18n.t("close"),
-            close,
+            Some((i18n.t("close"), close)),
         ) else {
             return;
         };
@@ -251,6 +253,36 @@ pub(super) fn choose(
                 }
             }
         });
+        world
+            .spawn((ChildOf(shell.body), ds::choice_group()))
+            .with_children(|body| {
+                body.spawn((
+                    Text::new(i18n.t("library-import-cue-confirm")),
+                    ClassList::new("ly-choice-heading"),
+                ));
+                let mut option = body.spawn(source_option(
+                    i18n.t("library-import-cue"),
+                    i18n.t("library-import-cue-hint"),
+                    cue,
+                    arrow.clone(),
+                    observe(move |event: On<TapActivate>, mut commands: Commands| {
+                        let owner = event.entity;
+                        commands.queue(move |world: &mut World| {
+                            dismiss_owned(world, owner);
+                            world.trigger(OpenPathBrowser {
+                                purpose: PathBrowserPurpose::ImportCue { opener: origin },
+                                mode: BrowserSelectionMode::File,
+                                filter: Some(lianyin_share::structs::filesystem::BrowserFilter {
+                                    allowed_extensions: vec!["cue".into()],
+                                }),
+                            });
+                        });
+                    }),
+                ));
+                if restore == Some(SourceFocus::Cue) {
+                    option.insert(AutoFocus);
+                }
+            });
     });
 }
 
@@ -462,16 +494,15 @@ fn open_scope(
     }
     let Ok(popup) = popups.single() else { return };
     let i18n = i18n.clone();
-    let close = icons.icons.x();
+    let server = icons.icons.server();
     commands.queue(move |world: &mut World| {
         let Some((root, _, shell)) = mount_source_dialog(
             world,
             popup,
             "external-source-scope",
             opener,
-            (i18n.t("external-source-select-library"), Some(source.name.clone())),
-            i18n.t("close"),
-            close,
+            (i18n.t("external-source-select-library"), None),
+            None,
         ) else {
             return;
         };
@@ -479,9 +510,20 @@ fn open_scope(
             ReturnToSourceChooser(opener, SourceFocus::Saved(source.id.clone())),
             observe(on_scope_hidden),
         ));
-        world.entity_mut(shell.body).insert((
+        world.spawn((
+            ChildOf(shell.body),
+            Node::default(),
+            ClassList::new("ordinary-source-server"),
+            children![
+                ds::button_icon(server),
+                (
+                    Text::new(source.name.clone()),
+                    ClassList::new("ordinary-source-description")
+                ),
+            ],
+        ));
+        crate::ui::popup::dialog_slot(world, shell.body, "ordinary-source-scope").insert((
             Name::new("external_scope_options"),
-            ClassList::new("ly-dialog-body ly-standard-dialog-body ordinary-source-scope"),
             ScopeForm {
                 modal: root,
                 source,
@@ -569,25 +611,22 @@ fn request_scopes(commands: &mut Commands, owner: Entity, list: Entity, source_i
                         };
                         for scope in std::iter::once(all).chain(result.entries) {
                             let bound = result.bound_scope_ids.contains(&scope.id);
-                            let label = if bound {
-                                format!("{} · {}", scope.name, i18n.t("external-source-bound"))
+                            let hint = if scope.id.is_empty() {
+                                i18n.t("external-source-all-hint")
                             } else {
-                                scope.name.clone()
+                                String::new()
                             };
+                            let copy = ds::choice_copy(scope.name.clone(), hint);
                             let mut row = rows.spawn(ui_widget::radio(
-                                (
-                                    ScopeChoice { owner, value: scope },
-                                    ClassList::new("ordinary-source-scope-option"),
-                                    observe(select_scope),
-                                ),
-                                Spawn((
-                                    Text::new(label),
-                                    ClassList::new("ordinary-source-scope-label"),
-                                    Pickable::IGNORE,
-                                )),
+                                (ScopeChoice { owner, value: scope }, observe(select_scope)),
+                                Spawn(copy),
                             ));
                             if bound {
-                                row.insert(InteractionDisabled);
+                                row.insert(InteractionDisabled).with_child((
+                                    Text::new(i18n.t("external-source-bound")),
+                                    ClassList::new("ly-choice-detail"),
+                                    Pickable::IGNORE,
+                                ));
                             }
                         }
                     });

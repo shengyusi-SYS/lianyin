@@ -89,6 +89,7 @@ pub(crate) struct SyncDiagnosticReporter {
     output_id: u64,
     last_report: Instant,
     last_callback: SyncDiagnosticsSnapshot,
+    awaiting_recovery: bool,
     input_peak: Option<f32>,
     ended: bool,
 }
@@ -110,6 +111,7 @@ impl SyncDiagnosticReporter {
             output_id: NEXT_OUTPUT_ID.fetch_add(1, Ordering::Relaxed),
             last_report: Instant::now(),
             last_callback: SyncDiagnosticsSnapshot::default(),
+            awaiting_recovery: false,
             input_peak: None,
             ended: false,
         };
@@ -191,8 +193,19 @@ impl SyncDiagnosticReporter {
             }),
             terminal,
         );
-        if phase != ReportPhase::Window || changes.has_anomaly() {
-            self.log_status(phase, callback, gap.zip(supply), changes);
+        if let Some(supply) = supply {
+            self.awaiting_recovery = !supply.input_finished;
+        }
+        let recovered = self.awaiting_recovery
+            && callback.last_underrun.is_some_and(|gap| {
+                gap.generation == callback.generation
+                    && callback.callbacks > gap.callback
+                    && callback.raw_error_us.is_some()
+                    && health.is_some_and(|h| h.consumed_frames() > gap.consumed_frames)
+            });
+        self.awaiting_recovery &= !recovered;
+        if phase != ReportPhase::Window || changes.has_anomaly() || recovered {
+            self.log_status(phase, callback, gap.zip(supply), changes, recovered);
         }
         let Some(health) = health else { return };
         let timestamps = health.output_timestamps();
@@ -283,6 +296,7 @@ impl SyncDiagnosticReporter {
         callback: SyncDiagnosticsSnapshot,
         incident: Option<(OutputUnderrun, SupplyAtUnderrun)>,
         changes: OutputChanges,
+        recovered: bool,
     ) {
         if !tracing::enabled!(target: OUTPUT_TARGET, tracing::Level::DEBUG) {
             return;
@@ -341,6 +355,9 @@ impl SyncDiagnosticReporter {
             gap_last_admission_full = ?admission.map(|point| point.accepted_end_us.is_none()),
             gap_last_admission_end_us = ?admission.and_then(|point| point.accepted_end_us),
             gap_after_input_finished = ?supply.map(|supply| supply.input_finished),
+            recovered,
+            current_sync_error_us = ?callback.raw_error_us,
+            latest_gap_callback = callback.last_underrun.map(|gap| gap.callback),
             "Playback output quality"
         );
     }

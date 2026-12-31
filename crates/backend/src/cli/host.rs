@@ -347,10 +347,7 @@ mod tests {
     #[tokio::test]
     async fn service_status_checks_business_phase_and_distinguishes_occupied_profile() {
         use crate::cli::contract::CliErrorCode;
-        use crate::lifecycle::{
-            instance::{FsInstanceLock, InstanceLock},
-            platform_paths,
-        };
+        use crate::lifecycle::platform_paths;
         use lianyin_local_ipc::client::service_status_at;
         use std::sync::Arc;
         use tokio_util::sync::CancellationToken;
@@ -365,8 +362,9 @@ mod tests {
         assert_eq!(status.data.expect("stopped status")["phase"], "stopped");
         assert!(!lock_path.exists(), "status must not create a new profile lock");
 
-        let mut owner = FsInstanceLock::new(lock_path.clone());
-        owner.try_acquire().expect("own isolated instance");
+        let owner = fslock_guard::LockFileGuard::try_lock(&lock_path)
+            .unwrap()
+            .expect("own isolated instance");
         let status = service_status_at(Uuid::now_v7().to_string(), &socket_path, &lock_path).await;
         assert_eq!(
             status.error.expect("occupied but unreachable").code,

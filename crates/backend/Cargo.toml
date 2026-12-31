@@ -27,6 +27,9 @@ benchmarks = ["dep:criterion"]
 sync-kernel = []
 sync-gate0-probe = ["sync-kernel", "lianyin-playback-audio/test-support"]
 
+[build-dependencies.winresource]
+workspace = true
+
 [dependencies.lianyin-local-ipc]
 workspace = true
 
@@ -56,9 +59,6 @@ features = ["io", "rt"]
 workspace = true
 
 [dependencies.anyhow]
-workspace = true
-
-[dependencies.crossbeam-channel]
 workspace = true
 
 [dependencies.crossbeam-queue]
@@ -122,6 +122,12 @@ workspace = true
 workspace = true
 
 [dependencies.symphonia]
+workspace = true
+
+[dependencies.ape-decoder]
+workspace = true
+
+[dependencies.dsd-pcm]
 workspace = true
 
 [dependencies.bitflags]
@@ -321,6 +327,10 @@ workspace = true
 
 [dev-dependencies]
 trybuild = "1"
+
+[dev-dependencies.dsd-file]
+workspace = true
+features = ["write"]
 
 [dev-dependencies.lianyin-playback-audio]
 workspace = true

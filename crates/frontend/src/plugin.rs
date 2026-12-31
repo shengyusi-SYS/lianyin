@@ -21,6 +21,7 @@ pub mod haptic;
 pub(crate) mod ios_files;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) mod ios_media;
+pub mod open_files;
 #[cfg(any(
     test,
     target_os = "android",

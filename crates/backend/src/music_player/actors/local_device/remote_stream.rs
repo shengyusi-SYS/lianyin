@@ -1,111 +1,33 @@
 use super::*;
-use crate::music_player::sendspin_adapter::clock::{CanonicalEndpointClock, EndpointClockCapability};
+use crate::music_player::sendspin_adapter::clock::CanonicalEndpointClock;
 use crate::music_player::sendspin_adapter::pcm::Gate0AudioPath;
-use crate::music_player::types::{
-    OutputRouteFailureReason, PreciseAttachError, PreciseDeviceDelayUs, RendererOutputScope, SessionId,
-};
 use lianyin_share::structs::request::OutputAttachment;
 use sendspin::audio::{AudioFormat, Codec};
 
 impl LocalDevice {
-    pub(super) async fn attach_precise_sync_consumer(
+    pub(super) async fn attach_canonical_audio_path(
         state: &mut LocalDeviceState,
         pipeline: &mut PerSessionPipeline,
-        session_id: &SessionId,
         output_scope: RendererOutputScope,
-        stream_id: StreamId,
-        generation: Generation,
-        participant_epoch: ParticipantEpoch,
-        device_delay: PreciseDeviceDelayUs,
-        target_queue_depth_ms: i64,
+        execution: StreamExecutionTuple,
+        settings: PreciseOutputSettings,
+        origin: OutputClock,
         defer_start: bool,
-        runtime_error_target: Option<ActorRef<LocalDeviceMessage>>,
         reuse_output_from: Option<uuid::Uuid>,
     ) -> Result<(), PreciseAttachError> {
-        let local_clock = CanonicalEndpointClock::new_local_zone_session();
-        Self::attach_canonical_audio_path(
-            state,
-            pipeline,
-            session_id,
-            output_scope,
+        let StreamExecutionTuple {
             stream_id,
             generation,
             participant_epoch,
-            device_delay,
-            target_queue_depth_ms,
-            defer_start,
-            runtime_error_target,
-            reuse_output_from,
-            local_clock.capability(),
-            None,
-        )
-        .await
-    }
-
-    pub(super) async fn attach_remote_stream_buffer(
-        state: &mut LocalDeviceState,
-        pipeline: &mut PerSessionPipeline,
-        session_id: &SessionId,
-        output_scope: RendererOutputScope,
-        stream_id: StreamId,
-        generation: Generation,
-        participant_epoch: ParticipantEpoch,
-        device_delay: PreciseDeviceDelayUs,
-        target_queue_depth_ms: i64,
-        defer_start: bool,
-        runtime_error_target: Option<ActorRef<LocalDeviceMessage>>,
-        endpoint_clock_capability: Option<EndpointClockSessionCapability>,
-        reuse_output_from: Option<uuid::Uuid>,
-    ) -> Result<(), PreciseAttachError> {
-        let Some(capability) =
-            endpoint_clock_capability.filter(EndpointClockSessionCapability::is_ready_for_precise_sync)
-        else {
-            tracing::warn!(
-                device_id = %state.device_id,
-                %stream_id,
-                generation,
-                participant_epoch,
-                "remote canonical clock is not ready"
-            );
-            return Err(PreciseAttachError::CapabilityMismatch);
+        } = execution;
+        let (clock, retained_remote_clock) = match origin {
+            OutputClock::Zone => (CanonicalEndpointClock::new_local_zone_session().capability(), None),
+            OutputClock::Peer(Some(peer)) if peer.is_ready_for_precise_sync() => (peer.clock_capability(), Some(peer)),
+            OutputClock::Peer(_) => {
+                tracing::warn!(device_id = %state.device_id, %stream_id, generation, participant_epoch, "remote canonical clock is not ready");
+                return Err(PreciseAttachError::CapabilityMismatch);
+            }
         };
-        let clock = capability.clone();
-        Self::attach_canonical_audio_path(
-            state,
-            pipeline,
-            session_id,
-            output_scope,
-            stream_id,
-            generation,
-            participant_epoch,
-            device_delay,
-            target_queue_depth_ms,
-            defer_start,
-            runtime_error_target,
-            reuse_output_from,
-            clock.clock_capability(),
-            Some(capability),
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn attach_canonical_audio_path(
-        state: &mut LocalDeviceState,
-        pipeline: &mut PerSessionPipeline,
-        _session_id: &SessionId,
-        output_scope: RendererOutputScope,
-        stream_id: StreamId,
-        generation: Generation,
-        participant_epoch: ParticipantEpoch,
-        device_delay: PreciseDeviceDelayUs,
-        target_queue_depth_ms: i64,
-        defer_start: bool,
-        _runtime_error_target: Option<ActorRef<LocalDeviceMessage>>,
-        reuse_output_from: Option<uuid::Uuid>,
-        clock: EndpointClockCapability,
-        retained_remote_clock: Option<EndpointClockSessionCapability>,
-    ) -> Result<(), PreciseAttachError> {
         let Some((transport_rate, channels)) = Self::attached_pcm_transport_format(pipeline) else {
             return Err(PreciseAttachError::CapabilityMismatch);
         };
@@ -143,11 +65,10 @@ impl LocalDevice {
         #[cfg(test)]
         if state.hermetic_pcm_output {
             *attached_pcm_runtime = Some(Arc::new(
-                AttachedPcmStreamRuntime::new_with_device_delay(
-                    StreamExecutionTuple::new(stream_id, generation, participant_epoch),
+                AttachedPcmStreamRuntime::new_with_settings(
+                    execution,
                     metadata,
-                    device_delay,
-                    target_queue_depth_ms,
+                    settings,
                     stream_format,
                     retained_remote_clock,
                 )
@@ -192,7 +113,7 @@ impl LocalDevice {
                 &format,
                 source_layout,
                 Arc::clone(&clock_sync),
-                device_delay,
+                &settings,
             )
         })
         .await?;
@@ -201,7 +122,7 @@ impl LocalDevice {
                 pipeline.seek_output_deadline = Some(rebound.deadline);
                 let timing = rebound
                     .path
-                    .local_start_window_reader(device_delay)
+                    .local_start_window_reader(settings.device_delay)
                     .reused_output_timing(rebound.callback);
                 (
                     Ok(rebound.path),
@@ -219,7 +140,7 @@ impl LocalDevice {
                     format,
                     source_layout,
                     clock_sync,
-                    device_delay,
+                    &settings,
                 ),
                 OutputAttachment::Opened,
             ),
@@ -240,10 +161,9 @@ impl LocalDevice {
             }
         };
         let runtime = AttachedPcmStreamRuntime::with_audio_path(
-            StreamExecutionTuple::new(stream_id, generation, participant_epoch),
+            execution,
             metadata,
-            device_delay,
-            target_queue_depth_ms,
+            settings,
             stream_format,
             audio_path,
             retained_remote_clock,

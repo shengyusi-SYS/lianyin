@@ -1,4 +1,7 @@
 //! Turn negotiated GStreamer audio into timed PCM for the common Zone inputs.
+#[cfg(target_os = "ios")]
+mod ios;
+
 use anyhow::{Context, Result};
 use gst::prelude::*;
 use gstreamer as gst;
@@ -20,6 +23,81 @@ use super::{
 pub(super) struct GstPcm {
     pub(super) pipeline: gst::Pipeline,
     pub(super) sink: AppSink,
+}
+
+pub(super) fn init() -> Result<()> {
+    #[cfg(target_os = "ios")]
+    ios::register_tls_module();
+    gst::init()?;
+    #[cfg(target_os = "ios")]
+    ios::register_plugins();
+    Ok(())
+}
+
+impl GstPcm {
+    /// Live streams need adaptive stream selection, including audio-only HLS.
+    pub(super) fn live(uri: &str) -> Result<(Self, gst::Element, gst::Pad)> {
+        init()?;
+        #[cfg(target_os = "ios")]
+        ios::prepare_tls_database()?;
+        let decoder = gst::ElementFactory::make("uridecodebin3")
+            .property("uri", uri)
+            .build()?;
+        decoder.connect("select-stream", false, |args| {
+            let stream = args[2].get::<gst::Stream>().expect("decodebin3 selected stream");
+            let selection: i32 = if stream.stream_type().contains(gst::StreamType::AUDIO) {
+                -1
+            } else {
+                0
+            };
+            Some(selection.to_value())
+        });
+        let (pcm, decoded_pad) = Self::from_decoder(&decoder, None)?;
+        Ok((pcm, decoder, decoded_pad))
+    }
+
+    /// Negotiate interleaved float PCM without changing the rate or channel layout.
+    pub(super) fn from_decoder(decoder: &gst::Element, queue: Option<&gst::Element>) -> Result<(Self, gst::Pad)> {
+        let caps = gst::Caps::builder("audio/x-raw")
+            .field("format", "F32LE")
+            .field("layout", "interleaved")
+            .build();
+        let sink = AppSink::builder()
+            .caps(&caps)
+            .sync(false)
+            .max_buffers(2)
+            .wait_on_eos(false)
+            .build();
+        let converter = gst::ElementFactory::make("audioconvert").build()?;
+        let pipeline = gst::Pipeline::new();
+        pipeline.add_many([decoder, &converter, sink.upcast_ref()])?;
+        let sink_pad = converter.static_pad("sink").context("audio converter sink pad")?;
+        let audio = sink_pad.clone();
+        decoder.connect_pad_added(move |element, pad| {
+            let is_audio = pad.name().starts_with("audio_")
+                || pad.current_caps().is_some_and(|caps| {
+                    caps.structure(0)
+                        .is_some_and(|format| format.name().as_str() == "audio/x-raw")
+                });
+            if is_audio
+                && !audio.is_linked()
+                && let Err(error) = pad.link(&audio)
+            {
+                gst::element_error!(
+                    element,
+                    gst::StreamError::Format,
+                    ("audio decoder link failed: {error}")
+                );
+            }
+        });
+        if let Some(queue) = queue {
+            pipeline.add(queue)?;
+            gst::Element::link_many([&converter, queue, sink.upcast_ref()])?;
+        } else {
+            converter.link(&sink)?;
+        }
+        Ok((Self { pipeline, sink }, sink_pad))
+    }
 }
 
 impl Drop for GstPcm {

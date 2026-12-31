@@ -300,7 +300,7 @@ pub(super) fn barrier() -> Emt {
 }
 
 #[tokio::test]
-async fn multizone_state_other_zone_publication_retains_adopted_paused_baseline() {
+async fn multizone_state_topology_publications_retain_adopted_paused_baseline() {
     let (send, receive) = mpsc::unbounded_channel();
     let (ingress, mut effects) = spawn(&Handle::current(), receive, Default::default());
     send.send(authority()).unwrap();
@@ -364,6 +364,30 @@ async fn multizone_state_other_zone_publication_retains_adopted_paused_baseline(
         can_accept_controls: true,
         sync_state: lianyin_share::structs::player_state::ZoneSyncState::Disabled,
     });
+    send.send(Emt::ControlAuthorityChanged(publication.clone())).unwrap();
+    send.send(barrier()).unwrap();
+    assert!(matches!(effects.recv().await.unwrap(), Emt::Warning(_)));
+    apply_latest_playback(app.world_mut());
+    assert!(Arc::ptr_eq(
+        &current,
+        &app.world()
+            .resource::<CurrentZonePlaybackProjection>()
+            .snapshot_shared()
+            .unwrap()
+    ));
+
+    // Removing an output also advances A's own sync version, without changing
+    // its control target or producing a new track. No tick follows while paused.
+    send.send(Emt::ZoneSyncChanged(ZoneSyncChangedMsg {
+        snapshot: ZoneSyncSnapshot {
+            zone_id: "a".into(),
+            snapshot_version: 12,
+            ..Default::default()
+        },
+    }))
+    .unwrap();
+    publication.publication_revision = 3;
+    publication.snapshot.summaries[0].snapshot_version = Some(12);
     send.send(Emt::ControlAuthorityChanged(publication)).unwrap();
     let mut late = seed;
     late.title = Some("Stale incoming A".into());
@@ -390,13 +414,12 @@ async fn multizone_state_other_zone_publication_retains_adopted_paused_baseline(
         version,
         "the old incoming seed stays rejected"
     );
-    assert!(Arc::ptr_eq(
-        &current,
-        &app.world()
-            .resource::<CurrentZonePlaybackProjection>()
-            .snapshot_shared()
-            .unwrap()
-    ));
+    assert_eq!(cache.zone_sync_snapshot("a").unwrap().snapshot_version, 12);
+    let projection = app.world().resource::<CurrentZonePlaybackProjection>();
+    assert_eq!(
+        projection.snapshot().and_then(|state| state.title.as_deref()),
+        Some("Paused A")
+    );
     drop(effects);
     send.closed().await;
 }

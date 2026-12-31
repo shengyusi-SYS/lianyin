@@ -8,8 +8,7 @@ impl DeviceManager {
         myself: &ActorRef<DeviceManagerMessage>,
         zone_id: ZoneId,
         device_id: DeviceId,
-        operation_id: uuid::Uuid,
-        observed_version: u64,
+        resume: crate::music_player::types::RemoteRouteResume,
         reply: ractor::RpcReplyPort<bool>,
     ) {
         let Some(entry) = state
@@ -24,8 +23,7 @@ impl DeviceManager {
         entry.readiness_waiters.retain(|waiter| !waiter.reply.is_closed());
         entry.readiness_waiters.push(RemoteRelationWaiter {
             kind: RemoteRelationWait::OutputRouteResume {
-                operation_id,
-                observed_version,
+                resume,
                 in_flight: None,
             },
             reply,
@@ -71,11 +69,7 @@ impl DeviceManager {
             if waiter.reply.is_closed() {
                 continue;
             }
-            if let RemoteRelationWait::OutputRouteResume {
-                operation_id,
-                observed_version,
-                in_flight,
-            } = &mut waiter.kind
+            if let RemoteRelationWait::OutputRouteResume { resume, in_flight } = &mut waiter.kind
                 && in_flight.is_none()
             {
                 let Some(proxy) = proxy.clone() else {
@@ -85,14 +79,16 @@ impl DeviceManager {
                 let actor_id = proxy.actor.get_id();
                 let incarnation = proxy.incarnation;
                 *in_flight = Some((actor_id, incarnation));
-                let operation_id = *operation_id;
-                let observed_version = *observed_version;
+                let resume = resume.clone();
+                let operation_id = resume.operation_id;
                 let manager = myself.clone();
                 let device_id = device_id.to_owned();
                 tokio::spawn(async move {
-                    let released = matches!(ractor::call!(proxy.actor, |reply| LocalDeviceMessage::ResumeOutputRoute {
-                        observed_version, reply,
-                    }), Ok(Ok(response)) if response.released);
+                    let released = ractor::call!(proxy.actor, |reply| LocalDeviceMessage::ResumeRemoteOutputRoute {
+                        resume,
+                        reply,
+                    })
+                    .unwrap_or(false);
                     let _ = manager.cast(DeviceManagerMessage::RemoteRelationOutputRouteResumed {
                         device_id,
                         operation_id,
@@ -126,12 +122,8 @@ impl DeviceManager {
             if waiter.reply.is_closed() {
                 continue;
             }
-            if let RemoteRelationWait::OutputRouteResume {
-                operation_id: expected,
-                in_flight,
-                ..
-            } = &mut waiter.kind
-                && *expected == operation_id
+            if let RemoteRelationWait::OutputRouteResume { resume, in_flight } = &mut waiter.kind
+                && resume.operation_id == operation_id
                 && *in_flight == Some((actor_id, incarnation))
             {
                 if current {

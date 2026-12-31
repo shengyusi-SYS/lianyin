@@ -362,8 +362,11 @@ impl Plugin for CoverImagesPlugin {
             )
             .add_systems(
                 PostUpdate,
-                super::catalog_cover::request_covers
-                    .after(bevy::ui::UiSystems::Layout)
+                (
+                    super::catalog_cover::request_covers,
+                    super::playback_cover::retry_visible,
+                )
+                    .after(bevy::ui::UiSystems::Clipping)
                     .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
             )
             .add_systems(First, collect_cover_loads)

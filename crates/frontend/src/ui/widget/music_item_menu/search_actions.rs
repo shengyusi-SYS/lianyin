@@ -6,6 +6,14 @@ use lianyin_share::structs::music::{CatalogTrackRef, MusicMeta, TrackSelection};
 pub(crate) struct SearchMusicList(Option<(CatalogTrackRef, String)>);
 
 impl SearchMusicList {
+    pub(crate) fn clear_feedback(world: &mut World, list: Entity) {
+        if world.get::<Self>(list).is_some_and(|owner| owner.0.is_some()) {
+            world
+                .entity_mut(list)
+                .insert((Self::default(), ui_widget::PooledListInvalidated));
+        }
+    }
+
     pub(crate) fn message(&self, music: &MusicMeta) -> Option<&str> {
         let (track, message) = self.0.as_ref()?;
         (track.music_id == music.id && track.member_id == music.selection.as_ref().map(|s| s.member_id))

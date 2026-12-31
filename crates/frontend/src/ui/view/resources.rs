@@ -7,7 +7,6 @@ use std::{
 use bevy::{
     a11y::AccessibilityNode,
     ecs::world::CommandQueue,
-    input_focus::AutoFocus,
     prelude::*,
     ui::InteractionDisabled,
     ui_widgets::{RequestClose, observe},
@@ -562,7 +561,6 @@ pub(in crate::ui::view) fn show_source_read_retry(
     let caption = world.resource::<I18n>().t("catalog-detail-retry");
     let button = shared_status::append_retry(world, panel, caption, retry);
     world.entity_mut(button).insert(Name::new("audio-source-read-retry"));
-    shared_status::update_controls(world, panel, ReadStatus::Failed);
     panel
 }
 
@@ -597,15 +595,7 @@ pub(in crate::ui::view) fn show_source_status(
 
 fn update_source_rows(world: &mut World, parent: Entity, rows: Vec<SourceRow>, status: Option<Entity>) {
     let i18n = world.resource::<I18n>().clone();
-    let previous: Vec<_> = world
-        .get::<Children>(parent)
-        .into_iter()
-        .flat_map(|c| c.iter())
-        .collect();
-    let mut by_source: std::collections::HashMap<_, _> = previous
-        .iter()
-        .filter_map(|&entity| world.get::<SourceRow>(entity).map(|row| (row.key(), entity)))
-        .collect();
+    let mut by_source = ui_widget::retained::by_key(world, parent, |row: &SourceRow| row.key());
     let mut order = Vec::with_capacity(rows.len() + 1);
     for row in rows {
         let old = by_source.remove(&row.key());
@@ -633,19 +623,7 @@ fn update_source_rows(world: &mut World, parent: Entity, rows: Vec<SourceRow>, s
         order.push(entity);
     }
     order.extend(status);
-    let retained: std::collections::HashSet<_> = order.iter().copied().collect();
-    for entity in previous {
-        if !retained.contains(&entity) {
-            ui_widget::focus::leave_subtree(world, entity, parent);
-            world.despawn(entity);
-        }
-    }
-    if world
-        .get::<Children>(parent)
-        .is_none_or(|children| children.as_ref() != order.as_slice())
-    {
-        world.entity_mut(parent).replace_children(&order);
-    }
+    ui_widget::retained::sync(world, parent, &order, parent);
 }
 
 fn saved_source_caption(source: &AudioSource, i18n: &I18n) -> Option<String> {
@@ -847,8 +825,7 @@ fn open_editor(world: &mut World, opener: Entity, action: EditAction) {
         "library-audio-source",
         opener,
         (i18n.t(title), description),
-        i18n.t("resources-cancel"),
-        icons.x(),
+        (!delete).then(|| (i18n.t("resources-cancel"), icons.x())),
     ) else {
         return;
     };
@@ -888,12 +865,6 @@ fn open_editor(world: &mut World, opener: Entity, action: EditAction) {
                     ..crate::ui::widget::user_text_input::optional_name()
                 },
             );
-            if let Some(close) = world
-                .get::<Children>(shell.header)
-                .and_then(|children| children.iter().find(|&child| world.get::<AutoFocus>(child).is_some()))
-            {
-                world.entity_mut(close).remove::<AutoFocus>();
-            }
             world.entity_mut(root).insert(ds::ModalInitialFocus(address));
             if existing.as_ref().is_some_and(|source| source.published) {
                 world.spawn((
@@ -905,15 +876,7 @@ fn open_editor(world: &mut World, opener: Entity, action: EditAction) {
             }
             (Some(address), Some(name))
         }
-        EditAction::Delete(_) => {
-            if let Some(close) = world
-                .get::<Children>(shell.header)
-                .and_then(|children| children.iter().find(|&child| world.get::<AutoFocus>(child).is_some()))
-            {
-                world.despawn(close);
-            }
-            (None, None)
-        }
+        EditAction::Delete(_) => (None, None),
     };
     let error = world
         .spawn((

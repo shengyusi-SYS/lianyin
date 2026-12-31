@@ -1,18 +1,14 @@
-use std::collections::HashMap;
-use std::time::Instant;
-
+use crate::ResourceClientCtx;
 use bevy::{prelude::*, ui::widget::ImageNode};
-use lianyin_share::structs::invoke::{EnsureCoversInvoke, FetchRemoteCoversInvoke, InvokeSenderTrait};
 
-use crate::{ResourceClientCtx, invoke_sender::InvokeSender};
-
-use super::super::cover_images::CoverImages;
+use super::super::{
+    cover_images::CoverImages,
+    missing_covers::{CoverRetry, CoverWindow, MissingCovers, retry_hash},
+};
 use super::{
     CachedCardCoverOnly, CardCoverChannel, PooledCardCover, PooledCardCoverFallback, RemoteCoverContext,
     RetiredCardCover,
 };
-
-const REMOTE_RETRY_SECS: u64 = 3;
 
 pub(super) fn reuse_card_cover_textures() -> bool {
     #[cfg(feature = "perf-probe")]
@@ -24,7 +20,7 @@ pub(super) fn reuse_card_cover_textures() -> bool {
     true
 }
 
-fn centered_square_rect(width: u32, height: u32) -> Option<Rect> {
+pub(crate) fn centered_square_rect(width: u32, height: u32) -> Option<Rect> {
     let side = width.min(height);
     if side == 0 {
         return None;
@@ -36,7 +32,8 @@ fn centered_square_rect(width: u32, height: u32) -> Option<Rect> {
 
 pub(super) fn spawn_card_cover_tasks(
     mut icon_query: Query<(
-        &PooledCardCover,
+        Entity,
+        &mut PooledCardCover,
         &InheritedVisibility,
         &ComputedNode,
         Option<&mut RetiredCardCover>,
@@ -44,38 +41,29 @@ pub(super) fn spawn_card_cover_tasks(
     mut channel: ResMut<CardCoverChannel>,
     mut covers: ResMut<CoverImages>,
     ctx: Res<ResourceClientCtx>,
-    mut demand: Option<ResMut<ui_widget::UiUpdateDemand>>,
+    mut window: CoverWindow,
 ) {
     const MAX_SPAWNS: usize = 5;
     let mut spawns = 0;
 
-    // 清理超时 remote_pending，允许重试
-    let now = Instant::now();
-    channel
-        .remote_pending
-        .retain(|_, requested_at| now.duration_since(*requested_at).as_secs() < REMOTE_RETRY_SECS);
-
-    for (cover, visibility, computed, retired) in &mut icon_query {
-        if cover.loaded || cover.cover_hash.is_empty() {
+    for (entity, mut cover, visibility, computed, retired) in &mut icon_query {
+        if cover.cover_hash.is_empty() || (cover.loaded && !window.due(&cover.retry, entity, visibility)) {
             continue;
         }
         if !visibility.get() || computed.size().min_element() <= 0.0 {
             continue;
         }
-        if channel.loading.contains(&cover.entity) {
-            continue;
-        }
-        if let Some(requested_at) = channel.remote_pending.get(&cover.cover_hash) {
-            if let Some(demand) = demand.as_deref_mut() {
-                demand.wake_at(*requested_at + std::time::Duration::from_secs(REMOTE_RETRY_SECS));
-            }
+        if channel.loading.contains(&entity) {
             continue;
         }
         if spawns >= MAX_SPAWNS {
             break;
         }
 
-        let entity = cover.entity;
+        if cover.loaded {
+            cover.retry.resume();
+            cover.loaded = false;
+        }
         let cover_hash = cover.cover_hash.clone();
         channel.loading.insert(entity);
 
@@ -103,61 +91,37 @@ pub(super) fn handle_card_cover_results(
     mut redraw: MessageWriter<bevy::window::RequestRedraw>,
 ) {
     const MAX_RESULTS: usize = 10;
-    // 按 endpoint_id 分组的远端待拉 hash；无 remote_context 的走 ensure_covers。
-    let mut remote_batches: HashMap<String, Vec<String>> = HashMap::new();
-    let mut ensure_hashes: Vec<String> = Vec::new();
+    let mut missing = MissingCovers::default();
 
     for _ in 0..MAX_RESULTS {
         let Ok(result) = channel.receiver.try_recv() else {
             break;
         };
         channel.loading.remove(&result.entity);
-        if let Ok((mut image_node, mut cover, children, cache_only)) = icon_query.get_mut(result.entity) {
-            if cover.cover_hash == result.cover_hash && !cover.loaded {
-                if let Some(img) = result.image {
-                    image_node.rect = centered_square_rect(img.size.x, img.size.y);
-                    image_node.image = img.image;
-                    cover.loaded = true;
-                    channel.remote_pending.remove(&result.cover_hash);
-                    for child in children.iter() {
-                        if let Ok(mut visibility) = fallback_query.get_mut(child) {
-                            *visibility = Visibility::Hidden;
-                        }
-                    }
-                } else if cache_only.is_some() {
-                    // 只读详情的缓存 miss 为本次加载终态，不触发补刮削。
-                    cover.loaded = true;
-                    for child in children.iter() {
-                        if let Ok(mut visibility) = fallback_query.get_mut(child) {
-                            *visibility = Visibility::Inherited;
-                        }
-                    }
-                } else if let Some(remote) = cover.remote_context.as_ref() {
-                    // 本地 miss + 有来源 → 按 endpoint 分组发起拉取
-                    for child in children.iter() {
-                        if let Ok(mut visibility) = fallback_query.get_mut(child) {
-                            *visibility = Visibility::Inherited;
-                        }
-                    }
-                    if !channel.remote_pending.contains_key(&result.cover_hash) {
-                        channel.remote_pending.insert(result.cover_hash.clone(), Instant::now());
-                        remote_batches
-                            .entry(remote.endpoint_id.clone())
-                            .or_default()
-                            .push(result.cover_hash.clone());
-                    }
-                } else {
-                    // 无来源 → 走本地 ensure_covers（可能触发本地扫描路径）
-                    for child in children.iter() {
-                        if let Ok(mut visibility) = fallback_query.get_mut(child) {
-                            *visibility = Visibility::Inherited;
-                        }
-                    }
-                    if !channel.remote_pending.contains_key(&result.cover_hash) {
-                        channel.remote_pending.insert(result.cover_hash.clone(), Instant::now());
-                        ensure_hashes.push(result.cover_hash.clone());
-                    }
-                }
+        let Ok((mut image_node, mut cover, children, cache_only)) = icon_query.get_mut(result.entity) else {
+            continue;
+        };
+        if cover.cover_hash != result.cover_hash || cover.loaded {
+            continue;
+        }
+        cover.loaded = true;
+        let fallback = if let Some(img) = result.image {
+            image_node.rect = centered_square_rect(img.size.x, img.size.y);
+            image_node.image = img.image;
+            cover.retry = default();
+            Visibility::Hidden
+        } else {
+            if cache_only.is_none() {
+                missing.hash(
+                    result.cover_hash,
+                    cover.remote_context.as_ref().map(|remote| remote.endpoint_id.as_str()),
+                );
+            }
+            Visibility::Inherited
+        };
+        for child in children.iter() {
+            if let Ok(mut visibility) = fallback_query.get_mut(child) {
+                visibility.set_if_neq(fallback);
             }
         }
     }
@@ -165,41 +129,7 @@ pub(super) fn handle_card_cover_results(
     if !channel.receiver.is_empty() {
         redraw.write(bevy::window::RequestRedraw);
     }
-    for (endpoint_id, cover_hashes) in remote_batches {
-        dispatch_fetch_remote(&ctx.invoke_sender, &ctx.rt, endpoint_id, cover_hashes);
-    }
-    if !ensure_hashes.is_empty() {
-        dispatch_ensure_covers(&ctx.invoke_sender, &ctx.rt, ensure_hashes);
-    }
-}
-
-fn dispatch_fetch_remote(
-    invoke_sender: &InvokeSender,
-    rt: &tokio::runtime::Handle,
-    endpoint_id: String,
-    cover_hashes: Vec<String>,
-) {
-    let sender = invoke_sender.clone();
-    rt.spawn(async move {
-        let _ = sender
-            .fetch_remote_covers(FetchRemoteCoversInvoke {
-                endpoint_id,
-                cover_hashes,
-            })
-            .await;
-    });
-}
-
-fn dispatch_ensure_covers(invoke_sender: &InvokeSender, rt: &tokio::runtime::Handle, cover_hashes: Vec<String>) {
-    let sender = invoke_sender.clone();
-    rt.spawn(async move {
-        let _ = sender
-            .ensure_covers(EnsureCoversInvoke {
-                cover_hashes,
-                ..Default::default()
-            })
-            .await;
-    });
+    missing.dispatch(&ctx);
 }
 
 /// 判定一个 `cover_hash` 是否值得发起加载任务（空字符串必须短路）。
@@ -263,22 +193,16 @@ mod tests {
                     ImageNode::default(),
                     PooledCardCover {
                         cover_hash: hash.clone(),
-                        entity: Entity::PLACEHOLDER,
-                        loaded: false,
-                        remote_context: None,
+                        loaded: true,
+                        ..default()
                     },
                 ))
                 .with_children(|parent| {
                     parent.spawn((super::super::PooledCardCoverFallback, Visibility::Inherited));
                 })
                 .id();
-            app.world_mut().get_mut::<PooledCardCover>(entity).unwrap().entity = entity;
             entities.push(entity);
             initial_images.push(app.world().get::<ImageNode>(entity).unwrap().image.clone());
-            app.world_mut()
-                .resource_mut::<CardCoverChannel>()
-                .remote_pending
-                .insert(hash.clone(), std::time::Instant::now());
             app.world_mut().trigger(crate::ui::ui_event::RemoteCoversDownloaded(
                 lianyin_share::structs::emit::RemoteCoversDownloadedMsg {
                     cover_hashes: vec![hash.clone()],
@@ -287,7 +211,10 @@ mod tests {
             ));
             app.world_mut().trigger(crate::ui::ui_event::RemoteCoversDownloaded(
                 lianyin_share::structs::emit::RemoteCoversDownloadedMsg {
-                    settled_hashes: vec![hash.clone()],
+                    retryable: vec![lianyin_share::structs::emit::CoverDemand::Hash {
+                        hash: hash.clone(),
+                        endpoint_id: None,
+                    }],
                     ..Default::default()
                 },
             ));
@@ -390,10 +317,9 @@ mod tests {
             app.world_mut().flush();
             let entity = app
                 .world_mut()
-                .query::<&PooledCardCover>()
+                .query_filtered::<Entity, With<PooledCardCover>>()
                 .single(app.world())
-                .unwrap()
-                .entity;
+                .unwrap();
             assert!(app.world().get::<CachedCardCoverOnly>(entity).is_some());
             if !cache_only {
                 app.world_mut().entity_mut(entity).remove::<CachedCardCoverOnly>();
@@ -411,10 +337,6 @@ mod tests {
                 .unwrap();
             app.update();
             if cache_only {
-                assert!(
-                    app.world().resource::<CardCoverChannel>().remote_pending.is_empty(),
-                    "opening details must not schedule cover repair"
-                );
                 assert!(app.world().get::<PooledCardCover>(entity).unwrap().loaded);
                 tokio::task::yield_now().await;
                 assert!(ivk_rx.try_recv().is_err());
@@ -435,65 +357,70 @@ mod tests {
 
 pub(super) fn on_cover_settled(
     event: On<crate::ui::ui_event::RemoteCoversDownloaded>,
-    mut channel: ResMut<CardCoverChannel>,
-    mut covers: Query<&mut PooledCardCover>,
+    mut covers: Query<(&mut PooledCardCover, &ImageNode, Has<CachedCardCoverOnly>)>,
+    mut cards: Query<(&super::PooledCardData, &mut CoverRetry)>,
 ) {
-    for mut cover in &mut covers {
+    for (mut cover, image, cache_only) in &mut covers {
         if event.0.cover_hashes.contains(&cover.cover_hash) {
+            cover.retry = default();
             cover.loaded = false;
-        } else if event.0.settled_hashes.contains(&cover.cover_hash)
-            && channel.remote_pending.contains_key(&cover.cover_hash)
-            && !channel.loading.contains(&cover.entity)
+        } else if !cache_only
+            && cover.loaded
+            && !image.image.is_strong()
+            && retry_hash(
+                &event.0.retryable,
+                &cover.cover_hash,
+                cover.remote_context.as_ref().map(|remote| remote.endpoint_id.as_str()),
+            )
         {
-            cover.loaded = true;
+            cover.retry.schedule();
         }
     }
-    for hash in event.0.cover_hashes.iter().chain(&event.0.settled_hashes) {
-        channel.remote_pending.remove(hash);
+    for failed in &event.0.retryable {
+        if let lianyin_share::structs::emit::CoverDemand::Catalog(object) = failed {
+            for (card, mut retry) in &mut cards {
+                if missing_object(card) == Some(object) {
+                    retry.schedule();
+                }
+            }
+        }
+    }
+}
+
+fn missing_object(data: &super::PooledCardData) -> Option<&lianyin_share::structs::query::CatalogObjectRef> {
+    if !data.0.cover_hash().is_empty() {
+        return None;
+    }
+    match &data.0 {
+        super::CardItem::Album(item) => item.catalog.as_ref(),
+        super::CardItem::Artist(item) => item.catalog.as_ref(),
+        super::CardItem::LibraryFolder(_) => None,
     }
 }
 
 /// Demand follows the bounded visible pool, not the full catalog page.
 pub(super) fn request_catalog_covers(
-    cards: Query<(Entity, &super::PooledCardData, &Node)>,
-    mut requested: Local<HashMap<Entity, lianyin_share::structs::query::CatalogObjectRef>>,
+    mut cards: Query<(
+        Entity,
+        Ref<super::PooledCardData>,
+        &InheritedVisibility,
+        &mut CoverRetry,
+    )>,
+    mut window: CoverWindow,
     ctx: Res<ResourceClientCtx>,
 ) {
-    requested.retain(|entity, _| cards.contains(*entity));
-    let mut objects = Vec::new();
-    for (entity, data, node) in &cards {
-        if node.display == Display::None {
-            requested.remove(&entity);
+    let mut missing = MissingCovers::default();
+    for (entity, data, visibility, mut retry) in &mut cards {
+        if data.is_changed() {
+            *retry = default();
+        } else if window.due(&retry, entity, visibility) {
+            retry.resume();
+        } else {
             continue;
         }
-        if !data.0.cover_hash().is_empty() {
-            requested.remove(&entity);
-            continue;
+        if let Some(object) = missing_object(&data) {
+            missing.catalog(object);
         }
-        let object = match &data.0 {
-            super::CardItem::Album(item) => item.catalog.as_ref(),
-            super::CardItem::Artist(item) => item.catalog.as_ref(),
-            super::CardItem::LibraryFolder(_) => None,
-        };
-        let Some(object) = object else {
-            continue;
-        };
-        if requested.get(&entity) == Some(object) {
-            continue;
-        }
-        requested.insert(entity, object.clone());
-        objects.push(object.clone());
     }
-    if objects.is_empty() {
-        return;
-    }
-    let sender = ctx.invoke_sender.clone();
-    ctx.rt.spawn(async move {
-        let _ = sender
-            .ensure_covers(EnsureCoversInvoke {
-                catalog_objects: objects,
-                ..Default::default()
-            })
-            .await;
-    });
+    missing.dispatch(&ctx);
 }

@@ -2,7 +2,7 @@ use super::authority::ControlPlaneFinalizeAuthority;
 use super::helpers::extract_supported_qualities;
 use super::*;
 use lianyin_share::structs::emit::{DeviceRestoreChangeScope, DeviceRestoreChangedMsg};
-use lianyin_share::structs::invoke::ReportLocalAudioSessionInvoke;
+use lianyin_share::structs::invoke::{ReportLocalAudioSessionInvoke, ResumeZoneOutputInvoke};
 use lianyin_share::structs::player_state::RemoteZoneDeviceRelation;
 use lianyin_share::structs::request::DevicesChangedNotificationReason;
 
@@ -643,7 +643,93 @@ impl Handler {
         }
     }
 
-    /// 获取本地物理设备列表
+    /// Mobile devices expose a single logical output to both local and remote callers.
+    pub(super) fn project_logical_default(
+        snapshot: &crate::music_player::types::CommittedLocalDeviceSnapshot,
+        config: &DeviceConfigPersist,
+        ios_logical_default: bool,
+        caller: Option<&EndpointId>,
+        caller_can_claim: bool,
+        owner_epoch: u64,
+    ) -> Option<AudioDeviceInfoSerializable> {
+        let route = &snapshot.default_projection;
+        let display = route.default_device.as_ref();
+        let ready = route.projection_instance_id.is_some();
+        // Android can open the system route without a physical display label.
+        // An iOS peer may also see a shared output before session activation.
+        let listed = if ios_logical_default {
+            display.is_some() || caller.is_some()
+        } else {
+            ready
+        };
+        let occupancy = &snapshot.default_occupancy;
+        let revocation_state = if config.runtime_cleanup_pending.is_some() {
+            DeviceRevocationState::Revoking
+        } else {
+            DeviceRevocationState::Idle
+        };
+        if !listed
+            || !Self::is_local_device_projection_visible_to_caller(
+                caller,
+                occupancy,
+                config.share_intent,
+                revocation_state,
+            )
+        {
+            return None;
+        }
+
+        let (name, device_type) = match display.filter(|_| !route.display_device_is_inferred) {
+            Some(device) => (device.name.clone(), format!("{:?}", device.device_type)),
+            None => {
+                let name = match config.name.as_str() {
+                    "" | DEFAULT_DEVICE_ID => "System Default",
+                    name => name,
+                };
+                (name.to_owned(), "DefaultOutput".to_owned())
+            }
+        };
+        let device = AudioDeviceInfoSerializable {
+            candidate_online: None,
+            output_route_policy: snapshot.output_route_policies.get(DEFAULT_DEVICE_ID).copied(),
+            id: DEFAULT_DEVICE_ID.to_owned(),
+            name,
+            nickname: config.nickname.clone(),
+            device_type,
+            sample_rate: None,
+            channels: snapshot.default_output_channels,
+            is_default: true,
+            enabled: config.enabled,
+            status: if ready {
+                lianyin_share::structs::player_state::DeviceStatus::Connected
+            } else {
+                lianyin_share::structs::player_state::DeviceStatus::Disconnected
+            },
+            occupancy: occupancy.clone(),
+            direct_capable: display.is_some_and(|device| device.direct_capable),
+            delay_ms: config.delay_ms,
+            volume_mode: config.volume_mode,
+            current_zone_id: route.current_holder_zone_id.clone().unwrap_or_default(),
+            supported_qualities: Vec::new(),
+            selected_quality: None,
+            direct: false,
+            device_instance_id: route.projection_instance_id.clone(),
+            endpoint_id: None,
+            client_name: None,
+            owner_epoch: Some(owner_epoch),
+            remote_owner: Self::local_device_remote_owner(occupancy),
+            claim_allowed: caller_can_claim && ready,
+            share_intent: config.share_intent,
+            allow_auto_restore: config.allow_auto_restore,
+            auto_restore_disable_pending: config.auto_restore_disable_pending,
+            share_revision: config.share_revision,
+            revocation_state,
+            restore_state: Some(config.restore_state),
+        };
+        Some(Self::project_local_device_for_caller(caller, device))
+    }
+
+    /// 获取本机可见输出，移动端只公开系统默认路由。
     pub async fn get_local_output_devices(
         &self,
         caller: Option<EndpointId>,
@@ -652,14 +738,8 @@ impl Handler {
             .music_player_controller
             .get_committed_local_device_snapshot()
             .await?;
-        let devices = committed_snapshot.devices;
-        let route_policies = committed_snapshot.output_route_policies;
-        let occupancies = committed_snapshot.occupancies;
-        let default_snapshot = committed_snapshot.default_projection;
-        let all_zones = self.music_player_controller.get_all_zones().await?;
-
         let device_configs = self.db.get_all_device_configs().unwrap_or_default();
-        let config_map: HashMap<String, DeviceConfigPersist> =
+        let mut config_map: HashMap<String, DeviceConfigPersist> =
             device_configs.into_iter().map(|c| (c.id.clone(), c)).collect();
         let caller_can_claim = match caller {
             Some(endpoint_id) => match (self.db.get_peers(), self.db.get_network_policy()) {
@@ -691,73 +771,25 @@ impl Handler {
         #[cfg(test)]
         let ios_logical_default = ios_logical_default || committed_snapshot.test_ios_logical_default;
         if cfg!(target_os = "android") || ios_logical_default {
-            let mut serializable_devices = Vec::new();
-            let default_device = default_snapshot.default_device.as_ref();
-            let fallback_config = DeviceConfigPersist::default_for_device(DEFAULT_DEVICE_ID.to_owned());
-            let config = config_map.get(DEFAULT_DEVICE_ID).unwrap_or(&fallback_config);
-            let occupancy = committed_snapshot.default_occupancy;
-            let revocation_state = if config.runtime_cleanup_pending.is_some() {
-                DeviceRevocationState::Revoking
-            } else {
-                DeviceRevocationState::Idle
-            };
-            let visible_without_runtime =
-                ios_logical_default && caller.is_some() && config.share_intent == LocalShareIntent::Shared;
-            if (default_device.is_some() || visible_without_runtime)
-                && Self::is_local_device_projection_visible_to_caller(
-                    caller.as_ref(),
-                    &occupancy,
-                    config.share_intent,
-                    revocation_state,
-                )
-            {
-                let inferred = default_snapshot.display_device_is_inferred || default_device.is_none();
-                let name = Self::logical_default_projection_public_name(
-                    default_device.map_or("", |device| device.name.as_str()),
-                    Some(config),
-                    inferred,
-                );
-                let device_type = Self::logical_default_projection_public_type(
-                    &default_device
-                        .map(|device| format!("{:?}", device.device_type))
-                        .unwrap_or_default(),
-                    inferred,
-                );
-                let channels = if inferred {
-                    None
-                } else {
-                    default_device
-                        .and_then(|device| device.default_output_config.as_ref())
-                        .map(|config| config.channels())
-                };
-                serializable_devices.push(Self::project_local_device_for_caller(
-                    caller.as_ref(),
-                    Self::build_logical_default_device_projection(
-                        &name,
-                        &device_type,
-                        channels,
-                        occupancy,
-                        default_snapshot.current_holder_zone_id.as_deref(),
-                        Some(config),
-                        default_snapshot.projection_instance_id.as_deref(),
-                        self.owner_epoch(),
-                        caller_can_claim && default_snapshot.projection_instance_id.is_some(),
-                        default_device.is_some_and(|device| device.direct_capable),
-                    ),
-                ));
-            }
-
-            tracing::trace!(
-                caller = ?caller,
-                count = serializable_devices.len(),
-                "Returning system logical output devices"
+            let config = config_map
+                .remove(DEFAULT_DEVICE_ID)
+                .unwrap_or_else(|| DeviceConfigPersist::default_for_device(DEFAULT_DEVICE_ID.to_owned()));
+            let output = Self::project_logical_default(
+                &committed_snapshot,
+                &config,
+                ios_logical_default,
+                caller.as_ref(),
+                caller_can_claim,
+                self.owner_epoch(),
             );
-            for device in &mut serializable_devices {
-                device.output_route_policy = route_policies.get(&device.id).copied();
-            }
-            return Ok(serializable_devices);
+            return Ok(output.into_iter().collect());
         }
 
+        let devices = committed_snapshot.devices;
+        let route_policies = committed_snapshot.output_route_policies;
+        let occupancies = committed_snapshot.occupancies;
+        let default_snapshot = committed_snapshot.default_projection;
+        let all_zones = self.music_player_controller.get_all_zones().await?;
         let default_device_id = default_snapshot
             .default_device
             .as_ref()
@@ -1065,7 +1097,7 @@ impl Handler {
                             .ensure_remote_relation_attached(zone_id.clone(), device_id.clone())
                             .await?;
                         self.music_player_controller
-                            .resume_added_output(zone_id.clone(), device_id.clone())
+                            .resume_zone_output(zone_id.clone(), device_id.clone(), None)
                             .await?;
                         if self
                             .refresh_visible_zone_output_names(std::slice::from_ref(&device))
@@ -1199,7 +1231,7 @@ impl Handler {
                 .ensure_remote_relation_attached(zone_id.clone(), device_id.clone())
                 .await?;
             self.music_player_controller
-                .resume_added_output(zone_id.clone(), device_id.clone())
+                .resume_zone_output(zone_id.clone(), device_id.clone(), None)
                 .await?;
             let committed = self
                 .music_player_controller
@@ -1249,7 +1281,7 @@ impl Handler {
         .await?;
 
         self.music_player_controller
-            .resume_added_output(zone_id.clone(), device_id.clone())
+            .resume_zone_output(zone_id.clone(), device_id.clone(), None)
             .await?;
 
         if self
@@ -1266,6 +1298,17 @@ impl Handler {
         }
 
         info!(device_id, zone_id, "Device added to zone");
+        Ok(())
+    }
+
+    /// Release the selected route only. The sync snapshot reports actual participation.
+    pub async fn resume_zone_output(&self, params: ResumeZoneOutputInvoke) -> Result<()> {
+        anyhow::ensure!(
+            self.music_player_controller
+                .resume_zone_output(params.zone_id, params.device_id, Some(params.observed_version))
+                .await?,
+            "output route could not be resumed"
+        );
         Ok(())
     }
 
@@ -1293,8 +1336,7 @@ impl Handler {
                 config
                     .device_ids
                     .retain(|configured_device_id| configured_device_id != &device_id);
-                config.output_device_names.remove(&device_id);
-                config.output_levels.remove(&device_id);
+                config.remove_output_metadata(&device_id);
                 Ok(())
             })
             .await?;

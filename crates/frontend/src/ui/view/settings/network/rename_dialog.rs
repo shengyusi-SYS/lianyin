@@ -4,7 +4,6 @@ use crate::plugin::{AsyncTask, svg_icon::ResSvgIcons};
 use bevy::{
     ecs::{spawn::SpawnWith, world::CommandQueue},
     prelude::*,
-    text::{EditableText, TextEditChange},
     ui::InteractionDisabled,
     ui_widgets::{Activate, observe},
 };
@@ -12,8 +11,9 @@ use lianyin_share::structs::invoke::{InvokeSenderTrait, UpdateDisplayNameInvoke,
 
 use crate::ui::popup::PopupLayer;
 
-use super::super::dialog_form::{DialogForm, finish_submit};
+use super::super::dialog_form::finish_submit;
 use super::{OpenRemoteRenameDialog, OpenRenameDialog};
+use ui_widget::DialogForm;
 
 #[derive(Clone)]
 enum RenameTarget {
@@ -159,7 +159,7 @@ fn open_rename(
             &i18n.t(title),
             description,
             420.0,
-            icons.icons.x(),
+            (i18n.t("close"), icons.icons.x()),
             body,
             footer,
         );
@@ -169,7 +169,7 @@ fn open_rename(
             layer,
             &i18n.t(title),
             420.0,
-            icons.icons.x(),
+            (i18n.t("close"), icons.icons.x()),
             body,
             Some(footer),
         );
@@ -177,9 +177,9 @@ fn open_rename(
 }
 
 fn on_rename_edited(
-    event: On<TextEditChange>,
+    event: On<ui_widget::TextInputEdited>,
     form: DialogForm,
-    inputs: Query<&EditableText>,
+    inputs: Query<&ui_widget::TextInputValue>,
     submits: Query<(&RenameSubmit, Has<InteractionDisabled>)>,
     mut commands: Commands,
 ) {
@@ -190,11 +190,7 @@ fn on_rename_edited(
     let (Ok(value), Ok((submit, disabled))) = (inputs.get(input), submits.get(button)) else {
         return;
     };
-    let enabled = !submit.busy
-        && submit
-            .target
-            .normalized(&value.value())
-            .is_ok_and(|v| v != submit.previous);
+    let enabled = !submit.busy && submit.target.normalized(&value.0).is_ok_and(|v| v != submit.previous);
     if enabled && disabled {
         commands.entity(button).remove::<InteractionDisabled>();
     } else if !enabled && !disabled {

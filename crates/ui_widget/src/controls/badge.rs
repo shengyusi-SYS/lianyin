@@ -27,7 +27,7 @@ use bevy_resvg::prelude::UiSvg;
 
 use crate::{
     font_styles::InheritableFont,
-    theme::{ThemeBackgroundColor, ThemeFontColor, ThemeTextColor, ThemeToken, ThemedText},
+    theme::{ThemeBackgroundColor, ThemeFontColor, ThemeTextColor, ThemeToken},
     tokens,
 };
 
@@ -92,7 +92,7 @@ pub fn badge(variant: BadgeVariant, label: impl Into<String>) -> impl Bundle {
         ThemeBackgroundColor(bg),
         ThemeFontColor(text),
         InheritableFont::new(11.0),
-        children![(Text::new(label), ThemedText)],
+        children![Text::new(label)],
     )
 }
 
@@ -141,7 +141,7 @@ pub fn badge_with_icon(
                     ..Default::default()
                 },
             ));
-            spawner.spawn((Text::new(label), ThemedText));
+            spawner.spawn(Text::new(label));
         })),
     )
 }
@@ -179,7 +179,7 @@ pub fn info_chip(icon: UiSvg, text: impl Into<String>) -> impl Bundle {
                 },
                 ThemeTextColor(tokens::TEXT_SECONDARY),
             ),
-            (Text::new(text), ThemedText),
+            Text::new(text),
         ],
     )
 }

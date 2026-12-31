@@ -31,7 +31,7 @@ use crate::{
     lifecycle::{NetworkStatusChangedEvent, NetworkStatusResource},
     plugin::svg_icon::{ResSvgIcons, SvgIconsArc},
     ui::ui_event::{
-        CommercialAuthorizationChanged, DiscoveryCandidatesChanged, LocalIdentityChanged,
+        ClientSnapshot, CommercialAuthorizationChanged, DiscoveryCandidatesChanged, LocalIdentityChanged,
         NetworkRelationshipsRefreshed, PeerIdentityChanged,
     },
 };
@@ -50,7 +50,6 @@ use lianyin_share::structs::{
     identity::{DeviceType, DirectAddress, LocalIdentityInfo, PeerRelationViewKind},
     invoke::{DiscoveredClientInfo, PendingRequestInfo},
     lifecycle::NetworkStatus,
-    network_policy::NetworkPolicy,
     permission::{DeviceRole, Permissions, UserRelation},
     settings::BackendSettings,
 };
@@ -60,10 +59,10 @@ use ui_widget::{TapActivate, ThemeBackgroundColor, ThemeTextColor, tokens};
 
 pub(crate) use self::pairing_actions::{connection_device_qr, device_pairing_actions};
 use self::pending_request::pending_request_area;
-use self::remote_card::{
-    RemoteClientActionMenu, RemoteClientCardSource, RemoteClientCardView, remote_client_card_from_view,
+use self::remote_card::{RemoteClientActionMenu, RemoteClientCardView, remote_client_card_from_view};
+use self::settings_card::{
+    NetworkPreferenceControls, NetworkPreferencesView, network_settings_card, refresh_network_preferences,
 };
-use self::settings_card::{NetworkPreferencesView, network_settings_card, refresh_network_preferences};
 pub(crate) use pending_request::{RefreshPendingArea, on_refresh_pending_area, sync_pending_section};
 
 use super::{NetworkTabContentState, ReloadNetworkTab, SettingsTab};
@@ -94,19 +93,34 @@ fn apply_discovery_candidate_change(
     }
 }
 
-// Preserve the first slot, with the last record authoritative for each endpoint.
-fn normalize_clients(clients: Vec<DiscoveredClientInfo>) -> Vec<DiscoveredClientInfo> {
-    let mut positions = HashMap::with_capacity(clients.len());
-    let mut normalized = Vec::with_capacity(clients.len());
-    for client in clients {
-        let index = *positions.entry(client.endpoint_id.clone()).or_insert(normalized.len());
-        if index == normalized.len() {
-            normalized.push(client);
-        } else {
-            normalized[index] = client;
+/// Only the outstanding device-list read needs to retain changes. A mounted
+/// list still receives them immediately, including removals during a refresh.
+#[derive(Component, Default)]
+pub(crate) struct LoadingCandidates(Vec<DiscoveryCandidatesChangedMsg>);
+
+impl LoadingCandidates {
+    pub(crate) fn finish(world: &mut World, owner: Entity, candidates: &mut Vec<DiscoveryCandidateInfo>) {
+        if let Some(changes) = world.entity_mut(owner).take::<Self>() {
+            for change in changes.0 {
+                apply_discovery_candidate_change(candidates, change);
+            }
         }
     }
-    normalized
+}
+
+// Preserve the first slot, with the last record authoritative for each endpoint.
+fn normalize_clients(clients: ClientSnapshot) -> ClientSnapshot {
+    let mut latest: HashMap<_, _> = clients
+        .iter()
+        .map(|client| (client.endpoint_id.as_str(), client))
+        .collect();
+    if latest.len() == clients.len() {
+        return clients;
+    }
+    clients
+        .iter()
+        .filter_map(|client| latest.remove(client.endpoint_id.as_str()).cloned())
+        .collect()
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -171,11 +185,11 @@ fn unique_candidates<'a>(
         .filter(move |candidate| seen.insert(candidate.endpoint_id.as_str()))
 }
 
-fn candidate_only(
-    candidates: &[DiscoveryCandidateInfo],
-    clients: &[DiscoveredClientInfo],
-) -> Vec<DiscoveryCandidateInfo> {
-    let mut visible: Vec<_> = unique_candidates(candidates, clients).cloned().collect();
+fn candidate_only<'a>(
+    candidates: &'a [DiscoveryCandidateInfo],
+    clients: &'a [DiscoveredClientInfo],
+) -> Vec<&'a DiscoveryCandidateInfo> {
+    let mut visible: Vec<_> = unique_candidates(candidates, clients).collect();
     visible.sort_by(|left, right| {
         left.display_name
             .cmp(&right.display_name)
@@ -216,33 +230,20 @@ fn remote_client_projection_mode(
 
 fn apply_complete_client_snapshot(
     content_state: &mut NetworkTabContentState,
-    clients: &mut Vec<DiscoveredClientInfo>,
-    snapshot: Vec<DiscoveredClientInfo>,
+    clients: &mut ClientSnapshot,
+    snapshot: ClientSnapshot,
 ) {
     *clients = normalize_clients(snapshot);
     *content_state = NetworkTabContentState::Ready;
 }
 
-fn clients_for_tab(clients: &[DiscoveredClientInfo], index: usize) -> Vec<DiscoveredClientInfo> {
+fn clients_for_tab(clients: &[DiscoveredClientInfo], index: usize) -> Vec<&DiscoveredClientInfo> {
     let mut visible: Vec<_> = clients
         .iter()
         .filter(|client| client_matches_tab(client, index))
-        .cloned()
         .collect();
-    // Use the card's primary label, with a unique tie-breaker. Reachability and
-    // discovery timestamps must not move cards during routine status updates.
-    fn name(client: &DiscoveredClientInfo) -> &str {
-        if client.nickname.is_empty() {
-            &client.display_name
-        } else {
-            &client.nickname
-        }
-    }
-    visible.sort_by(|left, right| {
-        name(left)
-            .cmp(name(right))
-            .then_with(|| left.endpoint_id.cmp(&right.endpoint_id))
-    });
+    // Status and discovery timestamps must not move cards.
+    visible.sort_by_key(|client| (remote_card::peer_label(client), &client.endpoint_id));
     visible
 }
 
@@ -270,28 +271,21 @@ fn remote_list_cards(
         Vec::new()
     };
     let projection_mode = remote_client_projection_mode(content_state, active_index, !filtered_candidates.is_empty());
-    let cards = filtered_clients
-        .into_iter()
-        .map(|client| RemoteClientCardSource::Peer { client, relation_kind })
-        .chain(
-            filtered_candidates
-                .into_iter()
-                .map(|candidate| RemoteClientCardSource::Candidate {
-                    candidate,
-                    commercial_access,
-                }),
-        )
-        .map(|source| {
-            let endpoint_id = match &source {
-                RemoteClientCardSource::Peer { client, .. } => &client.endpoint_id,
-                RemoteClientCardSource::Candidate { candidate, .. } => &candidate.endpoint_id,
-            };
-            let lock = pending_action_locks.endpoints.get(endpoint_id);
-            let locked = lock.is_some();
-            let pairing = lock.is_some_and(Option::is_some);
-            RemoteClientCardView::new(source, locked, network_running, i18n).with_pairing(pairing)
-        })
-        .collect::<Vec<_>>();
+    let mut cards = Vec::with_capacity(filtered_clients.len() + filtered_candidates.len());
+    for client in filtered_clients {
+        let lock = pending_action_locks.endpoints.get(&client.endpoint_id);
+        cards.push(
+            RemoteClientCardView::peer(client, relation_kind, lock.is_some(), network_running, i18n)
+                .with_pairing(lock.is_some_and(Option::is_some)),
+        );
+    }
+    for candidate in filtered_candidates {
+        let lock = pending_action_locks.endpoints.get(&candidate.endpoint_id);
+        cards.push(
+            RemoteClientCardView::candidate(candidate, commercial_access, lock.is_some())
+                .with_pairing(lock.is_some_and(Option::is_some)),
+        );
+    }
     (cards, projection_mode)
 }
 
@@ -352,6 +346,7 @@ pub(super) fn sync_remote_client_list(
                 .spawn((remote_client_tab_pane(active_index), ChildOf(list_entity)))
                 .id()
         });
+        let focus_target = remote_client_tab_button(world, list_entity, active_index).unwrap_or(list_entity);
         let mut changed = shown != Some(pane);
         if let Some(shown) = shown.filter(|shown| *shown != pane) {
             if let Some(menu) = world
@@ -370,7 +365,6 @@ pub(super) fn sync_remote_client_list(
                     action: MenuAction::CloseAll,
                 });
             }
-            let focus_target = remote_client_tab_button(world, list_entity, active_index).unwrap_or(list_entity);
             ui_widget::focus::set_display(world, shown, Display::None, focus_target);
             if let Some(mut tab) = world.get_mut::<RemoteClientTabPane>(shown) {
                 tab.visit += 1;
@@ -378,15 +372,7 @@ pub(super) fn sync_remote_client_list(
         }
         // Resolve against the actual tree at CQ application time: two events in
         // one batch must not both compare against an obsolete rendered snapshot.
-        let previous = world.get::<Children>(pane).map(|c| c.to_vec()).unwrap_or_default();
-        let mut existing = previous
-            .iter()
-            .filter_map(|entity| {
-                world
-                    .get::<RemoteClientCardView>(*entity)
-                    .map(|view| (view.key(), *entity))
-            })
-            .collect::<HashMap<_, _>>();
+        let mut existing = ui_widget::retained::by_key(world, pane, RemoteClientCardView::key);
         let mut ordered = Vec::with_capacity(cards.len() + 1);
         for (show, kind) in [
             (loading, RemoteListPlaceholder::Loading),
@@ -394,26 +380,20 @@ pub(super) fn sync_remote_client_list(
             (show_empty, empty),
         ] {
             if show {
-                let entity = previous
-                    .iter()
-                    .copied()
-                    .find(|entity| world.get::<RemoteListPlaceholder>(*entity) == Some(&kind))
-                    .unwrap_or_else(|| match kind {
-                        RemoteListPlaceholder::Loading => world.spawn(client_loading_placeholder(&i18n)).id(),
-                        RemoteListPlaceholder::Error => world.spawn(client_load_error_placeholder(i18n.clone())).id(),
-                        state => world.spawn(empty_client_placeholder(state, &i18n)).id(),
-                    });
+                let placeholder = ui_widget::retained::rows::<RemoteListPlaceholder>(world, pane)
+                    .find_map(|(row, state)| (*state == kind).then_some(row));
+                let entity = placeholder.unwrap_or_else(|| match kind {
+                    RemoteListPlaceholder::Loading => world.spawn(client_loading_placeholder(&i18n)).id(),
+                    RemoteListPlaceholder::Error => world.spawn(client_load_error_placeholder(i18n.clone())).id(),
+                    state => world.spawn(empty_client_placeholder(state, &i18n)).id(),
+                });
                 ordered.push(entity);
             }
         }
         for view in cards {
             let view = view.with_activation_only(activation_only);
             let entity = if let Some(entity) = existing.remove(&view.key()) {
-                if world.get::<RemoteClientCardView>(entity) != Some(&view) {
-                    let focus_target =
-                        remote_client_tab_button(world, list_entity, active_index).unwrap_or(list_entity);
-                    changed |= remote_card::patch_remote_client_card(world, entity, view, &icons, &i18n, focus_target);
-                }
+                changed |= remote_card::patch_remote_client_card(world, entity, view, &icons, &i18n, focus_target);
                 entity
             } else {
                 world
@@ -422,20 +402,7 @@ pub(super) fn sync_remote_client_list(
             };
             ordered.push(entity);
         }
-        let retained = ordered.iter().copied().collect::<HashSet<_>>();
-        for entity in &previous {
-            if !retained.contains(entity) {
-                let focus_target = remote_client_tab_button(world, list_entity, active_index).unwrap_or(list_entity);
-                if ui_widget::focus::contains_focus(world, *entity) {
-                    ui_widget::focus::leave_subtree(world, *entity, focus_target);
-                }
-                world.despawn(*entity);
-            }
-        }
-        if previous != ordered {
-            world.entity_mut(pane).replace_children(&ordered);
-            changed = true;
-        }
+        changed |= ui_widget::retained::sync(world, pane, &ordered, focus_target);
         if shown != Some(pane) {
             ui_widget::focus::set_display(world, pane, Display::Flex, pane);
         }
@@ -466,15 +433,8 @@ fn remote_client_tab_pane(index: usize) -> impl Bundle {
 
 fn remote_client_tab_button(world: &World, list: Entity, index: usize) -> Option<Entity> {
     let panel = world.get::<ChildOf>(list)?.parent();
-    let bar = world
-        .get::<Children>(panel)?
-        .iter()
-        .find(|entity| world.get::<TrustLevelTabBar>(*entity).is_some())?;
-    world.get::<Children>(bar)?.iter().find(|entity| {
-        world
-            .get::<ui_widget::TabButton>(*entity)
-            .is_some_and(|button| button.index == index)
-    })
+    let (bar, _) = ui_widget::retained::rows::<TrustLevelTabBar>(world, panel).next()?;
+    ui_widget::tab_button(world, bar, index)
 }
 
 fn remote_client_menu_trigger(world: &mut World, card: Entity) -> Option<Entity> {
@@ -623,7 +583,7 @@ pub(crate) struct TrustLevelTabBar;
 
 /// 缓存发现的客户端数据
 #[derive(Component)]
-pub(crate) struct CachedClientsData(Vec<DiscoveredClientInfo>);
+pub(crate) struct CachedClientsData(ClientSnapshot);
 
 #[derive(Component)]
 pub(super) struct CachedDiscoveryCandidates(Vec<DiscoveryCandidateInfo>);
@@ -694,16 +654,10 @@ pub(super) enum PermissionDialogSubmitMode {
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PermissionDialogTab {
-    Collaboration,
     Basics,
     Permissions,
+    Collaboration,
 }
-
-#[derive(Component)]
-pub(super) struct PermissionDialogActiveTab(pub PermissionDialogTab);
-
-#[derive(Component)]
-pub(super) struct PermissionDialogBodyContent;
 
 /// 打开只读权限查看弹窗（展示对方授予我们的权限）
 #[derive(Event)]
@@ -737,37 +691,6 @@ pub(super) struct OpenPairingQrDialog {
 /// 待处理请求区域容器
 #[derive(Component)]
 pub(super) struct PendingRequestArea;
-
-// ── 权限弹窗状态组件 ──
-
-/// 权限弹窗的选中设备角色
-#[derive(Component)]
-struct SelectedRole(DeviceRole);
-/// 权限弹窗的选中用户关系
-#[derive(Component)]
-struct SelectedRelation(UserRelation);
-/// 权限预览容器标记
-#[derive(Component)]
-struct PermissionPreviewContainer;
-/// 权限弹窗的 endpoint_id 标记
-#[derive(Component)]
-struct PermissionDialogTarget(String);
-
-/// Custom 模式下的自定义权限状态
-#[derive(Component)]
-struct CustomPermissions(Permissions);
-
-/// 权限 Toggle Switch 标记
-#[derive(Component)]
-struct PermToggleSwitch;
-
-/// Custom toggle 摘要文本标记
-#[derive(Component)]
-struct CustomToggleSummary;
-
-/// 可发现开关标记
-#[derive(Component)]
-struct DiscoverableSwitch;
 
 /// 信任级别 Tab 索引过滤：判断客户端是否属于给定 Tab
 pub(super) fn client_matches_tab(c: &DiscoveredClientInfo, index: usize) -> bool {
@@ -830,9 +753,7 @@ pub(crate) fn network_tab_content(
     candidates: Vec<DiscoveryCandidateInfo>,
     commercial_access: CommercialAccessView,
     list_state: DeviceListState,
-    policy: NetworkPolicy,
     backend_settings: BackendSettings,
-    authority_snapshot: uuid::Uuid,
     network_running: bool,
     icons: SvgIconsArc,
     i18n: crate::i18n::I18n,
@@ -840,12 +761,11 @@ pub(crate) fn network_tab_content(
     network_surface(
         local_identity,
         NetworkTabContentState::Ready,
-        normalize_clients(clients),
+        normalize_clients(clients.into()),
         candidates,
         commercial_access,
         list_state,
-        Some(NetworkPreferencesView::new(&policy, &backend_settings)),
-        authority_snapshot,
+        Some(NetworkPreferencesView::new(&backend_settings)),
         network_running,
         icons,
         i18n,
@@ -868,7 +788,7 @@ pub(super) fn mount_network_surface(world: &mut World, owner: Entity, icons: Svg
                 .spawn(network_surface(
                     None,
                     NetworkTabContentState::Loading,
-                    Vec::new(),
+                    ClientSnapshot::default(),
                     Vec::new(),
                     CommercialAccessView::LocalOnly,
                     DeviceListState {
@@ -876,7 +796,6 @@ pub(super) fn mount_network_surface(world: &mut World, owner: Entity, icons: Svg
                         pending: None,
                     },
                     None,
-                    uuid::Uuid::nil(),
                     running,
                     icons,
                     i18n,
@@ -893,12 +812,11 @@ struct NetworkPreferencesSlot;
 fn network_surface(
     local_identity: Option<LocalIdentityInfo>,
     content_state: NetworkTabContentState,
-    clients: Vec<DiscoveredClientInfo>,
+    clients: ClientSnapshot,
     candidates: Vec<DiscoveryCandidateInfo>,
     commercial_access: CommercialAccessView,
     list_state: DeviceListState,
     preferences: Option<NetworkPreferencesView>,
-    authority_snapshot: uuid::Uuid,
     network_running: bool,
     icons: SvgIconsArc,
     i18n: crate::i18n::I18n,
@@ -1012,7 +930,7 @@ fn network_surface(
                         if let Some(view) = preferences {
                             slot.with_child(network_local_section(
                                 i18n_section.t("settings-network-section-settings"),
-                                network_settings_card(view, authority_snapshot, icons, i18n_section),
+                                network_settings_card(view, icons, i18n_section),
                             ));
                         }
                     })),
@@ -1022,12 +940,32 @@ fn network_surface(
     )
 }
 
+/// Stop at independently refreshed sections. Inactive device tabs keep their
+/// cards mounted, so their rows must not add work to page-level updates.
+struct NetworkLayout(Vec<Entity>);
+
+impl NetworkLayout {
+    fn read(world: &mut World, owner: Entity) -> Self {
+        let mut layout = world.query_filtered::<&Children, (
+            Without<RemoteClientList>,
+            Without<PendingRequestArea>,
+            Without<TrustLevelTabBar>,
+            Without<NetworkPreferenceControls>,
+        )>();
+        Self(layout.query(world).iter_descendants::<Children>(owner).collect())
+    }
+
+    fn find<T: Component>(&self, world: &World) -> Option<Entity> {
+        self.0.iter().copied().find(|&entity| world.get::<T>(entity).is_some())
+    }
+}
+
 /// Apply the remote snapshot without replacing the local settings or the device tabs.
 pub(super) fn patch_network_clients(
     world: &mut World,
     owner: Entity,
-    clients: &[DiscoveredClientInfo],
-    candidates: &[DiscoveryCandidateInfo],
+    clients: ClientSnapshot,
+    candidates: Vec<DiscoveryCandidateInfo>,
     access: CommercialAccessView,
     result: Option<anyhow::Result<Vec<PendingRequestInfo>>>,
     content_state: NetworkTabContentState,
@@ -1035,24 +973,23 @@ pub(super) fn patch_network_clients(
     icons: &SvgIconsArc,
     i18n: &crate::i18n::I18n,
 ) -> bool {
-    let descendants = crate::ui::catalog_refresh::descendants(world, owner);
-    let find =
-        |predicate: fn(&World, Entity) -> bool| descendants.iter().copied().find(|&entity| predicate(world, entity));
-    let Some(region) = find(|world, entity| world.get::<RemoteClientsRegion>(entity).is_some()) else {
+    let layout = NetworkLayout::read(world, owner);
+    let Some(region) = layout.find::<RemoteClientsRegion>(world) else {
         return false;
     };
-    let Some(cache) = find(|world, entity| world.get::<CachedClientsData>(entity).is_some()) else {
+    let Some(cache) = layout.find::<CachedClientsData>(world) else {
         return false;
     };
-    let Some(list) = find(|world, entity| world.get::<RemoteClientList>(entity).is_some()) else {
+    let Some(list) = layout.find::<RemoteClientList>(world) else {
         return false;
     };
-    let Some(bar) = find(|world, entity| world.get::<TrustLevelTabBar>(entity).is_some()) else {
+    let Some(bar) = layout.find::<TrustLevelTabBar>(world) else {
         return false;
     };
-    let pending = find(|world, entity| world.get::<PendingRequestArea>(entity).is_some());
-    let clients = normalize_clients(clients.to_vec());
-    let counts = remote_client_tab_counts(&clients, candidates);
+    let pending = layout.find::<PendingRequestArea>(world);
+    let clients = normalize_clients(clients);
+    let counts =
+        (content_state == NetworkTabContentState::Ready).then(|| remote_client_tab_counts(&clients, &candidates));
     if let Some(mut state) = world.get_mut::<NetworkTabContentState>(region) {
         state.set_if_neq(content_state);
     }
@@ -1090,7 +1027,7 @@ pub(super) fn patch_network_clients(
         &mut world.commands(),
         list,
         &clients,
-        candidates,
+        &candidates,
         access,
         active_tab,
         &locks,
@@ -1101,29 +1038,11 @@ pub(super) fn patch_network_clients(
     );
     world.entity_mut(cache).insert((
         CachedClientsData(clients),
-        CachedDiscoveryCandidates(candidates.to_vec()),
+        CachedDiscoveryCandidates(candidates),
         CachedCommercialAccess(access),
     ));
     sync_local_activation(world, region);
-    for child in descendants {
-        let Some(button) = world.get::<ui_widget::TabButton>(child) else {
-            continue;
-        };
-        if button.index >= counts.len() || world.get::<ChildOf>(child).is_none_or(|parent| parent.parent() != bar) {
-            continue;
-        }
-        let label = if content_state == NetworkTabContentState::Ready {
-            network_tab_label(i18n, button.index, counts[button.index])
-        } else {
-            i18n.t(TAB_LABEL_KEYS[button.index])
-        };
-        let text = world
-            .get::<Children>(child)
-            .and_then(|children| children.iter().find(|entity| world.get::<Text>(*entity).is_some()));
-        if let Some(mut text) = text.and_then(|entity| world.get_mut::<Text>(entity)) {
-            text.set_if_neq(Text::new(label));
-        }
-    }
+    ui_widget::update_tab_labels(world, bar, &network_tab_labels(i18n, counts));
     true
 }
 
@@ -1131,23 +1050,19 @@ pub(super) fn patch_network_local(
     world: &mut World,
     owner: Entity,
     local: Option<&LocalIdentityInfo>,
-    policy: &NetworkPolicy,
     settings: Option<&BackendSettings>,
-    token: uuid::Uuid,
     icons: &SvgIconsArc,
     i18n: &crate::i18n::I18n,
 ) {
-    let descendants = crate::ui::catalog_refresh::descendants(world, owner);
-    let find =
-        |predicate: fn(&World, Entity) -> bool| descendants.iter().copied().find(|&entity| predicate(world, entity));
-    let Some(page) = find(|world, entity| world.get::<PairingLocalDeviceId>(entity).is_some()) else {
+    let layout = NetworkLayout::read(world, owner);
+    let Some(page) = layout.find::<PairingLocalDeviceId>(world) else {
         return;
     };
     let running = network_running_from_world(world);
-    let local_card = find(|world, entity| world.get::<NetworkLocalDeviceCard>(entity).is_some());
-    let local_name = find(|world, entity| world.get::<LocalClientDisplayName>(entity).is_some());
-    let card = find(|world, entity| world.get::<NetworkPreferencesView>(entity).is_some());
-    let slot = find(|world, entity| world.get::<NetworkPreferencesSlot>(entity).is_some());
+    let local_card = layout.find::<NetworkLocalDeviceCard>(world);
+    let local_name = layout.find::<LocalClientDisplayName>(world);
+    let card = layout.find::<NetworkPreferenceControls>(world);
+    let slot = layout.find::<NetworkPreferencesSlot>(world);
     if let Some(local) = local {
         if world.get::<PairingLocalDeviceId>(page).and_then(|id| id.0.as_deref()) != Some(&local.public_key) {
             if let Some(card) = local_card {
@@ -1172,9 +1087,9 @@ pub(super) fn patch_network_local(
             text.set_if_neq(Text::new(local.display_name.clone()));
         }
     }
-    let preferences = settings.map(|settings| NetworkPreferencesView::new(policy, settings));
+    let preferences = settings.map(NetworkPreferencesView::new);
     match (card, preferences) {
-        (Some(card), Some(view)) => refresh_network_preferences(world, card, view, token),
+        (Some(card), Some(view)) => refresh_network_preferences(world, card, view),
         (Some(_), None) => {}
         (None, view) => {
             let Some(slot) = slot else {
@@ -1186,13 +1101,13 @@ pub(super) fn patch_network_local(
                     .despawn_children()
                     .with_child(network_local_section(
                         i18n.t("settings-network-section-settings"),
-                        network_settings_card(view, token, icons.clone(), i18n.clone()),
+                        network_settings_card(view, icons.clone(), i18n.clone()),
                     ));
             } else if world.get::<Children>(slot).is_none_or(Children::is_empty) {
                 world.entity_mut(slot).with_child(network_local_section(
                     i18n.t("settings-network-section-settings"),
                     crate::ui::widget::setting_row::settings_row(
-                        i18n.t("settings-network-preferences-load-failed"),
+                        i18n.t("settings-preferences-load-failed"),
                         "",
                         (
                             ds::labelled_button(
@@ -1230,7 +1145,7 @@ fn network_page_column() -> Node {
 fn remote_clients_region(
     onboarding: bool,
     content_state: NetworkTabContentState,
-    clients: Vec<DiscoveredClientInfo>,
+    clients: ClientSnapshot,
     candidates: Vec<DiscoveryCandidateInfo>,
     commercial_access: CommercialAccessView,
     list_state: DeviceListState,
@@ -1282,13 +1197,8 @@ fn remote_clients_region(
             if !onboarding {
                 s.spawn(local_activation_entry(&i18n, true, false));
             }
-            let tab_labels = std::array::from_fn::<_, 5, _>(|index| {
-                tab_counts.map_or_else(
-                    || i18n.t(TAB_LABEL_KEYS[index]),
-                    |counts| network_tab_label(&i18n, index, counts[index]),
-                )
-            });
-            let label_refs = tab_labels.iter().map(String::as_str).collect::<Vec<_>>();
+            let tab_labels = network_tab_labels(&i18n, tab_counts);
+            let label_refs = tab_labels.each_ref().map(String::as_str);
             let (cards, mode) = remote_list_cards(
                 &clients,
                 &candidates,
@@ -1359,7 +1269,7 @@ fn remote_clients_region(
 }
 
 pub(crate) fn onboarding_remote_clients_region(
-    clients: Vec<DiscoveredClientInfo>,
+    clients: ClientSnapshot,
     candidates: Vec<DiscoveryCandidateInfo>,
     commercial_access: CommercialAccessView,
     list_state: DeviceListState,
@@ -1394,7 +1304,7 @@ pub(crate) fn onboarding_remote_clients_error_region(
     remote_clients_region(
         true,
         NetworkTabContentState::Error,
-        Vec::new(),
+        ClientSnapshot::default(),
         candidates,
         commercial_access,
         list_state,
@@ -1573,17 +1483,13 @@ fn local_client_card(
                 },
                 Children::spawn(SpawnWith(move |actions: &mut ChildSpawner| {
                     actions.spawn((
-                        ds::icon_button_root(i18n.t("rename-dialog-local-title"), ButtonKind::Ghost),
-                        Node::default(),
-                        children![ds::button_icon(icons.pencil())],
+                        ds::icon_button_bundle(i18n.t("rename-dialog-local-title"), icons.pencil(), ButtonKind::Ghost),
                         observe(|_: On<TapActivate>, mut commands: Commands| {
                             commands.trigger(OpenRenameDialog);
                         }),
                     ));
                     let mut qr = actions.spawn((
-                        ds::icon_button_root(qr_label.clone(), ButtonKind::Ghost),
-                        Node::default(),
-                        children![ds::button_icon(icons.qr_code())],
+                        ds::icon_button_bundle(qr_label.clone(), icons.qr_code(), ButtonKind::Ghost),
                         ui_widget::Tooltip::new(qr_label),
                         observe(move |_: On<Activate>, mut commands: Commands| {
                             if let Some(local_id) = &local_id {
@@ -1619,14 +1525,21 @@ fn local_activation_entry(i18n: &crate::i18n::I18n, secondary: bool, visible: bo
             align_items: AlignItems::Center,
             justify_content: JustifyContent::SpaceBetween,
             flex_wrap: FlexWrap::Wrap,
-            row_gap: px(6),
-            column_gap: px(8),
+            padding: UiRect::axes(px(12), px(10)),
+            row_gap: px(8),
+            column_gap: px(12),
             min_width: Val::ZERO,
             ..default()
         },
         children![
             (
                 Text::new(i18n.t("settings-network-activation-note")),
+                Node {
+                    flex_grow: 1.0,
+                    flex_basis: px(132),
+                    min_width: Val::ZERO,
+                    ..default()
+                },
                 ui_widget::ui_text_font(13.0),
                 ThemeTextColor(tokens::TEXT_MUTED),
             ),
@@ -1671,7 +1584,7 @@ fn sync_local_activation(world: &mut World, region: Entity) {
         })
         .collect::<Vec<_>>();
     for (child, show) in entries {
-        ui_widget::focus::set_display(world, child, if show { Display::Flex } else { Display::None }, region);
+        ui_widget::focus::set_flex(world, child, show, region);
     }
 }
 
@@ -1854,14 +1767,7 @@ impl RemoteClientQueries<'_, '_> {
         );
     }
 
-    fn refresh_membership(
-        &self,
-        commands: &mut Commands,
-        icons: &SvgIconsArc,
-        i18n: &crate::i18n::I18n,
-        buttons: &Query<(&ui_widget::TabButton, &Children, &ChildOf)>,
-        text: &mut Query<&mut Text>,
-    ) {
+    fn refresh_membership(&self, commands: &mut Commands, icons: &SvgIconsArc, i18n: &crate::i18n::I18n) {
         let (Ok(clients), Ok(candidates)) = (self.clients.single(), self.candidates.single()) else {
             return;
         };
@@ -1870,8 +1776,13 @@ impl RemoteClientQueries<'_, '_> {
             .state
             .single()
             .is_ok_and(|state| *state == NetworkTabContentState::Ready)
+            && let Ok((bar, _)) = self.tabs.single()
         {
-            update_tab_counts(&clients.0, &candidates.0, &self.tabs, buttons, text, i18n);
+            let counts = remote_client_tab_counts(&clients.0, &candidates.0);
+            let labels = network_tab_labels(i18n, Some(counts));
+            commands.queue(move |world: &mut World| {
+                ui_widget::update_tab_labels(world, bar, &labels);
+            });
         }
     }
 }
@@ -1879,17 +1790,19 @@ impl RemoteClientQueries<'_, '_> {
 pub(crate) fn on_discovery_candidates_changed_settings(
     event: On<DiscoveryCandidatesChanged>,
     mut commands: Commands,
+    mut loading: Query<&mut LoadingCandidates>,
     mut devices: RemoteClientQueries,
-    tab_buttons: Query<(&ui_widget::TabButton, &Children, &ChildOf)>,
-    mut text_query: Query<&mut Text>,
     icons: Res<ResSvgIcons>,
     i18n: Res<crate::i18n::I18n>,
 ) {
+    for mut read in &mut loading {
+        read.0.push(event.0.clone());
+    }
     let Ok(mut candidates) = devices.candidates.single_mut() else {
         return;
     };
     apply_discovery_candidate_change(&mut candidates.0, event.0.clone());
-    devices.refresh_membership(&mut commands, &icons.icons, &i18n, &tab_buttons, &mut text_query);
+    devices.refresh_membership(&mut commands, &icons.icons, &i18n);
 }
 
 pub(crate) fn on_commercial_authorization_changed_settings_network(
@@ -1915,8 +1828,6 @@ pub(crate) fn on_network_relationships_refreshed_settings(
     ev: On<NetworkRelationshipsRefreshed>,
     mut commands: Commands,
     mut devices: RemoteClientQueries,
-    tab_buttons: Query<(&ui_widget::TabButton, &Children, &ChildOf)>,
-    mut text_query: Query<&mut Text>,
     icons: Res<ResSvgIcons>,
     i18n: Res<crate::i18n::I18n>,
     mut refreshes: Query<&mut super::NetworkTabRefreshState, With<super::SettingsTabContent>>,
@@ -1940,7 +1851,7 @@ pub(crate) fn on_network_relationships_refreshed_settings(
         commands.trigger(ReloadNetworkTab { preserve_ready: true });
         return;
     }
-    apply_complete_client_snapshot(&mut state, &mut data.0, ev.clients.to_vec());
+    apply_complete_client_snapshot(&mut state, &mut data.0, ev.clients.clone());
     if devices.list.single().is_err() {
         commands.trigger(ReloadNetworkTab { preserve_ready: true });
         return;
@@ -1948,7 +1859,7 @@ pub(crate) fn on_network_relationships_refreshed_settings(
     if devices.candidates.single().is_err() || devices.access.single().is_err() {
         return;
     }
-    devices.refresh_membership(&mut commands, &icons.icons, &i18n, &tab_buttons, &mut text_query);
+    devices.refresh_membership(&mut commands, &icons.icons, &i18n);
 
     for mut refresh in &mut refreshes {
         refresh.confirmed_clients = None;
@@ -1971,36 +1882,18 @@ const TAB_LABEL_KEYS: [&str; 5] = [
     "settings-network-tab-blocked",
 ];
 
-/// 更新信任级别 Tab 栏的各标签计数
-fn update_tab_counts(
-    clients: &[DiscoveredClientInfo],
-    candidates: &[DiscoveryCandidateInfo],
-    tab_bar_query: &Query<(Entity, &ui_widget::TabBar), With<TrustLevelTabBar>>,
-    tab_buttons: &Query<(&ui_widget::TabButton, &Children, &ChildOf)>,
-    text_query: &mut Query<&mut Text>,
-    i18n: &crate::i18n::I18n,
-) {
-    let Ok((bar_entity, _)) = tab_bar_query.single() else {
-        return;
-    };
-
-    // 计算各 Tab 计数
-    let counts = remote_client_tab_counts(clients, candidates);
-
-    // 遍历 TabBar 的子 TabButton，更新其 Text 子节点
-    for (btn, btn_children, child_of) in tab_buttons.iter() {
-        if child_of.parent() != bar_entity || btn.index >= 5 {
-            continue;
+fn network_tab_labels(i18n: &crate::i18n::I18n, counts: Option<[usize; 5]>) -> [String; 5] {
+    let counts = counts.unwrap_or_default();
+    std::array::from_fn(|index| {
+        let label = i18n.t(TAB_LABEL_KEYS[index]);
+        if counts[index] == 0 {
+            return label;
         }
-        for child in btn_children.iter() {
-            if let Ok(mut text) = text_query.get_mut(child) {
-                let new_label = network_tab_label(i18n, btn.index, counts[btn.index]);
-                if **text != new_label {
-                    **text = new_label;
-                }
-            }
-        }
-    }
+        let mut args = FluentArgs::new();
+        args.set("label", label);
+        args.set("count", counts[index]);
+        i18n.t_args("settings-network-tab-count", &args)
+    })
 }
 
 pub(super) fn network_role_label(i18n: &crate::i18n::I18n, role: DeviceRole) -> String {
@@ -2029,16 +1922,6 @@ pub(super) fn network_device_type_label(
         lianyin_share::structs::identity::DeviceType::Mobile => i18n.t("settings-network-device-mobile"),
         lianyin_share::structs::identity::DeviceType::HeadlessService => i18n.t("settings-network-device-service"),
     }
-}
-
-pub(super) fn network_tab_label(i18n: &crate::i18n::I18n, index: usize, count: usize) -> String {
-    if count == 0 {
-        return i18n.t(TAB_LABEL_KEYS[index]);
-    }
-    let mut args = FluentArgs::new();
-    args.set("label", i18n.t(TAB_LABEL_KEYS[index]));
-    args.set("count", count);
-    i18n.t_args("settings-network-tab-count", &args)
 }
 
 pub(super) fn network_elapsed_label(i18n: &crate::i18n::I18n, elapsed_secs: u64) -> String {
@@ -2102,7 +1985,7 @@ pub(crate) fn on_peer_identity_changed_settings(
     if client.display_name == ev.display_name && client.device_type == ev.device_type {
         return;
     }
-    let client = &mut data.0[index];
+    let client = &mut ClientSnapshot::make_mut(&mut data.0)[index];
     client.display_name.clone_from(&ev.display_name);
     client.device_type.clone_from(&ev.device_type);
     devices.refresh(&mut commands, &icons.icons, &i18n, devices.running());
@@ -2277,9 +2160,7 @@ mod tests {
                         active_tab: 0,
                         pending: Some(vec![]),
                     },
-                    NetworkPolicy::default(),
                     BackendSettings::default(),
-                    uuid::Uuid::nil(),
                     true,
                     icons,
                     i18n,
@@ -2411,16 +2292,16 @@ mod tests {
 
     #[test]
     fn network_snapshot_replacement_removes_missing_endpoint() {
-        let mut cached = vec![
+        let mut cached = ClientSnapshot::from([
             discovered_client("peer-a", vec![PeerRelationViewKind::InboundAccessible]),
             discovered_client("peer-b", vec![PeerRelationViewKind::Unknown]),
-        ];
+        ]);
 
         let mut state = NetworkTabContentState::Ready;
         apply_complete_client_snapshot(
             &mut state,
             &mut cached,
-            vec![discovered_client("peer-b", vec![PeerRelationViewKind::Blocked])],
+            [discovered_client("peer-b", vec![PeerRelationViewKind::Blocked])].into(),
         );
 
         assert_eq!(cached.len(), 1);
@@ -2468,7 +2349,6 @@ mod tests {
             .query_filtered::<Entity, With<RemoteClientsRegion>>()
             .single(world)
             .unwrap();
-        let policy = NetworkPolicy::default();
         let mut settings = BackendSettings {
             listen_port: 23456,
             listen_port_auto: false,
@@ -2476,16 +2356,7 @@ mod tests {
         };
 
         let apply = |world: &mut World, settings: &BackendSettings| {
-            patch_network_local(
-                world,
-                owner,
-                None,
-                &policy,
-                Some(settings),
-                uuid::Uuid::new_v4(),
-                &icons,
-                &i18n,
-            );
+            patch_network_local(world, owner, None, Some(settings), &icons, &i18n);
             world.flush();
         };
         apply(world, &settings);
@@ -2510,8 +2381,8 @@ mod tests {
         assert!(patch_network_clients(
             world,
             owner,
-            &[],
-            &[],
+            ClientSnapshot::default(),
+            Vec::new(),
             CommercialAccessView::LocalOnly,
             Some(Ok(Vec::new())),
             NetworkTabContentState::Ready,
@@ -2681,14 +2552,14 @@ mod tests {
         b.display_name = "Alpha".into();
         let mut c = discovered_client("peer-c", vec![PeerRelationViewKind::BoundDevice]);
         c.display_name = "Beta".into();
-        let mut cache = Vec::new();
+        let mut cache = ClientSnapshot::default();
         let mut state = NetworkTabContentState::Loading;
         let first = vec![c.clone(), b.clone(), a.clone()];
         let mut updated = c.clone();
         updated.is_reachable = false;
         updated.last_seen_ts = 999;
         for snapshot in [first, vec![b, a, c, updated]] {
-            apply_complete_client_snapshot(&mut state, &mut cache, snapshot);
+            apply_complete_client_snapshot(&mut state, &mut cache, snapshot.into());
             let visible = clients_for_tab(&cache, 0);
             assert_eq!(
                 visible.iter().map(|c| c.endpoint_id.as_str()).collect::<Vec<_>>(),
@@ -2740,10 +2611,7 @@ mod tests {
             discovery_candidate("peer-b"),
         ];
 
-        assert_eq!(
-            candidate_only(&candidates, &clients),
-            vec![discovery_candidate("peer-b")]
-        );
+        assert_eq!(candidate_only(&candidates, &clients), [&candidates[1]]);
         assert_eq!(remote_client_tab_counts(&clients, &candidates)[STRANGER_DEVICE_TAB], 2);
     }
 
@@ -2793,12 +2661,12 @@ mod tests {
     fn remote_client_candidate_returns_when_peer_leaves_snapshot() {
         let endpoint_id = "candidate-unblocked";
         let candidates = vec![discovery_candidate(endpoint_id)];
-        let mut clients = vec![discovered_client(endpoint_id, vec![PeerRelationViewKind::Blocked])];
+        let mut clients = ClientSnapshot::from([discovered_client(endpoint_id, vec![PeerRelationViewKind::Blocked])]);
         let mut offline_unknown = discovered_client(endpoint_id, vec![PeerRelationViewKind::Unknown]);
         offline_unknown.is_reachable = false;
 
         let mut state = NetworkTabContentState::Ready;
-        apply_complete_client_snapshot(&mut state, &mut clients, vec![offline_unknown]);
+        apply_complete_client_snapshot(&mut state, &mut clients, [offline_unknown].into());
 
         assert_eq!(
             clients.len(),
@@ -2806,22 +2674,23 @@ mod tests {
             "connection projection retains the peer until confirmed expiry"
         );
         assert!(candidate_only(&candidates, &clients).is_empty());
-        apply_complete_client_snapshot(&mut state, &mut clients, Vec::new());
+        apply_complete_client_snapshot(&mut state, &mut clients, ClientSnapshot::default());
         assert!(clients.is_empty());
-        assert_eq!(candidate_only(&candidates, &clients), candidates);
+        assert_eq!(candidate_only(&candidates, &clients), [&candidates[0]]);
     }
 
     #[test]
     fn remote_client_candidate_complete_snapshot_recovers_error() {
         let mut state = NetworkTabContentState::Error;
-        let mut clients = Vec::new();
+        let mut clients = ClientSnapshot::default();
         apply_complete_client_snapshot(
             &mut state,
             &mut clients,
-            vec![
+            [
                 discovered_client("peer-a", vec![PeerRelationViewKind::BoundDevice]),
                 discovered_client("peer-a", vec![PeerRelationViewKind::Unknown]),
-            ],
+            ]
+            .into(),
         );
 
         assert_eq!(state, NetworkTabContentState::Ready);
@@ -2835,27 +2704,35 @@ mod tests {
     }
 
     #[test]
-    fn remote_client_candidate_delta_is_bounded_and_normalizes_duplicate_endpoints() {
+    fn remote_client_candidate_changes_survive_a_late_snapshot_before_and_after_mount() {
+        let (mut app, icons, i18n, _) = client_list_app();
+        app.insert_resource(ResSvgIcons { icons })
+            .insert_resource(i18n)
+            .add_observer(on_discovery_candidates_changed_settings);
+        let world = app.world_mut();
+        let owner = world.spawn(LoadingCandidates::default()).id();
         let mut candidates = vec![discovery_candidate("peer-a"), discovery_candidate("peer-a")];
-
-        apply_discovery_candidate_change(
-            &mut candidates,
-            DiscoveryCandidatesChangedMsg {
-                upserted: Some(discovery_candidate("peer-b")),
-                removed_endpoint_ids: vec!["peer-a".into()],
-            },
+        world.trigger(DiscoveryCandidatesChanged(DiscoveryCandidatesChangedMsg {
+            upserted: Some(discovery_candidate("peer-b")),
+            removed_endpoint_ids: vec!["peer-a".into()],
+        }));
+        let mounted = world.spawn(CachedDiscoveryCandidates(vec![])).id();
+        let change = DiscoveryCandidatesChangedMsg {
+            upserted: Some(discovery_candidate("peer-c")),
+            removed_endpoint_ids: vec![],
+        };
+        world.trigger(DiscoveryCandidatesChanged(change.clone()));
+        world.trigger(DiscoveryCandidatesChanged(change));
+        LoadingCandidates::finish(world, owner, &mut candidates);
+        assert_eq!(
+            candidates,
+            vec![discovery_candidate("peer-b"), discovery_candidate("peer-c")]
         );
-
-        assert_eq!(candidates, vec![discovery_candidate("peer-b")]);
-
-        apply_discovery_candidate_change(
-            &mut candidates,
-            DiscoveryCandidatesChangedMsg {
-                upserted: Some(discovery_candidate("peer-b")),
-                removed_endpoint_ids: Vec::new(),
-            },
+        assert_eq!(
+            world.get::<CachedDiscoveryCandidates>(mounted).unwrap().0,
+            vec![discovery_candidate("peer-c")]
         );
-        assert_eq!(candidates, vec![discovery_candidate("peer-b")]);
+        assert!(world.get::<LoadingCandidates>(owner).is_none());
     }
 
     #[test]

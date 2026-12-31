@@ -1,6 +1,7 @@
 use super::*;
 use crate::music_player::types::{
-    LoadSource, OutputRouteFailureNotification, RendererOutputScope, ZoneDeliveryEpoch, ZoneLifetimeId,
+    LoadSource, OutputRouteFailureNotification, PreciseDeviceDelayUs, RendererOutputScope, ZoneDeliveryEpoch,
+    ZoneLifetimeId,
 };
 use crate::music_player::zone_audio_hub::{PreciseRetirementLiveness, PreciseTeardownTransaction};
 use std::collections::HashSet;
@@ -124,27 +125,6 @@ pub enum PauseReason {
     SourceFailure,
 }
 
-/// 远端设备恢复状态机
-///
-/// 追踪 Zone 内远端设备从离线到恢复的生命周期。
-/// 状态转移：Online → Offline → Recovering → Online（或 Failed）
-///
-/// `generation` 在每次进入 Recovering 时递增，用于后续 P1-2 fence 校验。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum RemoteDeviceRecoveryState {
-    /// 设备在线且同步正常
-    #[cfg(test)]
-    Online,
-    /// 设备离线（收到 DevicesUpdated removed）
-    Offline { generation: u64 },
-    /// 设备正在恢复中（收到 DevicesUpdated added 且属于本 Zone）
-    #[cfg(test)]
-    Recovering { generation: u64 },
-    /// 恢复失败（达到最大重试次数或不可恢复错误）
-    #[cfg(test)]
-    Failed { generation: u64, reason: String },
-}
-
 /// Zone 状态
 ///
 /// 维护播放区域的所有运行时状态。
@@ -160,6 +140,8 @@ pub(super) struct ConsumedOutputRouteFailure {
 /// record continues to own the old execution's commands and release evidence.
 #[derive(Clone, Debug)]
 pub(super) struct PreciseOutputBinding {
+    /// Delay selected for this attempt. Remote reservation may still be pending.
+    pub(super) device_delay: Option<PreciseDeviceDelayUs>,
     pub(super) device_format: Option<lianyin_share::structs::request::OutputDeviceFormat>,
     pub(super) observation: Option<Arc<crate::music_player::quality::LiveFact>>,
     pub(super) facts: Option<Arc<crate::music_player::types::PreciseOutputFacts>>,
@@ -230,9 +212,8 @@ pub struct ZoneState {
     /// Highest exact fatal notification consumed by this Zone. Retained after
     /// recovery solely as an idempotence/late-generation fence.
     pub(super) consumed_output_route_failures: Vec<ConsumedOutputRouteFailure>,
-    /// Only the current explicit Play may consume its asynchronous output-policy replies.
-    pub(super) pending_output_route_play: Option<super::output_route::PendingOutputRoutePlay>,
-    pub(super) pending_output_route_add: HashMap<DeviceId, Uuid>,
+    /// Headphone observations and pending recovery for the Zone or an individual output.
+    pub(super) output_routes: super::output_route::OutputRoutes,
     /// Bounded end-to-end delivery idempotence only; never currentness.
     pub(super) consumed_output_route_delivery_epochs: std::collections::VecDeque<ObservedOutputRouteDelivery>,
     /// 当前 MusicList
@@ -267,6 +248,7 @@ pub struct ZoneState {
     /// Zone 音量 (0.0 - 1.0)
     pub(super) volume: f32,
     pub(super) output_levels: HashMap<DeviceId, u8>,
+    pub(super) output_channels: lianyin_share::structs::player_state::ZoneOutputChannels,
     /// Zone 所有的进度推送任务；运行状态以实际任务为准。
     pub(super) playback_loop: PlaybackLoopTask,
     /// 是否正在切换曲目（防止重复触发 Next）
@@ -324,9 +306,4 @@ pub struct ZoneState {
     pub(super) producer_push_gate: Arc<AtomicBool>,
     /// Phase B: producer task handle（abort on stop/rebuild）
     pub(super) producer_handle: Option<tokio::task::JoinHandle<()>>,
-    /// 远端设备恢复状态（P1-1 per-device 恢复状态机）
-    pub(super) device_recovery_state: HashMap<DeviceId, RemoteDeviceRecoveryState>,
-    /// P2: Flapping 去抖 — 等待离线确认的远端设备（收到 removed 后暂不标 Offline，
-    /// 若在窗口内收到 added 则取消）
-    pub(super) pending_offline_devices: HashSet<DeviceId>,
 }

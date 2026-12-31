@@ -29,13 +29,17 @@ zone-sync-max-deviation = Max deviation { $ms } ms
 zone-sync-frozen = Sync frozen
 zone-output-teardown-unproven = Output shutdown could not be confirmed. Retry or restart the app.
 zone-sync-stabilizing = Stabilizing
-zone-sync-partial = Some devices are not participating in sync
 zone-sync-holder-changed = Default route holder changed
 device-occupied-other = Claimed by another playback endpoint
 device-capability-mismatch = Capability mismatch
 zone-sync-permission-revoked = Permission revoked
 zone-sync-lease-expired = Lease expired
 zone-sync-device-disabled = Device disabled
+zone-output-headphones-disconnected = Headphones disconnected
+zone-output-resume-hint = Headphones disconnected. Resume this output in zone details.
+zone-output-resume = Resume output
+zone-output-resume-failed = Could not resume playback on this device
+zone-output-recovering = Recovering automatically
 zone-sync-unavailable = Device unavailable
 
 table-title = Title
@@ -56,21 +60,23 @@ player-like-failed = Failed to update like state. Please try again
 player-show-lyrics = Show lyrics
 player-hide-lyrics = Hide lyrics
 
+queue-opened-files = Opened Files
+opened-files-unavailable = No playable items. Check the format, paths and read permissions.
+opened-files-skipped = Items skipped · { $count }
+opened-files-target = Opening files in “{ $zone }”
+opened-playlist-hls = A local HLS manifest can't be opened as a play queue.
 playback-source-timeout = Reading the audio source timed out.
-playback-source-reason =
-    { $reason ->
-        [access] Access to the requested source was denied.
-        [unavailable] The requested source resource is unavailable.
-        [service] The source service failed.
-        [timeout] { playback-source-timeout }
-        [connection] Reading the source was interrupted by a connection failure.
-        [decode] The source could not be decoded.
-        [webpage] This link opens a webpage. Use the stream URL provided by the station.
-       *[unknown] Playback could not continue from this source.
-    }
-playback-source-common-failed = { playback-source-reason }
-playback-source-common-retry = { playback-source-reason } Press Play to retry.
-playback-source-target-failed = Device { $target }: { playback-source-reason }
+playback-source-file-denied = Cannot read the audio file. Check file access permissions.
+playback-source-unsupported = Unsupported audio format or specification.
+playback-source-decode = Audio decoding failed. Check that the file is complete.
+playback-source-decode-stream = The audio stream could not be decoded.
+playback-source-read = Could not read this audio source.
+playback-source-not-seekable = This source does not support seeking.
+playback-source-unsupported-input = This source is not supported.
+playback-source-webpage = This address returned a web page. Use the station’s stream URL.
+playback-source-common-failed = { $reason }
+playback-source-common-retry = { $reason } Press Play to retry.
+playback-source-target-failed = { $target } · { $reason }
 
 zone-clients-request-join = Join zone
 zone-clients-details = Details
@@ -140,7 +146,6 @@ zone-clients-manage-permissions = Manage permissions
 zone-clients-members = Clients
 
 zone-clients-last-known = Output information unavailable
-zone-clients-no-outputs = No outputs added
 zone-clients-provided-output = Provides audio output
 zone-clients-view-permissions = View permissions
 zone-clients-permission-allowed = Allowed
@@ -258,7 +263,46 @@ zone-invite-again = Invite again
 zone-apply-again = Request again
 zone-resend-invite = Resend invitation
 
+zone-channels-title = Channel mapping
+zone-channels-roles = Speaker roles
+zone-channels-wires = Routing
+zone-channels-auto = Auto
+zone-channels-custom = Custom routing
+zone-channels-count = { $count } configured
+zone-channels-muted-count = { $count } muted
+zone-channels-restore = Restore Auto
+zone-channels-bus = Zone outputs
+zone-channels-devices = Device inputs
+zone-channels-input = { $name } input { $number }
+zone-channels-stereo = Stereo
+zone-channels-original = Source channels
+zone-channels-L = Left
+zone-channels-R = Right
+zone-channels-FL = Front left
+zone-channels-FR = Front right
+zone-channels-FC = Center
+zone-channels-LFE = LFE
+zone-channels-SL = Side left
+zone-channels-SR = Side right
+zone-channels-BL = Back left
+zone-channels-BR = Back right
+zone-channels-join = { ", " }
+zone-channels-muted-device = Channels muted
+zone-channels-silent = Silent
+zone-channels-unknown = Channel count unavailable
+zone-channels-missing = Unavailable
+zone-channels-hint = Select both ends to connect. Select again to disconnect.
+zone-channels-select-input = Select an input to connect or disconnect { $source }.
+zone-channels-select-source = Select multiple channels to mix them equally.
+zone-channels-save-sync = Save and resync
+zone-channels-saved = Channel mapping saved
+zone-channels-read-failed = Couldn’t load device inputs. Try again.
+zone-channels-save-failed = Couldn’t save channel mapping. Try again.
+
 audio-path-title = Audio path
+audio-path-host = Zone host
+audio-path-convert = Conversion
+audio-path-convert-send = Conversion and transport
 audio-path-source = Source
 audio-path-lossy = Lossy
 audio-path-transcode = Lossy transcode

@@ -1,8 +1,11 @@
 //! Continuous PCM conversion, shared by file decoders and streaming adapters.
 
+mod device;
+pub use device::DevicePcmAdapter;
+
 use anyhow::{Result, ensure};
 use audioadapter_buffers::direct::InterleavedSlice;
-use lianyin_audio_types::{Channel, ChannelLayout, SyncSampleFormat};
+use lianyin_audio_types::{Channel, ChannelLayout, ChannelSource, OutputChannelMap, SyncSampleFormat};
 use rubato::{Async, FixedAsync, Indexing, Resampler, SincInterpolationParameters};
 use symphonia_core::audio::Channels;
 
@@ -73,12 +76,17 @@ impl PcmConverter {
         Self::new(input, output, source.map(speaker_mask))
     }
 
-    pub fn for_device(
+    fn for_device(
         input: SyncSampleFormat,
         output: SyncSampleFormat,
         source: Option<ChannelLayout>,
         target: Option<ChannelLayout>,
+        mapping: Option<&OutputChannelMap>,
     ) -> Result<Self> {
+        if let Some(mapping) = mapping {
+            let matrix = output_matrix(input.channels, output.channels, source, mapping);
+            return Self::with_matrix(input, output, matrix);
+        }
         let matrix = match (source, target) {
             (Some(source), Some(target)) if source == target => None,
             (source, _) if (input.channels == 1 || output.channels <= 2) && input.channels != output.channels => {
@@ -145,11 +153,14 @@ impl PcmConverter {
         (u128::from(input_frames) * u128::from(self.output.rate_hz())).div_ceil(u128::from(self.input.rate_hz())) as u64
     }
 
-    pub fn next_output_frame_bound(&self, input_frames: usize) -> usize {
+    fn next_output_frame_bound(&self, input_frames: usize) -> usize {
         let remaining = self
             .expected_frames(self.input_frames.saturating_add(input_frames as u64))
             .saturating_sub(self.output_frames);
-        usize::try_from(remaining).unwrap_or(usize::MAX)
+        // The renderer reserves capacity before push can see a rewind.
+        // Cover both a contiguous interval and the first block after reset.
+        let fresh = self.expected_frames(input_frames as u64);
+        usize::try_from(remaining.max(fresh)).unwrap_or(usize::MAX)
     }
 
     /// The returned samples exclude filter warm-up and include the finite tail.
@@ -223,6 +234,58 @@ fn speaker_mask(layout: ChannelLayout) -> Channels {
             SideRight => Channels::SIDE_RIGHT,
         }
     })
+}
+
+/// Compile once per opened stream. Only physically present sources contribute
+/// to the divisor. A present source with a silent sample still counts.
+fn output_matrix(
+    input: u16,
+    output: u16,
+    layout: Option<ChannelLayout>,
+    mapping: &OutputChannelMap,
+) -> Option<Vec<Vec<f32>>> {
+    let layout = layout.filter(|known| u16::from(known.channel_count()) == input);
+    let stereo = channel_matrix(input.into(), 2, layout.map(speaker_mask));
+    let positioned = layout.filter(|known| *known != ChannelLayout::Mono);
+    let mut matrix = vec![vec![0.0; input.into()]; output.into()];
+    for (port, sources) in mapping {
+        let Some(row) = matrix.get_mut(usize::from(port.get() - 1)) else {
+            continue;
+        };
+        let mut present = 0;
+        for &source in sources {
+            match source {
+                ChannelSource::L | ChannelSource::R => {
+                    let side = usize::from(source == ChannelSource::R);
+                    for (value, gain) in row.iter_mut().zip(&stereo[side]) {
+                        *value += gain;
+                    }
+                }
+                _ => {
+                    let Some(index) = source
+                        .speaker()
+                        .and_then(|speaker| speaker.index_in_layout(positioned?))
+                    else {
+                        continue;
+                    };
+                    row[index] += 1.0;
+                }
+            }
+            present += 1;
+        }
+        if present > 1 {
+            for value in row {
+                *value /= present as f32;
+            }
+        }
+    }
+    let direct = input == output
+        && matrix.iter().enumerate().all(|(i, row)| {
+            row.iter()
+                .enumerate()
+                .all(|(j, gain)| *gain == if i == j { 1.0 } else { 0.0 })
+        });
+    (!direct).then_some(matrix)
 }
 
 fn speaker_matrix(source: ChannelLayout, target: ChannelLayout) -> Vec<Vec<f32>> {
@@ -309,6 +372,77 @@ fn channel_matrix(input: usize, output: usize, layout: Option<Channels>) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ChannelSource::*;
+
+    fn mapped(
+        layout: Option<ChannelLayout>,
+        frame: &[f32],
+        width: u16,
+        inputs: &[(u16, &[ChannelSource])],
+    ) -> Vec<f32> {
+        let channels: OutputChannelMap = inputs
+            .iter()
+            .map(|(port, sources)| {
+                (
+                    std::num::NonZeroU16::new(*port).unwrap(),
+                    sources.iter().copied().collect(),
+                )
+            })
+            .collect();
+        let input = SyncSampleFormat::new(48_000, 32, frame.len() as u16);
+        let output = SyncSampleFormat::new(48_000, 32, width);
+        let mut converter = PcmConverter::for_device(input, output, layout, None, Some(&channels)).unwrap();
+        converter.process(frame, true).unwrap()
+    }
+
+    #[test]
+    fn channel_mapping_preserves_ports_and_averages_unique_sources() {
+        let stereo = Some(ChannelLayout::Stereo);
+        let frame = [0.8, 0.0];
+        assert_eq!(mapped(stereo, &frame, 2, &[(1, &[R]), (2, &[L])]), [0.0, 0.8]);
+        assert_eq!(mapped(stereo, &frame, 2, &[(1, &[L]), (2, &[L])]), [0.8, 0.8]);
+        assert_eq!(mapped(stereo, &frame, 1, &[(1, &[L, L, R, Fc])]), [0.4]);
+        assert_eq!(mapped(stereo, &frame, 2, &[]), [0.0, 0.0]);
+        let patch: &[(u16, &[ChannelSource])] = &[(1, &[L]), (6, &[L])];
+        assert_eq!(mapped(stereo, &frame, 2, patch), [0.8, 0.0]);
+        assert_eq!(mapped(stereo, &frame, 8, patch), [0.8, 0., 0., 0., 0., 0.8, 0., 0.]);
+    }
+
+    #[test]
+    fn channel_mapping_distinguishes_exact_speakers_from_the_stereo_mix() {
+        let ports: &[(u16, &[ChannelSource])] = &[(1, &[Bl]), (2, &[Sl]), (3, &[Bl, Sl]), (4, &[Fc]), (5, &[Lfe])];
+        let five = [0., 0., 0.5, 0.25, 0.75, 0.];
+        assert_eq!(
+            mapped(Some(ChannelLayout::Surround51), &five, 5, ports),
+            [0.75, 0., 0.75, 0.5, 0.25]
+        );
+        assert_eq!(
+            mapped(Some(ChannelLayout::Surround51Side), &five, 5, ports),
+            [0., 0.75, 0.75, 0.5, 0.25]
+        );
+        let seven = [0., 0., 0.5, 0.25, 0.75, 0., 0.25, 0.];
+        assert_eq!(
+            mapped(Some(ChannelLayout::Surround71), &seven, 5, ports),
+            [0.75, 0.25, 0.5, 0.5, 0.25]
+        );
+        assert_eq!(mapped(None, &seven, 5, ports), [0.; 5]);
+        assert_eq!(
+            mapped(
+                Some(ChannelLayout::Mono),
+                &[0.5],
+                3,
+                &[(1, &[L]), (2, &[R]), (3, &[Fc])]
+            ),
+            [0.5, 0.5, 0.]
+        );
+        let fold = mapped(
+            Some(ChannelLayout::Surround71),
+            &seven,
+            3,
+            &[(1, &[L]), (2, &[R]), (3, &[Fl])],
+        );
+        assert!(fold[0] > fold[1] && fold[1] > 0.0 && fold[2] == 0.);
+    }
 
     #[test]
     fn device_resampling_preserves_passband_and_rejects_aliases() {
@@ -316,7 +450,7 @@ mod tests {
             use std::f64::consts::TAU;
             let input = SyncSampleFormat::new(96_000, 32, 1);
             let output = SyncSampleFormat::new(48_000, 32, 1);
-            let mut converter = PcmConverter::for_device(input, output, None, None).unwrap();
+            let mut converter = PcmConverter::for_device(input, output, None, None, None).unwrap();
             let tone: Vec<_> = (0..12_000)
                 .map(|frame| (0.5 * (f64::from(frame) * input_hz * TAU / 96_000.0).sin()) as f32)
                 .collect();

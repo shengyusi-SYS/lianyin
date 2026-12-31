@@ -37,7 +37,7 @@ pub struct Frame {
     pub screen: Vec4,
     // glow, reserved, reserved, wave strength
     pub look: Vec4,
-    // playback activity, image crossfade, text reveal, unused
+    // reserved, image crossfade, text reveal, unused
     pub motion: Vec4,
 }
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]

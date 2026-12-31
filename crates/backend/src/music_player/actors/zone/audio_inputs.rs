@@ -102,6 +102,8 @@ pub(super) struct AudioInputs {
     pub(super) queue_input: Option<Uuid>,
     pub(super) live_program: Option<tokio::sync::watch::Receiver<Option<LiveProgram>>>,
     pub(super) queue_position_ms: u64,
+    /// Last wait state sent by the progress loop, never a playback intent.
+    pub(super) reported_file_wait: bool,
     pub(super) retained_queue_position: Option<crate::music_player::types::PlaybackPosition>,
 
     // Independent initial reads. Only the output handoff is serialized.
@@ -452,18 +454,26 @@ impl AudioInputs {
         }
     }
 
-    pub(super) fn position_ms(&self, boundary: i64) -> Option<u64> {
+    pub(super) fn cursor_at(&self, boundary: i64) -> Option<(u64, bool)> {
+        self.primary_cursor(|id, base| {
+            let timeline = self
+                .timeline
+                .as_ref()?
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            Some(timeline.cursor_ms(id, base, timeline.presentation_at(boundary)))
+        })
+    }
+
+    // A held background is independent of the overlay clock. A RAW queue
+    // advances on its own execution, even while its overlay has a timeline.
+    fn primary_cursor(&self, read: impl FnOnce(Uuid, u64) -> Option<(u64, bool)>) -> Option<(u64, bool)> {
         if let Some(quiet) = self.quiet_background {
-            return Some(quiet.position_ms);
+            return Some((quiet.position_ms, false));
         }
         if self.file_overlays.is_some() && self.is_queue_background() {
             return None;
         }
-        let timeline = self
-            .timeline
-            .as_ref()?
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let (id, base) = match &self.background {
             BackgroundBinding::Input(binding) => (binding.id, binding.position_ms),
             BackgroundBinding::Queue | BackgroundBinding::Empty => match self.queue_input {
@@ -474,10 +484,11 @@ impl AudioInputs {
                 }
             },
         };
-        Some(base.saturating_add(timeline.position_frames(id, boundary) * 1000 / u64::from(timeline.rate())))
+        read(id, base)
     }
 
     pub(super) fn clear_mixer_runtime(&mut self) {
+        self.reported_file_wait = false;
         self.quiet_background = None;
         self.file_overlays = None;
         self.timeline = None;
@@ -532,32 +543,26 @@ impl ZoneState {
 
 impl Zone {
     pub(super) fn sync_producer_latency(state: &ZoneState) {
-        let lead_us = state
-            .audio_inputs
-            .latency
-            .file_mix_lead_us(state.committed_output_ids());
+        let timing = state.audio_inputs.latency.producer_timing(
+            state.committed_output_ids(),
+            state.output_latency_limit(),
+            crate::music_player::sync::monotonic_clock::monotonic_usec(),
+        );
         if let Some(overlays) = &state.audio_inputs.file_overlays {
-            overlays.update_participant_mix_lead(lead_us);
+            overlays.update_participant_mix_lead(timing.file.mix_lead_us);
         }
         if let Some(timeline) = &state.audio_inputs.timeline {
-            let limit = state.output_latency_limit();
-            let mut timeline = timeline.lock().unwrap_or_else(|error| error.into_inner());
-            timeline.latency_limit = limit;
-            timeline.file_mix_lead_us = lead_us;
-            timeline.carry_source_time = limit.is_some() || state.audio_inputs.latency.manual_budget_may_be_active();
-            timeline.output_presenting = state
-                .audio_inputs
-                .latency
-                .can_present(limit, state.committed_output_ids());
+            timeline.lock().unwrap_or_else(|error| error.into_inner()).timing = timing;
         }
     }
 
     fn apply_latency_setting(state: &mut ZoneState) {
-        Self::sync_producer_latency(state);
         if let Some(execution) = state.zone_audio_hub.committed_execution() {
             let (id, revision) = (execution.execution_id, execution.authority_revision);
             Self::start_precise_liveness_loop(state, id, revision);
-            Self::renew_committed_precise_execution_liveness(state, id, revision);
+            Self::send_precise_renewals(state);
+        } else {
+            Self::sync_producer_latency(state);
         }
     }
 
@@ -1630,9 +1635,7 @@ impl Zone {
         };
         let reached = {
             let timeline = timeline.lock().unwrap_or_else(|e| e.into_inner());
-            timeline
-                .overlay_end
-                .is_some_and(|(ended, frames)| ended == id && timeline.position_frames(id, boundary) >= frames)
+            timeline.overlay_presented(id, timeline.presentation_at(boundary))
         };
         if reached {
             state.audio_inputs.overlay = None;
@@ -1644,59 +1647,68 @@ impl Zone {
         let Some(boundary) = state.zone_audio_hub.confirmed_presentation_floor() else {
             return;
         };
-        Self::finish_presented_overlay(state, boundary);
-        let Some(timeline) = &state.audio_inputs.timeline else {
+        let inputs = &mut state.audio_inputs;
+        let Some(timeline) = &inputs.timeline else {
             return;
         };
-        let mut active = Vec::with_capacity(3);
-        if let BackgroundBinding::Input(binding) = &state.audio_inputs.background {
-            active.push(binding.id);
-        }
-        if let Some(binding) = &state.audio_inputs.overlay {
-            active.push(binding.id);
-        }
-        if let Some(id) = state.audio_inputs.queue_input {
-            active.push(id);
-        }
-        if let Some((binding, _)) = &state.audio_inputs.committing {
-            active.push(binding.id);
-        }
         let mut timeline = timeline.lock().unwrap_or_else(|error| error.into_inner());
-        timeline.retain_from(boundary);
-        timeline.retain_inputs(&active);
+        let at = timeline.presentation_at(boundary);
+        let ended = inputs
+            .overlay
+            .take_if(|binding| timeline.overlay_presented(binding.id, at));
+        timeline.retain_from(at);
+        timeline.retain_inputs(|id| {
+            inputs.is_bound(id)
+                || inputs.queue_input == Some(id)
+                || inputs.committing.as_ref().is_some_and(|(binding, _)| binding.id == id)
+        });
+        drop(timeline);
+        if ended.is_some() {
+            Self::finish_idle_audio_producer(state);
+        }
     }
 
     pub(super) fn settle_audio_input_positions(
         state: &mut ZoneState,
         cursor: &mut crate::music_player::types::FrozenPreciseCursor,
     ) {
-        if let Some(boundary) = cursor.presentation_boundary_zone_us {
-            if let Some(position) = state.audio_inputs.position_ms(boundary) {
-                cursor.position_ms = position;
-            }
-            Self::finish_presented_overlay(state, boundary);
-        }
-        let Some(timeline) = state.audio_inputs.timeline.take() else {
-            return;
-        };
         let Some(boundary) = cursor.presentation_boundary_zone_us else {
-            state.audio_inputs.timeline = Some(timeline);
             return;
         };
-        let mut timeline = timeline.lock().unwrap_or_else(|error| error.into_inner());
-        let settle = |binding: &mut InputBinding| {
-            binding.position_ms = binding
-                .position_ms
-                .saturating_add(timeline.position_frames(binding.id, boundary) * 1000 / u64::from(timeline.rate()));
+        let inputs = &mut state.audio_inputs;
+        let timeline = inputs.timeline.take();
+        let presented = timeline.as_ref().map(|timeline| {
+            let timeline = timeline.lock().unwrap_or_else(|e| e.into_inner());
+            let at = timeline.presentation_at(boundary);
+            (timeline, at)
+        });
+        if let Some((position, _)) = inputs.primary_cursor(|id, base| {
+            let (timeline, at) = presented.as_ref()?;
+            Some(timeline.cursor_ms(id, base, *at))
+        }) {
+            cursor.position_ms = position;
+        }
+        let Some((mut timeline, at)) = presented else {
+            return;
         };
-        if let BackgroundBinding::Input(binding) = &mut state.audio_inputs.background {
+        let settle = |binding: &mut InputBinding| {
+            binding.position_ms = timeline.cursor_ms(binding.id, binding.position_ms, at).0;
+        };
+        if let BackgroundBinding::Input(binding) = &mut inputs.background {
             settle(binding);
         }
-        if let Some(binding) = &mut state.audio_inputs.overlay {
+        let ended = inputs
+            .overlay
+            .take_if(|binding| timeline.overlay_presented(binding.id, at));
+        if let Some(binding) = &mut inputs.overlay {
             settle(binding);
         }
-        timeline.retain_from(boundary);
-        state.audio_inputs.queue_position_ms = cursor.position_ms;
+        timeline.retain_from(at);
+        drop(timeline);
+        inputs.queue_position_ms = cursor.position_ms;
+        if ended.is_some() {
+            Self::finish_idle_audio_producer(state);
+        }
     }
 
     async fn prepare_bound_input(
@@ -1705,12 +1717,7 @@ impl Zone {
     ) -> Result<BufferedInput, PreciseCommitError> {
         let mut input = match &binding.restart {
             InputRestart::File(source) => {
-                let metadata = precise_source::SourceMetadata {
-                    id: binding.id,
-                    title: binding.track_info.title.clone(),
-                    artist: binding.track_info.artist.clone(),
-                    album: binding.track_info.album.clone(),
-                };
+                let metadata = precise_source::SourceMetadata::from_track(binding.id, &binding.track_info);
                 let prepared = precise_source::prepare_audio_source(
                     source.clone(),
                     metadata,
@@ -2057,7 +2064,7 @@ impl Zone {
         true
     }
 
-    pub(super) async fn finish_presented_producer(state: &mut ZoneState, revision: u64) -> bool {
+    pub(super) async fn finish_presented_producer(state: &mut ZoneState, revision: u64) {
         if state.audio_inputs.producer_id.is_some() {
             state.playback_intent = state.audio_inputs.background_state(PlaybackState::Stopped);
             let reason = if state.playback_intent == PlaybackState::Paused {
@@ -2065,7 +2072,11 @@ impl Zone {
             } else {
                 PreciseTeardownReason::Stop
             };
-            return Self::begin_precise_teardown(state, reason).is_ok();
+            if let Err(error) = Self::begin_precise_teardown(state, reason) {
+                tracing::error!(zone = %state.name, ?error, "Finished audio input teardown could not start");
+                Self::fail_precise_successor(state).await;
+            }
+            return;
         }
         Self::publish_completed_precise_file_hash(state);
         state.is_transitioning = true;
@@ -2075,7 +2086,7 @@ impl Zone {
                 control_authority_revision: revision,
             },
         )
-        .await
+        .await;
     }
 
     pub(super) fn current_producer_id(state: &ZoneState) -> Option<Uuid> {

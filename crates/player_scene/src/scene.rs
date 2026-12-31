@@ -195,9 +195,9 @@ fn trapezoid(world: &mut World) -> (Mesh3d, Aabb, NoAutoAabb) {
     mesh.insert_indices(Indices::U32(vec![0, 2, 1, 0, 3, 2]));
     static_mesh(world, mesh)
 }
-fn frame(look: &Appearance, visual: &Visual, rect: Vec4, viewport: Vec2) -> Frame {
+fn frame(look: &Appearance, visual: &Visual, rect: Rect, viewport: Vec2) -> Frame {
     let palette = visual.palette;
-    let bob = (visual.clock * 1.1).sin() * 2.2 * visual.activity;
+    let center = rect.center() / viewport;
     Frame {
         base: palette.base,
         accent: palette.accent,
@@ -205,14 +205,14 @@ fn frame(look: &Appearance, visual: &Visual, rect: Vec4, viewport: Vec2) -> Fram
         shadow: palette.shadow,
         scene: Vec4::new(visual.clock, palette.dark, 1.0, viewport.x / viewport.y),
         cover: Vec4::new(
-            (rect.x + rect.z * 0.5) / viewport.x,
-            1.0 - (rect.y + rect.w * 0.5 - bob) / viewport.y,
-            rect.z / viewport.y * 0.43,
-            rect.z / viewport.x,
+            center.x,
+            1.0 - center.y,
+            rect.width() / viewport.y * 0.43,
+            rect.width() / viewport.x,
         ),
-        screen: Vec4::new(viewport.x, viewport.y, (rect.y + rect.w - bob) / viewport.y, 0.0),
+        screen: Vec4::new(viewport.x, viewport.y, rect.max.y / viewport.y, 0.0),
         look: Vec4::new(look.glow_strength, 0.0, 0.0, look.wave_strength),
-        motion: Vec4::new(visual.activity, visual.cover_mix, visual.text_alpha, 0.0),
+        motion: Vec4::new(0.0, visual.cover_mix, visual.text_alpha, 0.0),
     }
 }
 /// Mount replaces the previous scene. `owner` must remain alive; removing it
@@ -238,13 +238,7 @@ pub fn mount(world: &mut World, owner: Entity, input: SceneInput, assets: SceneA
     });
     let look = *world.resource::<Appearance>();
     let presentation = Presentation::new(input.palette);
-    let rect = input.geometry.cover;
-    let initial = frame(
-        &look,
-        &presentation.visual,
-        Vec4::new(rect.min.x, rect.min.y, rect.width(), rect.height()),
-        size.as_vec2(),
-    );
+    let initial = frame(&look, &presentation.visual, input.geometry.cover, size.as_vec2());
     let blank = world.resource_mut::<Assets<Image>>().add(Image::new_fill(
         Extent3d {
             width: 1,
@@ -549,8 +543,7 @@ pub(crate) struct AnimateQueries {
     environment_caches: QueryState<&'static mut CachedCamera, With<EnvironmentCamera>>,
     words: QueryState<(&'static Words, &'static mut TextColor)>,
     field_caches: QueryState<&'static mut CachedCamera, With<FieldCamera>>,
-    sleeve_visibility: QueryState<&'static mut Visibility, With<Sleeve>>,
-    sleeve_transforms: QueryState<&'static mut Transform, With<Sleeve>>,
+    sleeves: QueryState<(&'static mut Transform, &'static mut Visibility), With<Sleeve>>,
     backgrounds: QueryState<&'static mut Transform, Or<(With<Background>, With<FieldMesh>)>>,
     water: QueryState<(&'static mut Transform, &'static mut Visibility), With<Water>>,
     contacts: QueryState<(&'static mut Transform, &'static mut Visibility), With<Contact>>,
@@ -571,8 +564,7 @@ impl FromWorld for AnimateQueries {
             environment_caches: world.query_filtered(),
             words: world.query(),
             field_caches: world.query_filtered(),
-            sleeve_visibility: world.query_filtered(),
-            sleeve_transforms: world.query_filtered(),
+            sleeves: world.query_filtered(),
             backgrounds: world.query_filtered(),
             water: world.query_filtered(),
             contacts: world.query_filtered(),
@@ -707,14 +699,12 @@ fn animate_at(world: &mut World, queries: &mut AnimateQueries, now: impl FnOnce(
         cover_changed,
         text_changed,
         input.palette,
-        input.playing,
         options.dynamic && layers.visible,
         delta,
         &look,
     );
     let visual = layers.presentation.visual;
-    let r = input.geometry.cover;
-    let rect = Vec4::new(r.min.x, r.min.y, r.width(), r.height());
+    let rect = input.geometry.cover;
     // Hold only motion phase between samples. Layout, content and palette
     // changes must remain immediate even when the manual budget is 1 FPS.
     let sampled = if due || text_changed || size_changed {
@@ -808,7 +798,7 @@ fn animate_at(world: &mut World, queries: &mut AnimateQueries, now: impl FnOnce(
         }
         layers.field_frame = Some(field_frame);
     }
-    let cover_params = Vec4::new(f.scene.x, visual.cover_mix, visual.activity, 0.0);
+    let cover_params = Vec4::new(f.scene.x, visual.cover_mix, 0.0, 0.0);
     if world
         .resource::<Assets<CoverMaterial>>()
         .get(&layers.cover)
@@ -821,24 +811,20 @@ fn animate_at(world: &mut World, queries: &mut AnimateQueries, now: impl FnOnce(
             .params = cover_params;
         layers.output_dirty = true;
     }
-    let bob = (f.scene.x * 1.1).sin() * 2.2 * visual.activity;
-    // Enabled pieces still inherit the scene root's keepalive visibility.
-    for mut visibility in queries.sleeve_visibility.iter_mut(world) {
-        visibility.set_if_neq(if input.cover.is_some() && input.cover_visible {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        });
-    }
-    for mut t in queries.sleeve_transforms.iter_mut(world) {
+    // The measured UI slot anchors the sleeve, its shadow and the reflection.
+    let cover_visibility = if input.cover.is_some() && input.cover_visible {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    let center = rect.center();
+    let cover_x = center.x - width * 0.5;
+    for (mut t, mut visibility) in queries.sleeves.iter_mut(world) {
+        visibility.set_if_neq(cover_visibility);
         t.set_if_neq(
-            Transform::from_xyz(
-                rect.x + rect.z * 0.5 - width * 0.5,
-                height * 0.5 - rect.y - rect.w * 0.5 + bob,
-                0.0,
-            )
-            .with_rotation(Quat::from_euler(EulerRot::XYZ, 0.018, -0.075, -0.004))
-            .with_scale(Vec3::new(rect.z, rect.z, 1.0)),
+            Transform::from_xyz(cover_x, height * 0.5 - center.y, 0.0)
+                .with_rotation(Quat::from_euler(EulerRot::XYZ, 0.018, -0.075, -0.004))
+                .with_scale(Vec3::new(rect.width(), rect.width(), 1.0)),
         );
     }
     for mut t in queries.backgrounds.iter_mut(world) {
@@ -858,19 +844,11 @@ fn animate_at(world: &mut World, queries: &mut AnimateQueries, now: impl FnOnce(
     }
     for (mut t, mut v) in queries.contacts.iter_mut(world) {
         t.set_if_neq(
-            Transform::from_xyz(
-                rect.x + rect.z * 0.5 - width * 0.5 + 18.0 * scale,
-                height * 0.5 - (rect.y + rect.w + 14.0 * scale),
-                -0.5,
-            )
-            .with_rotation(Quat::from_rotation_z(-0.025))
-            .with_scale(Vec3::new(rect.z * (1.34 + bob.max(0.0) * 0.01), rect.w * 0.24, 1.0)),
+            Transform::from_xyz(cover_x + 18.0 * scale, height * 0.5 - (rect.max.y + 14.0 * scale), -0.5)
+                .with_rotation(Quat::from_rotation_z(-0.025))
+                .with_scale(Vec3::new(rect.width() * 1.34, rect.height() * 0.24, 1.0)),
         );
-        v.set_if_neq(if input.cover.is_some() && input.cover_visible {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        });
+        v.set_if_neq(cover_visibility);
     }
     for (mut t, mut visibility) in queries.mirrors.iter_mut(world) {
         visibility.set_if_neq(if show_reflection {
@@ -1089,7 +1067,6 @@ pub fn inspect(world: &mut World) -> Option<SceneStats> {
         captures: Vec::new(),
         words: l.last_text.iter().map(|t| t.text.clone()).collect(),
         settled: l.presentation.settled(),
-        activity: v.activity,
         cover_mix: v.cover_mix,
         text_alpha: v.text_alpha,
         clock: v.clock,
@@ -1478,6 +1455,7 @@ mod tests {
             geometry: Geometry {
                 target_size: UVec2::new(800, 600),
                 viewport: URect::from_corners(UVec2::ZERO, UVec2::new(800, 600)),
+                cover: Rect::new(80.0, 120.0, 400.0, 440.0),
                 ..default()
             },
             reflection_size: UVec2::new(128, 64),
@@ -1509,6 +1487,9 @@ mod tests {
             "settled output must be reused on UI frames"
         );
 
+        let mut sleeve = world.query_filtered::<&Transform, With<Sleeve>>();
+        let mut shadow = world.query_filtered::<&Transform, With<Contact>>();
+        let anchored = (*sleeve.single(&world).unwrap(), *shadow.single(&world).unwrap());
         *world.resource_mut::<Effects>() = Effects {
             dynamic: true,
             adaptive: false,
@@ -1522,6 +1503,11 @@ mod tests {
                 .resource_mut::<Time<Real>>()
                 .advance_by(std::time::Duration::from_secs_f64(1.0 / 120.0));
             schedule.run(&mut world);
+            assert_eq!(
+                (*sleeve.single(&world).unwrap(), *shadow.single(&world).unwrap()),
+                anchored,
+                "ambient motion must not move the cover or resize its shadow"
+            );
             draws += usize::from(world.get::<Camera>(stage).unwrap().is_active);
             idle_frames += usize::from(!world.resource::<SceneActivity>().needs_redraw);
             complete_active_passes(&mut world);

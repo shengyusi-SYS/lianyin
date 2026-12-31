@@ -20,7 +20,7 @@ use lianyin_share::{
     structs::{
         identity::{PeerRelationViewKind, peer_display_name},
         invoke::{DiscoveredClientInfo, InvokeSenderTrait, PendingCounterpartyDisplay, PendingRequestKind},
-        player_state::{DEFAULT_ZONE_ID, DeviceStatus, ExclusionReason, PlaybackState, ZoneInfo},
+        player_state::{DEFAULT_ZONE_ID, DeviceStatus, PlaybackState, ZoneInfo},
         zone_control::ZoneTarget,
     },
 };
@@ -41,13 +41,13 @@ use crate::{
         R_SETTINGS_NETWORK, page_location,
     },
     ui::{
+        playback_projection::outputs::OutputSummary,
         player_state_cache::PlayerStateCache,
         ui_event::{
             AssistedActivationChanged, ControlAuthorityChanged, DevicesChanged, NetworkRelationshipsRefreshed,
             PendingHwOccupyClaimsChanged, PendingRequestsChanged, PlayerStateChange, ZoneListChanged,
             ZoneSharedStateChanged,
         },
-        viewport::ViewportWidthLayout,
         widget::{
             zone_members::{self, IncomingZoneRequestsChanged, JoinedZoneRosterChanged, OpenZoneMemberDetails},
             zone_popup::ZonePopupRoster,
@@ -137,6 +137,18 @@ struct PeerSections {
 }
 
 impl Overview {
+    fn local_outputs(&self, cache: &PlayerStateCache, zone: &ZoneInfo) -> OutputSummary {
+        let sync = cache.zone_sync_snapshot(&zone.id);
+        // A local inventory can arrive before the first Zone snapshot.
+        if sync.is_none()
+            && !zone.devices.is_empty()
+            && zone.devices.iter().all(|id| self.unavailable_outputs.contains(id))
+        {
+            return OutputSummary::Unavailable;
+        }
+        OutputSummary::new(&zone.id, &zone.devices, sync)
+    }
+
     fn pending_title(&self, i18n: &I18n) -> String {
         let (Some(DeviceRequests::Available(requests)), Some(claims)) = (self.pending_requests, self.claims_count)
         else {
@@ -274,6 +286,7 @@ impl Plugin for ConnectionPlugin {
             .add_observer(playback_status_changed)
             .add_observer(joined_zones_changed)
             .add_observer(shared_state_changed)
+            .add_observer(output_status_changed)
             .add_observer(pending_requests_changed)
             .add_observer(assisted_activation_changed)
             .add_observer(devices_changed)
@@ -314,10 +327,12 @@ pub(crate) fn build_category(world: &mut World, parent: Entity, args: &PageArgs)
                 },
                 children![
                     (
-                        ui_widget::design_system::icon_button_root(i18n.t("connection-back"), ButtonKind::Ghost,),
-                        Node::default(),
+                        ui_widget::design_system::icon_button_bundle(
+                            i18n.t("connection-back"),
+                            icons.arrow_left(),
+                            ButtonKind::Ghost
+                        ),
                         PageLink::back(),
-                        children![ui_widget::design_system::button_icon(icons.arrow_left())],
                     ),
                     (
                         Text::new(title),
@@ -351,17 +366,12 @@ pub(crate) fn build(world: &mut World, parent: Entity, _args: &PageArgs) -> Enti
                 overflow: Overflow::scroll_y(),
                 ..default()
             },
-            ViewportWidthLayout(|node, width, size| {
-                let inset = px(crate::ui::layout::ordinary_page_inset(width, size));
-                node.padding.left = inset;
-                node.padding.right = inset;
-            }),
+            crate::ui::layout::ordinary_page_padding(),
             EnhancedScroll,
             RouteScroll::new("body").with_restore_policy(RouteScrollRestorePolicy::Explicit),
         ))
         .id();
-    // Source order is the narrow layout. The region list spans both rows
-    // on desktop, so expanding it never moves the setup entry below it.
+    // The same two groups stack on narrow screens and sit side by side on desktop.
     let columns = world
         .spawn((
             ChildOf(root),
@@ -373,21 +383,12 @@ pub(crate) fn build(world: &mut World, parent: Entity, _args: &PageArgs) -> Enti
                     GridTrack::flex(1.3),
                     GridTrack::minmax(MinTrackSizingFunction::Px(316.0), MaxTrackSizingFunction::Fraction(1.0)),
                 ],
-                grid_template_rows: vec![GridTrack::max_content(), GridTrack::flex(1.)],
                 ..column()
             },
         ))
         .id();
     let main = world
-        .spawn((
-            ChildOf(columns),
-            Node {
-                grid_column: GridPlacement::start(1),
-                grid_row: GridPlacement::start(1),
-                ..column()
-            },
-            ClassList::new("connection-main-column"),
-        ))
+        .spawn((ChildOf(columns), column(), ClassList::new("connection-main-column")))
         .id();
     let current = world
         .spawn((
@@ -402,11 +403,7 @@ pub(crate) fn build(world: &mut World, parent: Entity, _args: &PageArgs) -> Enti
     let section = world
         .spawn((
             ChildOf(columns),
-            Node {
-                grid_column: GridPlacement::start(2),
-                grid_row: GridPlacement::start_span(1, 2),
-                ..column()
-            },
+            column(),
             ClassList::new("connection-regions"),
             children![(
                 Node {
@@ -436,9 +433,6 @@ pub(crate) fn build(world: &mut World, parent: Entity, _args: &PageArgs) -> Enti
     let local_group = zone_group(world, section, i18n.t("settings-audio-zones-local"), Display::Flex);
     let regions = world.spawn((ChildOf(local_group), section_list())).id();
     let peers = (!local_preview).then(|| build_peer_sections(world, root, main, section, &icons, &i18n));
-    if peers.is_some() {
-        world.spawn((ChildOf(columns), actions::setup_entry(&icons, &i18n)));
-    }
     let output_list = peers
         .map(|peer| peer.device_list)
         .unwrap_or_else(|| world.spawn((ChildOf(main), section_list())).id());
@@ -519,6 +513,7 @@ fn build_peer_sections(
     let pending_devices = world.spawn((ChildOf(pending_list), pending_rows())).id();
     let pending_joins = world.spawn((ChildOf(pending_list), pending_rows())).id();
     let pending_claims = world.spawn((ChildOf(pending_list), pending_rows())).id();
+    world.spawn((ChildOf(main), actions::setup_entry(icons, i18n)));
     let device_section = world
         .spawn((
             ChildOf(main),
@@ -577,13 +572,7 @@ fn build_peer_sections(
     let joined_group = zone_group(world, section, i18n.t("settings-audio-zones-joined"), Display::None);
     let progress_group = zone_group(world, section, i18n.t("zone-clients-join-progress"), Display::None);
     let progress = world.spawn((ChildOf(progress_group), section_list())).id();
-    let joined = world
-        .spawn((
-            ChildOf(joined_group),
-            zone_members::overview_section(i18n),
-            ClassList::new("connection-section-list"),
-        ))
-        .id();
+    let joined = world.spawn((ChildOf(joined_group), section_list())).id();
     PeerSections {
         pending,
         pending_heading,
@@ -625,6 +614,7 @@ fn sync_overview(
             commands
                 .entity(peers.joined)
                 .insert(zone_members::JoinedZoneManagement {
+                    overview: root,
                     incoming_requests: peers.pending_joins,
                     progress: peers.progress,
                 });
@@ -772,6 +762,43 @@ fn joined_zones_changed(_: On<JoinedZoneRosterChanged>, overviews: ActiveOvervie
     for overview in &overviews {
         let entity = overview.root;
         commands.queue(move |world: &mut World| render_current(world, entity));
+    }
+}
+
+fn output_status_changed(
+    event: On<crate::ui::ui_event::ZoneSyncChanged>,
+    overviews: ActiveOverviews,
+    rows: Query<(Entity, &ChildOf, &LocalOverviewRow)>,
+    mut commands: Commands,
+) {
+    for overview in &overviews {
+        let Some((row, _, _)) = rows
+            .iter()
+            .find(|(_, parent, item)| parent.parent() == overview.regions && item.0.zone_id == event.snapshot.zone_id)
+        else {
+            continue;
+        };
+        let root = overview.root;
+        // An old raw event must not overwrite a newer accepted snapshot.
+        commands.queue(move |world: &mut World| {
+            let Some(overview) = world.get::<Overview>(root) else {
+                return;
+            };
+            let Some(LocalOverviewRow(target)) = world.get::<LocalOverviewRow>(row) else {
+                return;
+            };
+            let Some(zone) = overview.zones.iter().find(|zone| zone.id == target.zone_id) else {
+                return;
+            };
+            let selected = overview.local_selection.as_ref() == Some(target);
+            let status = overview
+                .local_outputs(world.resource(), zone)
+                .region_status(zone.playback_state == PlaybackState::Playing);
+            update_local_region_status(world, row, selected, status);
+            if selected {
+                render_current(world, root);
+            }
+        });
     }
 }
 
@@ -963,11 +990,15 @@ fn read_outputs(world: &mut World, root: Entity) {
                 return;
             };
             let row = overview.outputs;
+            let changed = overview.unavailable_outputs != unavailable;
             overview.unavailable_outputs = unavailable;
             let i18n = world.resource::<I18n>();
             let label = i18n.t("connection-outputs");
             let status = output_count(i18n, count);
             update_action_row(world, row, label, Some(status));
+            if changed {
+                render_local_regions(world, root);
+            }
             render_current(world, root);
         });
         Ok(commands)
@@ -1115,15 +1146,24 @@ fn apply_zones(world: &mut World, entity: Entity, zones: Vec<ZoneInfo>) {
     render_current(world, entity);
 }
 
-fn local_region_row(zone: &ZoneInfo) -> (&str, &str, Option<&'static str>) {
-    let status = if zone.devices.is_empty() && zone.id != DEFAULT_ZONE_ID {
-        Some("connection-no-output")
-    } else if zone.playback_state == PlaybackState::Playing {
-        Some("player-playing")
+fn local_region_row(zone: &ZoneInfo) -> (&str, &str, &[String], bool) {
+    (
+        &zone.id,
+        &zone.name,
+        &zone.devices,
+        zone.playback_state == PlaybackState::Playing,
+    )
+}
+
+fn update_local_region_status(world: &mut World, row: Entity, selected: bool, status: Option<&'static str>) {
+    let i18n = world.resource::<I18n>();
+    let label = status.map(|key| i18n.t(key)).unwrap_or_default();
+    let (description, tail) = if selected {
+        (label, i18n.t("connection-zone-selected"))
     } else {
-        None
+        (String::new(), label)
     };
-    (&zone.id, &zone.name, status)
+    zone_members::update_overview_row(world, row, description, tail, selected);
 }
 
 fn render_local_regions(world: &mut World, entity: Entity) {
@@ -1145,39 +1185,28 @@ fn render_local_regions(world: &mut World, entity: Entity) {
     let zones = overview
         .zones
         .iter()
-        .map(local_region_row)
-        .map(|(id, name, status)| {
+        .map(|zone| {
             (
                 ZoneTarget {
-                    zone_id: id.to_owned(),
+                    zone_id: zone.id.clone(),
                     host_endpoint_id: viewer,
                 },
-                name.to_owned(),
-                status,
+                zone.name.clone(),
+                overview
+                    .local_outputs(cache, zone)
+                    .region_status(zone.playback_state == PlaybackState::Playing),
             )
         })
         .collect::<Vec<_>>();
     let host = overview.regions;
-    let i18n = world.resource::<I18n>().clone();
     let icons = world.resource::<ResSvgIcons>().icons.clone();
-    let existing = world
-        .query::<(Entity, &ChildOf, &LocalOverviewRow)>()
-        .iter(world)
-        .filter(|(_, parent, _)| parent.parent() == host)
-        .map(|(entity, _, row)| (entity, row.0.clone()))
-        .collect::<Vec<_>>();
-    for (row, target) in &existing {
-        if !zones.iter().any(|(next, _, _)| next == target) {
-            ui_widget::focus::leave_subtree(world, *row, host);
-            world.entity_mut(*row).despawn();
-        }
-    }
+    let mut existing = ui_widget::retained::by_key(world, host, |row: &LocalOverviewRow| row.0.clone());
+    let mut order = Vec::with_capacity(zones.len());
     for (target, name, status) in zones {
         let selected = selection.as_ref() == Some(&target);
-        let status = status.map(|key| i18n.t(key));
-        let row = if let Some((row, _)) = existing.iter().find(|(_, current)| current == &target) {
-            zone_members::update_overview_row_label(world, *row, name);
-            *row
+        let row = if let Some(row) = existing.remove(&target) {
+            zone_members::update_overview_row_label(world, row, name);
+            row
         } else {
             let action_target = target.clone();
             let row = zone_members::spawn_overview_row(
@@ -1196,18 +1225,10 @@ fn render_local_regions(world: &mut World, entity: Entity) {
             world.entity_mut(row).insert(LocalOverviewRow(target));
             row
         };
-        let description = if selected {
-            status.clone().unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let tail = if selected {
-            i18n.t("connection-zone-selected")
-        } else {
-            status.unwrap_or_default()
-        };
-        zone_members::update_overview_row(world, row, description, tail, selected);
+        update_local_region_status(world, row, selected, status);
+        order.push(row);
     }
+    ui_widget::retained::sync(world, host, &order, host);
     if let Some(mut overview) = world.get_mut::<Overview>(entity) {
         overview.regions_viewer = Some(viewer);
         overview.local_selection = selection;
@@ -1251,6 +1272,8 @@ fn render_current(world: &mut World, entity: Entity) {
     let local = is_local
         .then(|| overview.zones.iter().find(|zone| zone.id == target.zone_id))
         .flatten();
+    // Local roster and sync events drive both this summary and the local rows.
+    // A previously opened details dialog may still own an older observation.
     let shared = cache.observed_snapshot(&target);
     let joined = zone_members::joined_targets(world)
         .iter()
@@ -1263,33 +1286,31 @@ fn render_current(world: &mut World, entity: Entity) {
                 .find(|client| client.endpoint_id == host_id)
         })
         .flatten();
-    let name = shared
+    let name = local
         .map(|zone| zone.name.clone())
-        .or_else(|| local.map(|zone| zone.name.clone()))
+        .or_else(|| shared.map(|zone| zone.name.clone()))
         .or_else(|| joined.map(|entry| entry.name.clone()))
-        .or_else(|| {
-            is_local
-                .then(|| cache.zone_roster.get(&target.zone_id).cloned())
-                .flatten()
-        })
+        .or_else(|| cache.zone_display_name(&target).map(str::to_owned))
         .unwrap_or_else(|| i18n.t("zone-default-label"));
-    let devices = shared
+    let devices = local
         .map(|zone| (&zone.devices, &zone.output_device_names))
-        .or_else(|| local.map(|zone| (&zone.devices, &zone.output_device_names)));
+        .or_else(|| shared.map(|zone| (&zone.devices, &zone.output_device_names)));
+    let summary = local
+        .map(|zone| overview.local_outputs(cache, zone))
+        .or_else(|| shared.map(OutputSummary::from_shared));
     let mut outputs = if target.zone_id == DEFAULT_ZONE_ID {
-        i18n.t("connection-system-output")
+        OutputSummary::System.label(&i18n)
     } else if let Some((devices, names)) = devices {
-        let names = devices
-            .iter()
-            .filter_map(|id| names.get(id))
-            .map(String::as_str)
-            .collect::<Vec<_>>();
         if devices.is_empty() {
-            i18n.t("connection-no-output")
-        } else if names.len() != devices.len() {
-            output_count(&i18n, devices.len())
+            String::new()
+        } else if devices.iter().all(|id| names.contains_key(id)) {
+            devices
+                .iter()
+                .map(|id| names[id].as_str())
+                .collect::<Vec<_>>()
+                .join(" · ")
         } else {
-            names.join(" · ")
+            output_count(&i18n, devices.len())
         }
     } else {
         String::new()
@@ -1313,35 +1334,12 @@ fn render_current(world: &mut World, entity: Entity) {
     }
     if !offline
         && !disabled
-        && target.zone_id != DEFAULT_ZONE_ID
-        && let Some((ids, _)) = devices
+        && let Some(key) = summary.and_then(OutputSummary::status_key)
     {
-        let unavailable = ids
-            .iter()
-            .filter(|id| {
-                if is_local {
-                    overview.unavailable_outputs.contains(id)
-                } else {
-                    shared.is_some_and(|snapshot| {
-                        snapshot.sync.excluded_devices.iter().any(|excluded| {
-                            &excluded.device_id == *id
-                                && matches!(
-                                    excluded.reason,
-                                    ExclusionReason::Unavailable | ExclusionReason::RemoteDefaultOutputUnavailable
-                                )
-                        })
-                    })
-                }
-            })
-            .count();
-        if unavailable > 0 {
+        if !outputs.is_empty() {
             outputs.push_str(" · ");
-            outputs.push_str(&i18n.t(if unavailable < ids.len() {
-                "connection-some-outputs-unavailable"
-            } else {
-                "connection-outputs-unavailable"
-            }));
         }
+        outputs.push_str(&i18n.t(key));
     }
     let status = if disabled {
         Some("connection-network-unavailable")
@@ -1657,7 +1655,7 @@ pub(crate) fn action_row<B: Bundle>(
     action_row_with_status(label, None, icon, icons, action)
 }
 
-fn action_row_with_status<B: Bundle>(
+pub(crate) fn action_row_with_status<B: Bundle>(
     label: String,
     status: Option<String>,
     icon: UiSvg,
@@ -1733,7 +1731,7 @@ fn first_action_row(world: &World, host: Entity) -> Option<Entity> {
     world.get::<Children>(host)?.first().copied()
 }
 
-fn update_action_row(world: &mut World, row: Entity, label: String, status: Option<String>) {
+pub(crate) fn update_action_row(world: &mut World, row: Entity, label: String, status: Option<String>) {
     let parts: Vec<_> = world
         .get::<Children>(row)
         .into_iter()
@@ -1743,12 +1741,7 @@ fn update_action_row(world: &mut World, row: Entity, label: String, status: Opti
         let value = match world.get::<ActionRowText>(part) {
             Some(ActionRowText::Label) => label.as_str(),
             Some(ActionRowText::Status) => {
-                let display = if status.is_some() { Display::Flex } else { Display::None };
-                if let Some(mut node) = world.get_mut::<Node>(part)
-                    && node.display != display
-                {
-                    node.display = display;
-                }
+                ui_widget::design_system::set_flex_visible(world, part, status.is_some());
                 status.as_deref().unwrap_or_default()
             }
             None => continue,

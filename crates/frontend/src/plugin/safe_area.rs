@@ -14,7 +14,10 @@ use bevy::prelude::*;
 use bevy::ui::{ComputedUiRenderTargetInfo, UiSystems};
 use bevy::window::PrimaryWindow;
 use lianyin_device_name::SafeAreaInsetPixels;
-use ui_widget::{TOAST_VIEWPORT_MARGIN, ToastContainer, design_system::translate_ui_subtree};
+use ui_widget::{
+    TOAST_VIEWPORT_MARGIN, ToastContainer, ToastItem,
+    design_system::{OverlayViewportInsets, translate_ui_subtree},
+};
 
 pub(crate) const SAFE_AREA_OBSERVATION_TIMEOUT: Duration = Duration::from_millis(2_000);
 
@@ -50,6 +53,21 @@ pub struct SafeAreaInsets {
     pub gesture_left: f32,
     pub generation: u64,
     pub initialized: bool,
+}
+
+impl SafeAreaInsets {
+    /// Physical occlusion in UI units. Only floating surfaces avoid the keyboard.
+    pub(crate) fn system_edges(&self) -> OverlayViewportInsets {
+        if !self.initialized {
+            return default();
+        }
+        OverlayViewportInsets {
+            top: self.structural_top.max(self.navigation_top),
+            right: self.structural_right.max(self.navigation_right),
+            bottom: self.structural_bottom.max(self.navigation_bottom),
+            left: self.structural_left.max(self.navigation_left),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +194,7 @@ impl Plugin for SafeAreaPlugin {
         app.insert_non_send(super::ios::IosMainThread::default());
         app.init_resource::<UiScale>()
             .init_resource::<KeyboardOcclusion>()
+            .init_resource::<OverlayViewportInsets>()
             .init_resource::<SafeAreaInsets>()
             .init_resource::<SafeAreaObservationState>()
             .init_resource::<SafeAreaProvider>()
@@ -424,28 +443,17 @@ fn sync_overlay_insets(
     insets: Res<SafeAreaInsets>,
     observation: Res<SafeAreaObservationState>,
     keyboard: Res<KeyboardOcclusion>,
-    menu: Option<ResMut<ui_widget::design_system::OverlayViewportInsets>>,
+    mut overlay: ResMut<OverlayViewportInsets>,
 ) {
-    let Some(mut menu) = menu else { return };
-    let safe = effective_insets(&insets, &observation);
-    menu.set_if_neq(ui_widget::design_system::OverlayViewportInsets {
-        left: safe.structural_left.max(safe.navigation_left),
-        top: safe.structural_top.max(safe.navigation_top),
-        right: safe.structural_right.max(safe.navigation_right),
-        bottom: safe.structural_bottom.max(safe.navigation_bottom).max(keyboard.0),
-    });
+    let mut edges = effective_insets(&insets, &observation).system_edges();
+    edges.bottom = edges.bottom.max(keyboard.0);
+    overlay.set_if_neq(edges);
 }
 
-fn fit_toast_viewport(
-    insets: Res<SafeAreaInsets>,
-    observation: Res<SafeAreaObservationState>,
-    keyboard: Res<KeyboardOcclusion>,
-    mut toast_containers: Query<&mut Node, With<ToastContainer>>,
-) {
-    let safe = effective_insets(&insets, &observation);
-    let left = px(safe.structural_left.max(safe.navigation_left) + TOAST_VIEWPORT_MARGIN);
-    let right = px(safe.structural_right.max(safe.navigation_right) + TOAST_VIEWPORT_MARGIN);
-    let bottom = px(safe.structural_bottom.max(safe.navigation_bottom).max(keyboard.0) + TOAST_VIEWPORT_MARGIN);
+fn fit_toast_viewport(edges: Res<OverlayViewportInsets>, mut toast_containers: Query<&mut Node, With<ToastContainer>>) {
+    let left = px(edges.left + TOAST_VIEWPORT_MARGIN);
+    let right = px(edges.right + TOAST_VIEWPORT_MARGIN);
+    let bottom = px(edges.bottom + TOAST_VIEWPORT_MARGIN);
     for mut node in &mut toast_containers {
         if (node.left, node.right, node.bottom) != (left, right, bottom) {
             node.left = left;
@@ -456,28 +464,15 @@ fn fit_toast_viewport(
 }
 
 fn position_toasts(
-    mut toasts: Query<
-        (
-            Entity,
-            &ComputedNode,
-            &Node,
-            &ComputedUiRenderTargetInfo,
-            &Children,
-            &mut UiTransform,
-        ),
-        With<ToastContainer>,
-    >,
+    toasts: Query<(&Node, &ComputedUiRenderTargetInfo), (With<ToastContainer>, With<Children>)>,
     anchors: Query<(Entity, &ToastAnchor, &ComputedNode, &InheritedVisibility)>,
     children: Query<&Children, With<Node>>,
-    nodes: Query<&ComputedNode>,
+    mut items: Query<(Entity, &ComputedNode, &mut UiTransform), With<ToastItem>>,
     mut transforms: ParamSet<(Query<&UiGlobalTransform>, Query<&mut UiGlobalTransform>)>,
 ) {
-    let Ok((root, stack, node, target, items, mut local)) = toasts.single_mut() else {
+    let Ok((node, target)) = toasts.single() else {
         return;
     };
-    if stack.size().min_element() <= 0.0 {
-        return;
-    }
     let scale = target.scale_factor();
     let viewport = target.physical_size().as_vec2();
     let (Val::Px(left), Val::Px(right), Val::Px(bottom)) = (node.left, node.right, node.bottom) else {
@@ -486,7 +481,6 @@ fn position_toasts(
     let safe_right = viewport.x - right * scale;
     let safe_bottom = viewport.y - bottom * scale;
     let geometry = transforms.p0();
-    let Ok(current) = geometry.get(root) else { return };
     let anchor = anchors
         .iter()
         .filter(|(_, _, node, visible)| visible.get() && node.size().min_element() > 0.0)
@@ -500,35 +494,33 @@ fn position_toasts(
                 .cmp(right_kind)
                 .then_with(|| right.min.y.total_cmp(&left.min.y))
         });
-    let (right, bottom) = anchor.map_or((safe_right, safe_bottom), |(kind, bounds)| {
-        let width = items
-            .iter()
-            .filter_map(|entity| nodes.get(entity).ok())
-            .map(|node| node.size().x)
-            .fold(0.0, f32::max);
-        let right = if kind == ToastAnchor::Player {
-            bounds.center().x + width * 0.5
-        } else {
-            bounds.max.x
-        };
-        (
-            right.max(left * scale + width).min(safe_right),
-            (bounds.min.y - 12.0 * scale).min(safe_bottom),
-        )
+    // Flex places each message against the safe right edge. A shared vertical
+    // offset preserves stacking. In the player, center each intrinsic width.
+    let bottom = anchor.map_or(safe_bottom, |(_, bounds)| {
+        (bounds.min.y - 12.0 * scale).min(safe_bottom)
     });
-    let delta = Vec2::new(right, bottom) - stack.size() * 0.5 - current.translation;
-    if delta.length_squared() < 0.25 {
-        return;
+    let mut transforms = transforms.p1();
+    for (item, size, mut local) in &mut items {
+        let width = size.size().x;
+        let right = anchor.map_or(safe_right, |(kind, bounds)| {
+            let right = if kind == ToastAnchor::Player {
+                bounds.center().x + width * 0.5
+            } else {
+                bounds.max.x
+            };
+            right.max(left * scale + width).min(safe_right)
+        });
+        let offset = Vec2::new(right - safe_right, bottom - safe_bottom);
+        let delta = offset
+            - local
+                .translation
+                .resolve(scale, size.size(), viewport, size.em_size, size.rem_size);
+        if delta.length_squared() < 0.25 {
+            continue;
+        }
+        local.translation = Val2::px(offset.x / scale, offset.y / scale);
+        translate_ui_subtree(item, delta, &children, &mut transforms);
     }
-
-    // Apply the new geometry before clipping so the first frame already clears
-    // the current controls. Keep the local transform for subsequent layouts.
-    let offset = local
-        .translation
-        .resolve(scale, stack.size(), viewport, stack.em_size, stack.rem_size);
-    let offset = (offset + delta) / scale;
-    local.translation = Val2::px(offset.x, offset.y);
-    translate_ui_subtree(root, delta, &children, &mut transforms.p1());
 }
 
 pub(crate) fn apply_safe_area_layout(
@@ -573,15 +565,13 @@ pub(crate) fn apply_safe_area_layout(
             node.height = height;
         }
     }
+    let edges = effective.system_edges();
     for (mut node, source) in &mut frames {
         let source = source.copied().unwrap_or_default();
         let (left, right) = match source {
             SafeAreaFrameInsetSource::ContentManaged => (0.0, 0.0),
             SafeAreaFrameInsetSource::StructuralOnly => (effective.structural_left, effective.structural_right),
-            SafeAreaFrameInsetSource::StructuralAndNavigationSides => (
-                effective.structural_left.max(effective.navigation_left),
-                effective.structural_right.max(effective.navigation_right),
-            ),
+            SafeAreaFrameInsetSource::StructuralAndNavigationSides => (edges.left, edges.right),
         };
         let left = Val::Px(left);
         if node.padding.left != left {
@@ -795,9 +785,11 @@ mod tests {
             .query_filtered::<Entity, With<ToastContainer>>()
             .single(app.world())
             .unwrap();
+        app.world_mut()
+            .trigger(ui_widget::ShowToast::info("This message is wider than the one below"));
         app.world_mut().trigger(ui_widget::ShowToast::info("Saved"));
         app.update();
-        let item = app.world().get::<Children>(root).unwrap()[0];
+        let item = app.world().get::<Children>(root).unwrap()[1];
         let bottom_right = |app: &App| {
             app.world().get::<UiGlobalTransform>(item).unwrap().translation
                 + app.world().get::<ComputedNode>(item).unwrap().size() * 0.5
@@ -807,12 +799,22 @@ mod tests {
         for (entity, expected) in [
             (navigation, Vec2::new(700.0, 528.0)),
             (playback, Vec2::new(700.0, 448.0)),
-            (fullscreen, Vec2::new(580.0, 518.0)),
+            (fullscreen, Vec2::new(400.0, 518.0)),
             (guide, Vec2::new(700.0, 500.0)),
         ] {
             app.world_mut().entity_mut(entity).insert(Visibility::Visible);
             app.update();
-            assert_eq!(bottom_right(&app), expected);
+            if entity == fullscreen {
+                for toast in app.world().get::<Children>(root).unwrap().iter() {
+                    assert_eq!(
+                        app.world().get::<UiGlobalTransform>(toast).unwrap().translation.x,
+                        expected.x
+                    );
+                }
+                assert_eq!(bottom_right(&app).y, expected.y);
+            } else {
+                assert_eq!(bottom_right(&app), expected);
+            }
         }
 
         app.insert_resource(KeyboardOcclusion(220.0));

@@ -88,8 +88,7 @@ pub(super) enum RemoteRelationWait {
         wait_for_recovery: bool,
     },
     OutputRouteResume {
-        operation_id: uuid::Uuid,
-        observed_version: u64,
+        resume: crate::music_player::types::RemoteRouteResume,
         in_flight: Option<(ractor::ActorId, ProxyIncarnation)>,
     },
 }
@@ -113,7 +112,7 @@ impl RemoteRelationWaiter {
                 *attach_token = None;
                 *wait_for_recovery
             }
-            RemoteRelationWait::OutputRouteResume { .. } => true,
+            RemoteRelationWait::OutputRouteResume { resume, .. } => !resume.cancellation.is_cancelled(),
             RemoteRelationWait::DefaultPreparation(cancellation) => !cancellation.is_cancelled(),
         }
     }

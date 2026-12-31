@@ -7,7 +7,7 @@ use lianyin_share::structs::{
     lifecycle::{BlockingStartupError, BlockingStartupErrorKind, NetworkStartupFailureReason, StartupRecoveryAction},
 };
 use tracing::{error, info};
-use ui_widget::{TextInputValue, ThemeBackgroundColor, ThemeTextColor, ThemedText, design_system as ds, tokens};
+use ui_widget::{TextInputValue, ThemeBackgroundColor, ThemeTextColor, design_system as ds, tokens};
 
 use crate::i18n::I18n;
 use crate::lifecycle::{BlockingStartupErrorResource, GuiLifecycleState};
@@ -143,7 +143,6 @@ fn spawn_blocking_error_host(
                     panel.spawn(startup_frame::heading(i18n.t("startup-error-title")));
                     panel.spawn((
                         Text::new(body),
-                        ThemedText,
                         ui_widget::ui_text_font(15.),
                         Node {
                             margin: UiRect::top(px(10)),
@@ -169,7 +168,6 @@ fn spawn_blocking_error_host(
                             if !technical_message.is_empty() {
                                 body.spawn(startup_group(details_label)).with_child((
                                     Text::new(technical_message),
-                                    ThemedText,
                                     ui_widget::ui_text_font(12.),
                                     bevy::text::LineHeight::RelativeToFont(1.625),
                                     TextLayout::linebreak(LineBreak::WordOrCharacter),
@@ -231,7 +229,6 @@ fn startup_group(label: String) -> impl Bundle {
         ThemeBackgroundColor(tokens::BG_CARD),
         children![(
             Text::new(label),
-            ThemedText,
             ui_widget::ui_text_font(14.).with_font_weight(bevy::text::FontWeight::SEMIBOLD),
             ThemeTextColor(tokens::TEXT_PRIMARY)
         )],
@@ -340,7 +337,7 @@ fn spawn_port_edit_form(
             ));
             form.spawn((
                 BlockingPortEditInput,
-                ui_widget::text_input_with_props(ui_widget::TextInputProps {
+                ui_widget::dialog_input(ui_widget::TextInputProps {
                     placeholder,
                     initial_value: initial.input.clone(),
                     ..crate::ui::widget::user_text_input::port()
@@ -552,18 +549,20 @@ fn show_ignore_permission_confirmation(world: &mut World, client: StartupRecover
     let message = i18n.t("startup-error-ignore-this-run-confirmation");
     let cancel = i18n.t("cancel");
     let confirm = i18n.t("setup-continue");
-    let icon = world.resource::<crate::plugin::svg_icon::ResSvgIcons>().icons.x();
+    let close_button = (
+        i18n.t("close"),
+        world.resource::<crate::plugin::svg_icon::ResSvgIcons>().icons.x(),
+    );
     ui_widget::spawn_dialog_with_footer(
         &mut world.commands(),
         root,
         &title,
         420.0,
-        icon,
+        close_button,
         SpawnWith(move |body: &mut ChildSpawner| {
             body.spawn((
                 IgnorePermissionConfirmation,
                 Text::new(message),
-                ThemedText,
                 ui_widget::ui_text_font(14.),
                 bevy::text::LineHeight::RelativeToFont(1.5),
                 ThemeTextColor(tokens::TEXT_PRIMARY),

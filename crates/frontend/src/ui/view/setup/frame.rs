@@ -1,5 +1,5 @@
 use bevy::prelude::*;
-use ui_widget::{ThemeBackgroundColor, ThemeFontColor, ThemeTextColor, ThemedText, tokens};
+use ui_widget::{ThemeBackgroundColor, ThemeFontColor, ThemeTextColor, tokens};
 
 use crate::{
     i18n::I18n,
@@ -191,7 +191,6 @@ pub(in crate::ui::view) fn spawn(world: &mut World, parent: Entity, i18n: &I18n,
     if step == SetupStep::Identity {
         heading.with_child((
             Text::new(i18n.t("setup-identity-desc")),
-            ThemedText,
             ui_widget::ui_text_font(15.),
             ThemeTextColor(tokens::TEXT_SECONDARY),
         ));
@@ -235,7 +234,6 @@ fn spawn_progress(world: &mut World, parent: Entity, i18n: &I18n, step: SetupSte
     world.spawn((
         ChildOf(label),
         Text::new(i18n.t("setup-workflow-label")),
-        ThemedText,
         ThemeTextColor(tokens::TEXT_MUTED),
         TextFont {
             weight: bevy::text::FontWeight::MEDIUM,
@@ -248,7 +246,6 @@ fn spawn_progress(world: &mut World, parent: Entity, i18n: &I18n, step: SetupSte
     world.spawn((
         ChildOf(label),
         Text::new(i18n.t_args("setup-progress", &args)),
-        ThemedText,
         ThemeTextColor(tokens::TEXT_MUTED),
         TextFont {
             font_size: bevy::text::FontSize::Px(12.0),

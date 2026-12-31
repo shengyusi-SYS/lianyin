@@ -38,11 +38,7 @@ pub(super) fn rebind(world: &mut World, panel: Entity, host: Entity, opener: Ent
         transform.translation = Val2::ZERO;
     }
     if let Some(mut classes) = world.get_mut::<ClassList>(panel) {
-        if narrow {
-            classes.add("is-fullscreen");
-        } else {
-            classes.remove("is-fullscreen");
-        }
+        ui_widget::design_system::set_class(&mut classes, "is-fullscreen", narrow);
     }
     if narrow {
         world
@@ -155,14 +151,13 @@ fn responsive(
         panel.fullscreen = fullscreen;
         tabs.modal = fullscreen;
         transform.translation = Val2::ZERO;
+        ui_widget::design_system::set_class(&mut classes, "is-fullscreen", fullscreen);
         if fullscreen {
-            classes.add("is-fullscreen");
             commands
                 .entity(entity)
                 .remove::<AnchoredPlacement>()
                 .insert(ChildOf(panel.host));
         } else {
-            classes.remove("is-fullscreen");
             commands.entity(entity).insert((placement(), ChildOf(panel.opener)));
         }
     }

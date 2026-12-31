@@ -1,12 +1,7 @@
 //! 控件模块，包含所有交互控件。
 //!
-//! 每个控件遵循相同的模式：
-//! - **构建函数**（如 `slider()`, `switch()`）返回 `impl Bundle`，通过 `overrides` 参数接受额外组件
-//! - **主题集成**：通过 `ThemeBackgroundColor`/`ThemeBorderColor`/`ThemeFontColor` 绑定设计令牌
-//! - **事件驱动**：状态变化通过 `bevy::ui_widgets::ValueChange<T>` 或自定义 `Event` 通知
-//! - **可访问性**：带 `accesskit::Role` 标注和 `TabIndex` 键盘导航支持
-//!
-//! 所有控件通过 [`ControlsPlugin`] 一次性注册。
+//! 对话框、选择器、滚动和列表等复用原生交互。按钮、开关、滑块等
+//! 设计系统控件通过 [`crate::design_system`] 构建。
 
 use bevy::app::Plugin;
 
@@ -26,10 +21,7 @@ pub mod radio;
 pub mod scroll;
 pub mod select;
 pub mod selectable_tag;
-pub mod slider;
-pub(crate) mod slider_input;
 pub mod spinner;
-pub mod switch;
 pub mod tab_bar;
 pub mod text_input;
 pub mod toast;
@@ -53,9 +45,7 @@ pub use radio::*;
 pub use scroll::*;
 pub use select::*;
 pub use selectable_tag::*;
-pub use slider::*;
 pub use spinner::*;
-pub use switch::*;
 pub use tab_bar::*;
 pub use text_input::*;
 pub use toast::*;
@@ -90,10 +80,7 @@ impl Plugin for ControlsPlugin {
         //分批注册控件插件，避免超出参数限制
         app.add_plugins((
             ButtonPlugin,
-            SliderPlugin,
-            SwitchPlugin,
             CheckboxPlugin,
-            RadioPlugin,
             TabBarPlugin,
             ThemeTextInputPlugin,
             DialogPlugin,

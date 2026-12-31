@@ -100,6 +100,10 @@ pub enum ZoneCommand {
         zone: String,
         preference: lianyin_share::structs::player_state::ZoneSourcePreference,
     },
+    SetChannels {
+        zone: String,
+        changes: lianyin_share::structs::player_state::ZoneChannelChanges,
+    },
     SetTransport {
         zone: String,
         preference: ZoneTransportPreference,

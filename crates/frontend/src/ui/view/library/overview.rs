@@ -22,7 +22,7 @@ use crate::{
 
 use super::{
     super::{music, resources::SharedRadioCatalog},
-    ActiveLibraryTab, LIVE_TAB, RemoteLibraryTabData,
+    LIVE_TAB, RemoteLibraryTabData,
 };
 
 #[derive(Component, Copy, Clone, PartialEq, Eq)]
@@ -32,11 +32,13 @@ pub(super) enum Section {
     Favorites,
     Shared,
     Devices,
-    Unavailable,
 }
 
 #[derive(Component)]
 pub(super) enum Layout {
+    Landing,
+    Devices,
+    Unavailable,
     Content,
     Body,
     FileAdd,
@@ -53,17 +55,20 @@ struct DeviceRows;
 pub(super) struct LocationTitle;
 
 #[derive(Component)]
-pub(super) struct Overview;
+pub(super) struct Overview {
+    back: Entity,
+}
 
 fn location_link(view: &str) -> PageLink {
     PageLink::push(page_location(R_LIBRARY, PageArgs::from([("view", view)])))
 }
 
-pub(super) fn spawn(world: &mut World, parent: Entity, layout: Entity, icons: &SvgIconsArc, i18n: &I18n) {
+pub(super) fn spawn(world: &mut World, parent: Entity, layout: Entity, back: Entity, icons: &SvgIconsArc, i18n: &I18n) {
     let root = world
         .spawn((
             ChildOf(parent),
-            Overview,
+            Overview { back },
+            Layout::Landing,
             LivePreviewRead {
                 revision: 0,
                 dirty: true,
@@ -71,17 +76,19 @@ pub(super) fn spawn(world: &mut World, parent: Entity, layout: Entity, icons: &S
             Name::new("library_location_overview"),
             ShellScrollEnd(24.0),
             ui_widget::EnhancedScroll,
-            Node {
-                display: Display::None,
-                width: percent(100),
-                min_height: Val::ZERO,
-                flex_direction: FlexDirection::Column,
-                flex_grow: 1.0,
-                row_gap: px(12),
-                padding: UiRect::axes(px(16), px(8)),
-                overflow: Overflow::scroll_y(),
-                ..default()
-            },
+            ui_widget::focus::flex_node(
+                Node {
+                    width: percent(100),
+                    min_height: Val::ZERO,
+                    flex_direction: FlexDirection::Column,
+                    flex_grow: 1.0,
+                    row_gap: px(12),
+                    padding: UiRect::axes(px(16), px(8)),
+                    overflow: Overflow::scroll_y(),
+                    ..default()
+                },
+                false,
+            ),
         ))
         .id();
 
@@ -107,8 +114,9 @@ pub(super) fn spawn(world: &mut World, parent: Entity, layout: Entity, icons: &S
         (Section::Favorites, "library-tab-favorites", "favorites"),
         (Section::Shared, "library-location-shared", "shared"),
     ] {
-        let (card, heading) =
-            music::spawn_preview_panel(world, panels, i18n.t(label), location_link(route), icons, false);
+        let music::PreviewPanel {
+            card, heading, title, ..
+        } = music::spawn_preview_panel(world, panels, i18n.t(label), location_link(route), icons, false);
         let wide = matches!(section, Section::Local | Section::Shared);
         if wide {
             let icon = if section == Section::Local {
@@ -130,7 +138,6 @@ pub(super) fn spawn(world: &mut World, parent: Entity, layout: Entity, icons: &S
         if wide {
             world.entity_mut(heading).insert_children(2, &[count]);
         } else {
-            let title = world.get::<Children>(heading).expect("category heading children")[0];
             let caption = world
                 .spawn((
                     Pickable::IGNORE,
@@ -159,7 +166,9 @@ pub(super) fn spawn(world: &mut World, parent: Entity, layout: Entity, icons: &S
             body,
         ));
     }
-    let (cache, heading) = music::spawn_preview_panel(
+    let music::PreviewPanel {
+        card: cache, heading, ..
+    } = music::spawn_preview_panel(
         world,
         panels,
         i18n.t("settings-data-audio-cache"),
@@ -173,19 +182,21 @@ pub(super) fn spawn(world: &mut World, parent: Entity, layout: Entity, icons: &S
     let devices = world
         .spawn((
             ChildOf(layout),
-            Section::Devices,
+            Layout::Devices,
             Name::new("library_shared_devices"),
             ShellScrollEnd(24.0),
             ui_widget::EnhancedScroll,
             super::library_content_insets(),
-            Node {
-                display: Display::None,
-                flex_grow: 1.0,
-                min_height: Val::ZERO,
-                overflow: Overflow::scroll_y(),
-                padding: UiRect::axes(px(16), px(8)),
-                ..preview_column()
-            },
+            ui_widget::focus::flex_node(
+                Node {
+                    flex_grow: 1.0,
+                    min_height: Val::ZERO,
+                    overflow: Overflow::scroll_y(),
+                    padding: UiRect::axes(px(16), px(8)),
+                    ..preview_column()
+                },
+                false,
+            ),
         ))
         .id();
     world.spawn((
@@ -197,14 +208,16 @@ pub(super) fn spawn(world: &mut World, parent: Entity, layout: Entity, icons: &S
     let unavailable = world
         .spawn((
             ChildOf(layout),
-            Section::Unavailable,
+            Layout::Unavailable,
             super::library_content_insets(),
-            Node {
-                display: Display::None,
-                flex_grow: 1.0,
-                padding: UiRect::all(px(16)),
-                ..preview_column()
-            },
+            ui_widget::focus::flex_node(
+                Node {
+                    flex_grow: 1.0,
+                    padding: UiRect::all(px(16)),
+                    ..preview_column()
+                },
+                false,
+            ),
         ))
         .id();
     super::shared_status::spawn_status(
@@ -255,17 +268,16 @@ pub(super) fn sync_layout(
     devices: Res<RemoteLibraryTabData>,
     radio: Res<SharedRadioCatalog>,
     i18n: Res<I18n>,
-    active: Res<ActiveLibraryTab>,
-    mut overview: Query<(&mut Node, Entity), With<Overview>>,
-    mut content: Query<(&Layout, &mut Node), (Without<Overview>, Without<Section>)>,
-    mut sections: Query<(&Section, &mut Node), (Without<Overview>, Without<Layout>)>,
+    overview: Query<(Entity, Ref<Overview>)>,
+    layouts: Query<(Entity, &Layout, &Node)>,
     mut titles: Query<&mut Text, With<LocationTitle>>,
     mut commands: Commands,
 ) {
+    let narrow = *viewport < ViewportSize::Medium;
     let Some(page) = route.current().filter(|page| page.route_id == R_LIBRARY) else {
         return;
     };
-    let Ok((mut landing, owner)) = overview.single_mut() else {
+    let Ok((owner, landing)) = overview.single() else {
         return;
     };
     if !landing.is_added()
@@ -274,36 +286,30 @@ pub(super) fn sync_layout(
         && !devices.is_changed()
         && !radio.is_changed()
         && !i18n.is_changed()
-        && !active.is_changed()
     {
         return;
     }
     let view = page.params.raw("view");
-    let narrow = *viewport < ViewportSize::Medium;
+    let index = super::tab_index(view);
     let show_landing = narrow && view.is_none();
     let show_devices = view == Some("shared");
     let endpoint = super::peer_view(view);
     let remote_name = endpoint.and_then(|id| named_device(&devices, &radio, id));
     let show_unavailable = endpoint.is_some() && remote_name.is_none();
-    if show_landing {
-        commands.queue(move |world: &mut World| request_live(world, owner));
-    }
-    set_display(&mut landing, show_landing);
-    for (layout, mut node) in &mut content {
+    for (entity, layout, node) in &layouts {
         let visible = match layout {
+            Layout::Landing => show_landing,
             Layout::Content => !show_landing,
             Layout::Body => !show_devices && !show_unavailable,
-            Layout::FileAdd => active.index != LIVE_TAB,
-            Layout::LiveAdd => !show_landing && active.index == LIVE_TAB,
+            Layout::Devices => show_devices,
+            Layout::Unavailable => show_unavailable,
+            Layout::FileAdd => super::show_file_add(index, narrow),
+            Layout::LiveAdd => index == LIVE_TAB,
         };
-        set_display(&mut node, visible);
+        ui_widget::focus::sync_flex(&mut commands, entity, node, visible, landing.back);
     }
-    for (section, mut node) in &mut sections {
-        match *section {
-            Section::Devices => set_display(&mut node, show_devices),
-            Section::Unavailable => set_display(&mut node, show_unavailable),
-            _ => (),
-        }
+    if show_landing {
+        commands.queue(move |world: &mut World| request_live(world, owner));
     }
     let title = match view.filter(|view| narrow || matches!(*view, "live" | "shared") || endpoint.is_some()) {
         None => i18n.t("library-title"),
@@ -320,13 +326,6 @@ pub(super) fn sync_layout(
     }
     if devices.is_changed() || radio.is_changed() || landing.is_added() || i18n.is_changed() {
         commands.queue(render_devices);
-    }
-}
-
-fn set_display(node: &mut Mut<Node>, visible: bool) {
-    let display = if visible { Display::Flex } else { Display::None };
-    if node.display != display {
-        node.display = display;
     }
 }
 

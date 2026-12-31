@@ -1,7 +1,7 @@
 //! Presentation shared by the lifecycle hosts. Input, requests and teardown stay with each host.
 use bevy::{ecs::spawn::SpawnWith, prelude::*};
 use bevy_resvg::prelude::UiSvg;
-use ui_widget::{ThemeTextColor, ThemedText, tokens};
+use ui_widget::{ThemeTextColor, tokens};
 
 use crate::ui::viewport::{ViewportSize, WidthFont, WidthLayout};
 
@@ -48,7 +48,6 @@ pub(crate) fn brand(name: String, logo: Option<UiSvg>) -> impl Bundle {
             }
             row.spawn((
                 Text::new(name),
-                ThemedText,
                 TextFont {
                     font_size: bevy::text::FontSize::Px(15.),
                     weight: bevy::text::FontWeight::SEMIBOLD,
@@ -70,7 +69,6 @@ pub(crate) fn heading(text: String) -> impl Bundle {
 pub(crate) fn title(title: String) -> impl Bundle {
     (
         Text::new(title),
-        ThemedText,
         Node {
             flex_shrink: 0.,
             ..default()
@@ -114,7 +112,6 @@ pub(crate) fn status(loader: Option<UiSvg>, label: impl Bundle) -> impl Bundle {
             }
             row.spawn((
                 label,
-                ThemedText,
                 ui_widget::ui_text_font(14.),
                 ThemeTextColor(tokens::TEXT_SECONDARY),
             ));

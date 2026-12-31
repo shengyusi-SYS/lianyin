@@ -10,8 +10,7 @@
 //!
 //! TODO: 托盘菜单添加播放控制（播放/暂停、上一曲、下一曲）
 //!
-//! 图标来源：`crates/frontend/embedded-assets/icons/tray-icon-32.rgba`
-//! （由 `bun run ly icons` 从 SVG 预渲染）
+//! 托盘使用 `bun run ly icons` 从同一份 SVG 预渲染的平台图标。
 
 #[cfg(target_os = "linux")]
 use bevy::winit::EventLoopProxyWrapper;
@@ -47,7 +46,7 @@ use crate::plugin::{
 };
 use crate::ui::player_state_cache::PlayerStateCache;
 use crate::ui::ui_event::WarningEvent;
-use crate::{ForegroundActivationReceiver, FrontendStartupOptions, ResourceClientCtx};
+use crate::{FrontendStartupOptions, ResourceClientCtx};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -68,35 +67,21 @@ impl Plugin for TrayPlugin {
             .init_resource::<linux::LinuxQueueWarningState>()
             .init_resource::<linux::LinuxPumpWarningState>();
 
-        app.add_systems(Startup, setup_tray_icon)
+        app.add_observer(bring_to_front)
+            .add_systems(Startup, setup_tray_icon)
             .add_systems(Last, apply_native_window_activation);
         #[cfg(not(target_os = "linux"))]
         app.add_systems(Last, finalize_desktop_host_exit)
             .init_resource::<non_linux::TrayAvailability>()
             .init_resource::<non_linux::DesktopTrayCloseFallbackState>();
         #[cfg(not(target_os = "linux"))]
-        app.add_systems(
-            Update,
-            (
-                handle_window_close,
-                drain_desktop_tray_event_queue,
-                handle_foreground_activation_requests,
-            ),
-        );
+        app.add_systems(Update, (handle_window_close, drain_desktop_tray_event_queue));
         #[cfg(target_os = "linux")]
-        app.add_systems(
-            Update,
-            (
-                handle_window_close,
-                handle_tray_events,
-                handle_menu_events,
-                handle_foreground_activation_requests,
-            ),
-        )
-        .add_systems(PreUpdate, pump_linux_gtk_pending_events)
-        .add_systems(Update, drain_linux_tray_event_queue)
-        .add_systems(PostUpdate, begin_linux_tray_shutdown)
-        .add_systems(Last, (finalize_linux_tray_teardown, request_app_exit).chain());
+        app.add_systems(Update, (handle_window_close, handle_tray_events, handle_menu_events))
+            .add_systems(PreUpdate, pump_linux_gtk_pending_events)
+            .add_systems(Update, drain_linux_tray_event_queue)
+            .add_systems(PostUpdate, begin_linux_tray_shutdown)
+            .add_systems(Last, (finalize_linux_tray_teardown, request_app_exit).chain());
     }
 }
 
@@ -734,9 +719,12 @@ fn maybe_request_restore_calibration(
     }
 }
 
-fn handle_foreground_activation_requests(
+#[derive(Event)]
+pub(crate) struct BringToFront;
+
+fn bring_to_front(
+    _: On<BringToFront>,
     mut commands: Commands,
-    receiver: Option<Res<ForegroundActivationReceiver>>,
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
     mut winit_settings: ResMut<WinitSettings>,
     mut power_state: ResMut<DesktopWindowPowerState>,
@@ -748,27 +736,20 @@ fn handle_foreground_activation_requests(
     mut burst: ResMut<UiRedrawBurst>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    let Some(receiver) = receiver else { return };
-    let mut should_show = false;
-    while receiver.0.try_recv().is_ok() {
-        should_show = true;
-    }
-    if should_show {
-        show_window(
-            &mut commands,
-            &mut windows,
-            &mut winit_settings,
-            &mut power_state,
-            &mut timing,
-            &mut cache,
-            ctx.as_deref(),
-            queue.as_deref(),
-            wake_bus.as_deref(),
-            &mut burst,
-            &mut redraw,
-            "foreground_activation",
-        );
-    }
+    show_window(
+        &mut commands,
+        &mut windows,
+        &mut winit_settings,
+        &mut power_state,
+        &mut timing,
+        &mut cache,
+        ctx.as_deref(),
+        queue.as_deref(),
+        wake_bus.as_deref(),
+        &mut burst,
+        &mut redraw,
+        "foreground_activation",
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -971,13 +952,13 @@ fn pump_linux_gtk_pending_events(
     }
 }
 
-/// 从编译期嵌入的 RGBA 数据创建托盘图标。
-/// 图标由 `bun run ly icons` 预渲染为 32×32 RGBA。
+/// macOS 菜单栏使用 18 pt 的白色图标，保留原色，避免模板自动重着色。
 fn create_default_icon() -> Icon {
-    const TRAY_ICON_RGBA: &[u8] = include_bytes!("../../embedded-assets/icons/tray-icon-32.rgba");
-    const TRAY_ICON_SIZE: u32 = 32;
-    Icon::from_rgba(TRAY_ICON_RGBA.to_vec(), TRAY_ICON_SIZE, TRAY_ICON_SIZE)
-        .expect("Failed to create tray icon from embedded RGBA")
+    #[cfg(target_os = "macos")]
+    let (rgba, size) = (include_bytes!("../../embedded-assets/icons/tray-macos-36.rgba"), 36);
+    #[cfg(not(target_os = "macos"))]
+    let (rgba, size) = (include_bytes!("../../embedded-assets/icons/tray-icon-32.rgba"), 32);
+    Icon::from_rgba(rgba.to_vec(), size, size).expect("Failed to create tray icon from embedded RGBA")
 }
 
 #[cfg(test)]
@@ -1139,14 +1120,15 @@ mod native_activation_tests {
     #[test]
     fn tray_activation_repeated_foreground_requests_enqueue_native_request() {
         let (mut app, entity) = activation_app();
-        let (sender, receiver) = crossbeam_channel::unbounded();
-        app.insert_resource(ForegroundActivationReceiver(receiver))
-            .add_systems(Update, handle_foreground_activation_requests);
+        let (sender, inbox) = crate::plugin::open_files::new_channel();
+        app.insert_resource(inbox)
+            .add_observer(bring_to_front)
+            .add_systems(Update, crate::ui::foreground_activation::receive);
 
         // The second request has unchanged ECS visibility/focus. It must still
         // dispatch the user action; these checks do not assert native OS focus.
         for _ in 0..2 {
-            sender.send(()).unwrap();
+            sender.send(Default::default()).unwrap();
             app.update();
             assert_eq!(
                 app.world_mut().remove_resource::<NativeWindowActivationRequest>(),

@@ -1,7 +1,7 @@
 //! 鼠标光标自动设置系统。
 //!
 //! 根据鼠标悬停的实体自动切换光标形状。
-//! 同时为常用交互组件（Button、MenuButton、MenuItem）自动添加 Pointer 光标。
+//! 原生交互控件声明默认光标，显式指定的光标优先。
 
 use bevy::{
     app::{App, Plugin, PreUpdate},
@@ -9,22 +9,20 @@ use bevy::{
         component::Component,
         entity::Entity,
         hierarchy::ChildOf,
-        lifecycle::Insert,
-        query::{With, Without},
+        query::{Has, With, Without},
         reflect::ReflectComponent,
         resource::Resource,
         schedule::IntoScheduleConfigs,
         system::{Commands, Query, Res},
     },
     picking::{PickingSystems, hover::HoverMap, pointer::PointerId},
-    prelude::On,
     reflect::{Reflect, std_traits::ReflectDefault},
     ui::InteractionDisabled,
-    ui_widgets::{Button, MenuButton, MenuItem, MenuPopup, ModalDialogBarrier},
+    ui_widgets::{
+        Button, Checkbox, ListItem, MenuButton, MenuItem, MenuPopup, ModalDialogBarrier, RadioButton, Slider, Tab,
+    },
     window::{CursorIcon, SystemCursorIcon, Window},
 };
-
-use crate::{SwitchOutline, SwitchSlide};
 
 /// 默认光标 Resource。
 #[derive(Resource, Debug, Clone, Default, Reflect)]
@@ -67,18 +65,14 @@ fn update_cursor(
     mut commands: Commands,
     hover_map: Option<Res<HoverMap>>,
     parent_query: Query<&ChildOf>,
-    cursor_query: Query<&EntityCursor, Without<Window>>,
-    disabled_buttons: Query<(), (With<Button>, With<InteractionDisabled>)>,
+    cursor_query: Query<(&EntityCursor, Has<InteractionDisabled>), Without<Window>>,
     q_windows: Query<(Entity, Option<&CursorIcon>), With<Window>>,
     r_default_cursor: Res<DefaultCursor>,
 ) {
     let disabled_cursor = EntityCursor::System(SystemCursorIcon::NotAllowed);
     let cursor_at = |entity| {
-        if disabled_buttons.contains(entity) {
-            Some(&disabled_cursor)
-        } else {
-            cursor_query.get(entity).ok()
-        }
+        let (cursor, disabled) = cursor_query.get(entity).ok()?;
+        Some(if disabled { &disabled_cursor } else { cursor })
     };
     let cursor = hover_map
         .and_then(|hover_map| match hover_map.get(&PointerId::Mouse) {
@@ -98,104 +92,24 @@ fn update_cursor(
 }
 
 /// 光标管理插件。
-///
-/// 功能：
-/// 1. 根据 `EntityCursor` 组件自动设置窗口光标
-/// 2. 为 `Button`、`MenuButton`、`MenuItem` 组件自动添加 Pointer 光标
 pub struct CursorPlugin;
 
 impl Plugin for CursorPlugin {
     fn build(&self, app: &mut App) {
+        let pointer = || EntityCursor::System(SystemCursorIcon::Pointer);
         app.init_resource::<DefaultCursor>()
+            .register_required_components_with::<Button, EntityCursor>(pointer)
+            .register_required_components_with::<MenuButton, EntityCursor>(pointer)
+            .register_required_components_with::<MenuItem, EntityCursor>(pointer)
+            .register_required_components_with::<Checkbox, EntityCursor>(pointer)
+            .register_required_components_with::<RadioButton, EntityCursor>(pointer)
+            .register_required_components_with::<Tab, EntityCursor>(pointer)
+            .register_required_components_with::<ListItem, EntityCursor>(pointer)
+            .register_required_components_with::<Slider, EntityCursor>(pointer)
             // Overlay backgrounds should stop inheriting the opener's cursor.
             .register_required_components::<ModalDialogBarrier, EntityCursor>()
             .register_required_components::<MenuPopup, EntityCursor>()
-            .add_systems(PreUpdate, update_cursor.in_set(PickingSystems::Last))
-            .add_observer(auto_cursor_for_button)
-            .add_observer(auto_cursor_for_menu_button)
-            .add_observer(auto_cursor_for_menu_item)
-            .add_observer(auto_cursor_for_switch)
-            .add_observer(auto_cursor_for_switch_inner);
-    }
-}
-
-// ─── 自动光标：为交互组件添加 Pointer 光标 ─────────────────────────────────
-
-/// 当 `Button` 组件插入时, 如果实体没有 `EntityCursor`, 自动添加 Pointer 光标
-fn auto_cursor_for_button(
-    trigger: On<Insert<Button>>,
-    mut commands: Commands,
-    query: Query<Option<&EntityCursor>, With<Button>>,
-) {
-    let entity = trigger.entity;
-    if let Ok(cursor) = query.get(entity) {
-        if cursor.is_none() {
-            commands
-                .entity(entity)
-                .insert(EntityCursor::System(SystemCursorIcon::Pointer));
-        }
-    }
-}
-
-/// 当 `MenuButton` 组件插入时, 如果实体没有 `EntityCursor`, 自动添加 Pointer 光标
-fn auto_cursor_for_menu_button(
-    trigger: On<Insert<MenuButton>>,
-    mut commands: Commands,
-    query: Query<Option<&EntityCursor>, With<MenuButton>>,
-) {
-    let entity = trigger.entity;
-    if let Ok(cursor) = query.get(entity) {
-        if cursor.is_none() {
-            commands
-                .entity(entity)
-                .insert(EntityCursor::System(SystemCursorIcon::Pointer));
-        }
-    }
-}
-
-/// 当 `MenuItem` 组件插入时, 如果实体没有 `EntityCursor`, 自动添加 Pointer 光标
-fn auto_cursor_for_menu_item(
-    trigger: On<Insert<MenuItem>>,
-    mut commands: Commands,
-    query: Query<Option<&EntityCursor>, With<MenuItem>>,
-) {
-    let entity = trigger.entity;
-    if let Ok(cursor) = query.get(entity) {
-        if cursor.is_none() {
-            commands
-                .entity(entity)
-                .insert(EntityCursor::System(SystemCursorIcon::Pointer));
-        }
-    }
-}
-
-fn auto_cursor_for_switch(
-    trigger: On<Insert<SwitchOutline>>,
-    mut commands: Commands,
-    query: Query<Option<&EntityCursor>, With<SwitchOutline>>,
-) {
-    let entity = trigger.entity;
-    if let Ok(cursor) = query.get(entity) {
-        if cursor.is_none() {
-            commands
-                .entity(entity)
-                .insert(EntityCursor::System(SystemCursorIcon::Pointer));
-        }
-    }
-}
-
-fn auto_cursor_for_switch_inner(
-    trigger: On<Insert<SwitchSlide>>,
-    mut commands: Commands,
-    query: Query<Option<&EntityCursor>, With<SwitchSlide>>,
-) {
-    let entity = trigger.entity;
-    if let Ok(cursor) = query.get(entity) {
-        if cursor.is_none() {
-            commands
-                .entity(entity)
-                .insert(EntityCursor::System(SystemCursorIcon::Pointer));
-        }
+            .add_systems(PreUpdate, update_cursor.in_set(PickingSystems::Last));
     }
 }
 
@@ -206,36 +120,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hovered_button_switches_cursor_while_disabled() {
+    fn hovered_controls_follow_disabled_state_without_mouse_movement() {
         let mut app = App::new();
         app.add_plugins(CursorPlugin);
         let world = app.world_mut();
         let window = world.spawn(Window::default()).id();
         let button = world.spawn(Button).id();
-        let child = world.spawn(ChildOf(button)).id();
-        let mut hover = HoverMap::default();
-        hover
-            .entry(PointerId::Mouse)
-            .or_default()
-            .insert(child, HitData::new(window, 0.0, None, None));
-        world.insert_resource(hover);
+        let toggle = world
+            .spawn(crate::design_system::switch_control("Receive".into(), ()))
+            .id();
 
-        app.update();
-        let current = |app: &App| {
-            app.world()
-                .get::<CursorIcon>(window)
-                .and_then(CursorIcon::as_system)
-                .copied()
-        };
-        assert_eq!(current(&app), Some(SystemCursorIcon::Pointer));
-
-        app.world_mut().entity_mut(button).insert(InteractionDisabled);
-        app.update();
-        assert_eq!(current(&app), Some(SystemCursorIcon::NotAllowed));
-
-        app.world_mut().entity_mut(button).remove::<InteractionDisabled>();
-        app.update();
-        assert_eq!(current(&app), Some(SystemCursorIcon::Pointer));
+        for control in [button, toggle] {
+            let child = app.world_mut().spawn(ChildOf(control)).id();
+            let mut hover = HoverMap::default();
+            hover
+                .entry(PointerId::Mouse)
+                .or_default()
+                .insert(child, HitData::new(window, 0.0, None, None));
+            app.world_mut().insert_resource(hover);
+            for disabled in [false, true, false] {
+                if disabled {
+                    app.world_mut().entity_mut(control).insert(InteractionDisabled);
+                } else {
+                    app.world_mut().entity_mut(control).remove::<InteractionDisabled>();
+                }
+                app.update();
+                let expected = if disabled {
+                    SystemCursorIcon::NotAllowed
+                } else {
+                    SystemCursorIcon::Pointer
+                };
+                assert_eq!(
+                    app.world().get::<CursorIcon>(window).and_then(CursorIcon::as_system),
+                    Some(&expected)
+                );
+            }
+        }
     }
 
     #[test]

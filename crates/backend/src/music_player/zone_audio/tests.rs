@@ -389,7 +389,7 @@ fn zone_audio_input_presented_positions_preserve_gaps_and_last_fractional_frame(
     );
     assert_eq!(timeline.position_frames(background, 1_020_331), 455);
     assert_eq!(timeline.position_frames(overlay, 1_020_332), 456);
-    timeline.retain_from(1_020_332);
+    timeline.retain_from(timeline.presentation_at(1_020_332));
     assert_eq!(timeline.position_frames(background, 1_020_332), 456);
     assert_eq!(timeline.position_frames(overlay, 1_020_332), 456);
     timeline.forget(overlay);

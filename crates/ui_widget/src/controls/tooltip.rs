@@ -45,7 +45,7 @@ use std::time::Duration;
 
 use crate::{
     font_styles::InheritableFont,
-    theme::{ThemeBackgroundColor, ThemeFontColor, ThemedText},
+    theme::{ThemeBackgroundColor, ThemeFontColor},
     tokens,
 };
 
@@ -192,7 +192,7 @@ fn tooltip_timer_tick(
                             ],
                             window_margin: 8.0,
                         },
-                        bevy::ecs::children![(Text::new(&tooltip.text), ThemedText)],
+                        bevy::ecs::children![Text::new(&tooltip.text)],
                     ));
                 });
             }

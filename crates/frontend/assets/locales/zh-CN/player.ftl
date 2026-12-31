@@ -29,13 +29,17 @@ zone-sync-max-deviation = 最大偏差 { $ms } ms
 zone-sync-frozen = 同步已冻结
 zone-output-teardown-unproven = 输出终止状态无法确认，需要重试或重启
 zone-sync-stabilizing = 正在稳定
-zone-sync-partial = 部分设备未参与同步
 zone-sync-holder-changed = 默认路由承接已切换
 device-occupied-other = 被其他播放端占用
 device-capability-mismatch = 能力不匹配
 zone-sync-permission-revoked = 权限已撤销
 zone-sync-lease-expired = 租约已过期
 zone-sync-device-disabled = 设备已禁用
+zone-output-headphones-disconnected = 耳机已断开
+zone-output-resume-hint = 耳机已断开，可在区域详情中点「恢复输出」。
+zone-output-resume = 恢复输出
+zone-output-resume-failed = 未能恢复此设备的播放
+zone-output-recovering = 正在自动恢复
 zone-sync-unavailable = 设备暂不可用
 
 table-title = 标题
@@ -56,21 +60,23 @@ player-like-failed = 更新喜欢状态失败，请重试
 player-show-lyrics = 显示歌词
 player-hide-lyrics = 隐藏歌词
 
+queue-opened-files = 打开的文件
+opened-files-unavailable = 没有可播放的条目，请检查文件格式、路径和读取权限。
+opened-files-skipped = 已跳过 { $count } 项无法打开的内容。
+opened-files-target = 正在「{ $zone }」打开文件
+opened-playlist-hls = 本地 HLS 清单不能作为播放队列打开。
 playback-source-timeout = 读取音源超时。
-playback-source-reason =
-    { $reason ->
-        [access] 无法访问请求的音源资源。
-        [unavailable] 请求的音源资源不可用。
-        [service] 音源服务发生故障。
-        [timeout] { playback-source-timeout }
-        [connection] 连接故障中断了音源读取。
-        [decode] 无法继续解码此音源。
-        [webpage] 这个地址返回了网页，请使用电台提供的播放地址。
-       *[unknown] 此音源无法继续播放。
-    }
-playback-source-common-failed = { playback-source-reason }
-playback-source-common-retry = { playback-source-reason } 点击播放重试。
-playback-source-target-failed = 设备 { $target }：{ playback-source-reason }
+playback-source-file-denied = 无法读取音频文件，请检查文件访问权限。
+playback-source-unsupported = 暂不支持此音频格式或规格。
+playback-source-decode = 音频解码失败，请检查文件是否完整。
+playback-source-decode-stream = 无法解码此音频流。
+playback-source-read = 无法读取此音源。
+playback-source-not-seekable = 此音源不支持定位。
+playback-source-unsupported-input = 暂不支持此音源。
+playback-source-webpage = 这个地址返回了网页，请使用电台提供的播放地址。
+playback-source-common-failed = { $reason }
+playback-source-common-retry = { $reason } 点击播放重试。
+playback-source-target-failed = 「{ $target }」{ $reason }
 
 zone-clients-request-join = 加入区域
 zone-clients-details = 详情
@@ -140,7 +146,6 @@ zone-clients-manage-permissions = 管理权限
 zone-clients-members = 客户端
 
 zone-clients-last-known = 暂无音频输出信息
-zone-clients-no-outputs = 尚未添加音频输出
 zone-clients-provided-output = 提供音频输出
 zone-clients-view-permissions = 查看权限
 zone-clients-permission-allowed = 允许
@@ -255,7 +260,46 @@ zone-invite-again = 重新邀请
 zone-apply-again = 重新请求
 zone-resend-invite = 重新发送邀请
 
+zone-channels-title = 声道映射
+zone-channels-roles = 常用分工
+zone-channels-wires = 自由接线
+zone-channels-auto = 自动
+zone-channels-custom = 自定义接线
+zone-channels-count = { $count } 台已设置
+zone-channels-muted-count = { $count } 台静音
+zone-channels-restore = 恢复自动
+zone-channels-bus = 区域输出
+zone-channels-devices = 设备输入
+zone-channels-input = { $name } 输入 { $number }
+zone-channels-stereo = 立体声
+zone-channels-original = 原始声道
+zone-channels-L = 左声道
+zone-channels-R = 右声道
+zone-channels-FL = 前左
+zone-channels-FR = 前右
+zone-channels-FC = 中置
+zone-channels-LFE = 低频效果
+zone-channels-SL = 侧左
+zone-channels-SR = 侧右
+zone-channels-BL = 后左
+zone-channels-BR = 后右
+zone-channels-join = 、
+zone-channels-muted-device = 声道静音
+zone-channels-silent = 静音
+zone-channels-unknown = 暂无通道信息
+zone-channels-missing = 暂不可用
+zone-channels-hint = 点选声道和输入来接线，重复点选可断开
+zone-channels-select-input = 点选输入接通或断开{ $source }
+zone-channels-select-source = 可选多个声道，自动平均混合
+zone-channels-save-sync = 保存并重新同步
+zone-channels-saved = 声道映射已保存
+zone-channels-read-failed = 未能读取设备通道，请重试
+zone-channels-save-failed = 未能保存声道映射，请重试
+
 audio-path-title = 音频链路
+audio-path-host = 区域主控
+audio-path-convert = 转换
+audio-path-convert-send = 转换并传输
 audio-path-source = 音源
 audio-path-lossy = 有损
 audio-path-transcode = 有损转码

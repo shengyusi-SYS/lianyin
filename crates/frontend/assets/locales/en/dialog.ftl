@@ -26,6 +26,9 @@ button-import = Import
 # Folder browser
 folder-browser-title = Select folder
 folder-browser-title-file = Select file
+folder-browser-title-cue = Choose a CUE sheet
+folder-browser-cue-hint = The CUE sheet and its single FLAC file must be in the same folder.
+folder-browser-no-cue = No CUE sheets in this folder
 folder-browser-storage = Storage
 folder-browser-root-home = Home folder
 folder-browser-root-music = Music
@@ -42,7 +45,7 @@ folder-browser-title-playlist = Choose playlist
 folder-browser-select-external = Add selected directory
 folder-browser-no-subdirectories = There are no subfolders here. You can choose this folder.
 folder-browser-already-added = This folder is already in your music library.
-folder-browser-empty = This folder is empty
+folder-browser-empty = No matching files in this folder
 
 # Direct-connect dialog
 direct-dialog-title = Add device manually

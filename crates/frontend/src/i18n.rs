@@ -161,18 +161,6 @@ fn load_ftl_source(locale: &str, file: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn forbidden_phrases_zh() -> [String; 3] {
-        [
-            "授予".to_string() + "我的",
-            "授权".to_string() + "我",
-            "对方".to_string() + "授权" + "我",
-        ]
-    }
-
-    fn forbidden_phrases_en() -> [String; 2] {
-        ["grant".to_string() + "ed to me", "grant".to_string() + "ed by"]
-    }
-
     #[test]
     fn resolve_locale_maps_zh_variants_to_zhcn() {
         assert_eq!(resolve_locale("zh-CN"), "zh-CN");
@@ -243,54 +231,25 @@ mod tests {
     }
 
     #[test]
-    fn accessible_remove_copy_describes_request_not_completed_revocation_in_zh() {
-        let i18n = build_i18n("zh-CN");
-        let label = i18n.t("settings-network-accessible-remove-label");
-        let detail = i18n.t("settings-network-accessible-remove-detail");
+    fn giving_up_access_requests_revocation_without_claiming_it_has_completed() {
         let mut args = FluentArgs::new();
         args.set("name", "Peer A");
-        let confirm_body = i18n.t_args("settings-network-accessible-remove-confirm-body", &args);
-        let granted_title = i18n.t("settings-network-granted-title");
-
-        assert_eq!(label, "移除");
-        assert!(detail.contains("停止在本机使用此访问"));
-        assert!(detail.contains("请求撤回这份访问"));
-        assert!(confirm_body.contains("停止在本机使用“Peer A”的访问"));
-        assert!(confirm_body.contains("请求撤回这份访问"));
-        assert!(!confirm_body.contains("已撤回"));
-        assert_eq!(granted_title, "我已授权的权限");
-        for phrase in forbidden_phrases_zh() {
-            assert!(!detail.contains(&phrase));
-            assert!(!confirm_body.contains(&phrase));
-            assert!(!granted_title.contains(&phrase));
-        }
-    }
-
-    #[test]
-    fn accessible_remove_copy_describes_request_not_completed_revocation_in_en() {
-        let i18n = build_i18n("en");
-        let label = i18n.t("settings-network-accessible-remove-label");
-        let detail = i18n.t("settings-network-accessible-remove-detail");
-        let mut args = FluentArgs::new();
-        args.set("name", "Peer A");
-        let confirm_body = i18n.t_args("settings-network-accessible-remove-confirm-body", &args);
-        let granted_title = i18n.t("settings-network-granted-title");
-        let label = label.to_lowercase();
-        let detail = detail.to_lowercase();
-        let confirm_body = confirm_body.to_lowercase();
-        let granted_title = granted_title.to_lowercase();
-
-        assert_eq!(label, "remove");
-        assert!(detail.contains("stop using this access on this device"));
-        assert!(detail.contains("request that the access be revoked"));
-        assert!(confirm_body.contains("stop using access to “peer a” on this device"));
-        assert!(confirm_body.contains("request that the access be revoked"));
-        assert!(!confirm_body.contains("already revoked"));
-        assert_eq!(granted_title, "permissions i granted");
-        for phrase in forbidden_phrases_en() {
-            assert!(!detail.contains(&phrase));
-            assert!(!confirm_body.contains(&phrase));
-            assert!(!granted_title.contains(&phrase));
+        for (locale, title, action, request, completed) in [
+            ("zh-CN", "我获得的权限", "放弃访问", "请求撤回这份访问", "已撤回"),
+            (
+                "en",
+                "Permissions I received",
+                "Give up access",
+                "request that the access be revoked",
+                "already revoked",
+            ),
+        ] {
+            let i18n = build_i18n(locale);
+            assert_eq!(i18n.t("settings-network-granted-title"), title);
+            assert_eq!(i18n.t("settings-network-accessible-remove-label"), action);
+            assert!(i18n.t("settings-network-accessible-remove-detail").contains(request));
+            let body = i18n.t_args("settings-network-accessible-remove-confirm-body", &args);
+            assert!(body.contains("Peer A") && body.contains(request) && !body.contains(completed));
         }
     }
 

@@ -344,7 +344,6 @@ pub(crate) fn drive_host_exit(world: &mut World) {
         world.spawn((
             ChildOf(force_container),
             Text::new(hint),
-            ui_widget::ThemedText,
             TextFont {
                 font_size: bevy::text::FontSize::Px(14.0),
                 ..default()

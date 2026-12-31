@@ -99,8 +99,8 @@ pub(crate) fn build_collected(world: &mut World, parent: Entity, args: &PageArgs
     }
 }
 
+use crate::ui::catalog_refresh::CatalogCountText;
 pub(super) use crate::ui::widget::catalog_preview::track_count;
-use crate::ui::widget::pooled_card_grid::{CardItem, detail_route_for_card};
 pub(super) use index::preview_albums;
 use index::{IndexPreview, Section};
 
@@ -108,6 +108,7 @@ use index::{IndexPreview, Section};
 struct PreviewSlots {
     track_count: Entity,
     play: Entity,
+    open_songs: Entity,
     collected: preview::CollectedCard,
     songs: Entity,
     albums: Entity,
@@ -143,7 +144,7 @@ fn update_play_all(
     if buttons.is_empty() {
         return;
     }
-    let allowed = crate::ui::observer::cache_actions::can_play(cache.as_deref());
+    let allowed = crate::ui::observer::file_actions::can_play(cache.as_deref());
     for (entity, button, disabled) in &buttons {
         let playable = allowed
             && (pages.get(button.0).is_ok_and(|rows| !rows.items.is_empty())
@@ -233,37 +234,6 @@ pub(super) fn catalog_workspace() -> Node {
     }
 }
 
-pub(super) fn catalog_header() -> (Node, ViewportWidthLayout) {
-    (
-        Node {
-            width: Val::Percent(100.0),
-            min_height: Val::Px(72.0),
-            align_items: AlignItems::Center,
-            column_gap: Val::Px(4.0),
-            padding: UiRect::axes(Val::Px(16.0), Val::Px(12.0)),
-            flex_shrink: 0.0,
-            ..default()
-        },
-        ViewportWidthLayout(|node, width, size| {
-            let gutter = crate::ui::layout::ordinary_page_inset(width, size);
-            node.padding.left = Val::Px(gutter);
-            node.padding.right = Val::Px(gutter);
-        }),
-    )
-}
-
-pub(super) fn catalog_heading() -> Node {
-    Node {
-        flex_grow: 1.0,
-        min_width: Val::ZERO,
-        flex_basis: Val::ZERO,
-        overflow: Overflow::clip_x(),
-        flex_direction: FlexDirection::Column,
-        row_gap: Val::Px(3.0),
-        ..default()
-    }
-}
-
 pub(super) fn catalog_tab_row() -> (Node, ViewportWidthLayout) {
     (
         Node {
@@ -277,23 +247,6 @@ pub(super) fn catalog_tab_row() -> (Node, ViewportWidthLayout) {
             node.margin.left = Val::Px(gutter);
             node.margin.right = Val::Px(gutter);
         }),
-    )
-}
-
-pub(super) fn catalog_sort_button(i18n: &I18n, icons: &SvgIconsArc) -> impl Bundle + use<> {
-    (
-        ds::icon_button_root(i18n.t("sort-dialog-title"), ButtonKind::Ghost),
-        Node::default(),
-        children![(
-            icons.arrow_down_wide_narrow(),
-            Node {
-                width: Val::Px(20.0),
-                height: Val::Px(20.0),
-                ..default()
-            },
-            TextColor::default(),
-            Pickable::IGNORE,
-        )],
     )
 }
 
@@ -367,14 +320,8 @@ pub(super) fn reconcile_catalog_related_cards(
     border_radius: Val,
     fallback: UiSvg,
 ) {
-    let previous: Vec<_> = world
-        .get::<Children>(strip)
-        .into_iter()
-        .flat_map(Children::iter)
-        .collect();
-    let mut existing: std::collections::HashMap<_, _> = previous
-        .iter()
-        .filter_map(|&card| Some((world.get::<PageLink>(card)?.location()?.clone(), card)))
+    let mut existing: std::collections::HashMap<_, _> = ui_widget::retained::rows::<PageLink>(world, strip)
+        .filter_map(|(entity, link)| Some((link.location()?.clone(), entity)))
         .collect();
     let mut ordered = Vec::with_capacity(cards.len());
     for card in cards {
@@ -405,20 +352,12 @@ pub(super) fn reconcile_catalog_related_cards(
         };
         ordered.push(entity);
     }
-    if previous != ordered {
-        let focus_target = world
-            .get::<Children>(panel)
-            .into_iter()
-            .flat_map(Children::iter)
-            .find(|&child| world.get::<ui_widget::CollapsibleHeader>(child).is_some())
-            .unwrap_or(panel);
-        let retained: std::collections::HashSet<_> = ordered.iter().copied().collect();
-        for entity in previous.into_iter().filter(|entity| !retained.contains(entity)) {
-            ui_widget::focus::leave_subtree(world, entity, focus_target);
-            world.despawn(entity);
-        }
-        world.entity_mut(strip).replace_children(&ordered);
-    }
+    ui_widget::retained::sync_with(world, strip, &ordered, |world, row| {
+        let target = ui_widget::retained::rows::<ui_widget::CollapsibleHeader>(world, panel)
+            .next()
+            .map_or(panel, |(entity, _)| entity);
+        ui_widget::focus::leave_subtree(world, row, target);
+    });
 }
 
 pub(super) fn set_catalog_text(world: &mut World, entity: Entity, value: String) {
@@ -508,44 +447,12 @@ fn catalog_related_card(
     )
 }
 
-pub(super) fn catalog_title(title: String) -> impl Bundle {
+pub(super) fn catalog_empty_viewport() -> impl Bundle {
     (
-        Text::new(title),
-        TextLayout::no_wrap(),
-        ClassList::new("ordinary-catalog-title"),
-        ui_widget::ui_text_font(20.0).with_font_weight(FontWeight::SEMIBOLD),
-        LineHeight::RelativeToFont(1.22),
-        Node {
-            overflow: Overflow::clip(),
-            ..default()
-        },
-        ThemeTextColor(tokens::TEXT_PRIMARY),
-    )
-}
-
-pub(super) fn catalog_hero_title(title: String) -> impl Bundle {
-    (Text(title), ClassList::new("ordinary-catalog-hero-title"))
-}
-
-pub(super) fn catalog_back(i18n: &I18n, icons: &SvgIconsArc) -> impl Bundle + use<> {
-    (
-        Name::new("catalog-back"),
-        ds::icon_button_root(i18n.t("library-detail-back"), ButtonKind::Ghost),
-        PageLink::back(),
-        Node {
-            margin: UiRect::left(Val::Px(-8.0)),
-            ..default()
-        },
-        children![(
-            icons.chevron_left(),
-            TextColor::default(),
-            Pickable::IGNORE,
-            Node {
-                width: Val::Px(20.0),
-                height: Val::Px(20.0),
-                ..default()
-            }
-        )],
+        crate::ui::catalog_refresh::CatalogEmptyState,
+        catalog_scroll_style(),
+        crate::ui::layout::ShellScrollEnd(24.0),
+        ui_widget::EnhancedScroll,
     )
 }
 
@@ -556,18 +463,14 @@ pub(super) fn catalog_scroll_style() -> (Node, ViewportWidthLayout) {
             flex_grow: 1.0,
             flex_shrink: 1.0,
             flex_basis: Val::ZERO,
-            padding: UiRect::new(Val::Px(16.0), Val::Px(26.0), Val::Px(4.0), Val::ZERO),
+            padding: UiRect::new(Val::Px(16.0), Val::Px(16.0), Val::Px(4.0), Val::ZERO),
             overflow: Overflow {
                 x: OverflowAxis::Hidden,
                 y: OverflowAxis::Scroll,
             },
             ..default()
         },
-        ViewportWidthLayout(|node, width, size| {
-            let gutter = crate::ui::layout::ordinary_page_inset(width, size);
-            node.padding.left = Val::Px(gutter);
-            node.padding.right = Val::Px(gutter + 10.0);
-        }),
+        crate::ui::layout::ordinary_page_padding(),
     )
 }
 
@@ -587,16 +490,26 @@ pub(super) fn catalog_track_summary(i18n: &I18n, count: usize, duration_ms: u64)
     }
 }
 
-pub(super) fn update_category_count(world: &mut World, root: Entity, count: usize, key: &str) {
-    let value = category_count(world.resource::<I18n>(), count, key);
-    for entity in crate::ui::catalog_refresh::descendants(world, root) {
-        if world
-            .get::<crate::ui::catalog_refresh::CatalogCountText>(entity)
-            .is_some()
-            && let Some(mut text) = world.get_mut::<Text>(entity)
-            && text.0 != value
-        {
-            text.0 = value.clone();
+pub(super) fn category_count_label(i18n: &I18n, count: usize, key: &'static str) -> impl Bundle + use<> {
+    (
+        CatalogCountText { key, value: count },
+        Text::new(category_count(i18n, count, key)),
+        ui_widget::ui_text_font(13.0),
+        LineHeight::RelativeToFont(1.5),
+        ThemeTextColor(tokens::TEXT_MUTED),
+    )
+}
+
+pub(super) fn update_category_count(world: &mut World, parts: &[Entity], count: usize) {
+    for &entity in parts {
+        let Some(mut current) = world.get_mut::<CatalogCountText>(entity) else {
+            continue;
+        };
+        if current.value != count {
+            current.value = count;
+            let key = current.key;
+            let value = category_count(world.resource::<I18n>(), count, key);
+            set_catalog_text(world, entity, value);
         }
     }
 }
@@ -624,11 +537,7 @@ pub(crate) fn build(world: &mut World, parent: Entity, _args: &PageArgs) -> Enti
                 },
                 ..default()
             },
-            ViewportWidthLayout(|node, width, viewport| {
-                let gutter = crate::ui::layout::ordinary_page_inset(width, viewport);
-                node.padding.left = Val::Px(gutter);
-                node.padding.right = Val::Px(gutter);
-            }),
+            crate::ui::layout::ordinary_page_padding(),
             ui_widget::EnhancedScroll,
         ))
         .id();
@@ -648,7 +557,14 @@ pub(crate) fn build(world: &mut World, parent: Entity, _args: &PageArgs) -> Enti
             }),
         ))
         .id();
-    let (heading, songs) = spawn_card(world, content, R_SONGS, i18n.t(view.title()), &icons, view.args());
+    let (
+        PreviewPanel {
+            heading,
+            action: open_songs,
+            ..
+        },
+        songs,
+    ) = spawn_card(world, content, R_SONGS, i18n.t(view.title()), &icons, view.args());
     let track_count = world
         .spawn((
             Text::default(),
@@ -663,13 +579,14 @@ pub(crate) fn build(world: &mut World, parent: Entity, _args: &PageArgs) -> Enti
         .spawn((
             Name::new("music_index_play_all"),
             CatalogPlayAll(page),
-            ds::icon_button_root(i18n.t("play-all"), ButtonKind::Secondary),
-            Node {
-                margin: UiRect::left(Val::Auto),
-                display: Display::None,
-                ..default()
-            },
-            children![ds::button_icon(icons.play_filled())],
+            ds::icon_button_bundle(i18n.t("play-all"), icons.play_filled(), ButtonKind::Secondary),
+            ui_widget::focus::flex_node(
+                Node {
+                    margin: UiRect::left(Val::Auto),
+                    ..default()
+                },
+                false,
+            ),
             bevy::ui_widgets::observe(
                 move |_: On<ui_widget::TapActivate>,
                       mut commands: Commands,
@@ -737,6 +654,7 @@ pub(crate) fn build(world: &mut World, parent: Entity, _args: &PageArgs) -> Enti
         slots: PreviewSlots {
             track_count,
             play,
+            open_songs,
             collected,
             songs,
             albums,
@@ -761,9 +679,9 @@ fn spawn_card(
     title: String,
     icons: &SvgIconsArc,
     args: PageArgs,
-) -> (Entity, Entity) {
+) -> (PreviewPanel, Entity) {
     let compact = matches!(route, R_ALBUMS | R_ARTISTS);
-    let (card, heading) = spawn_preview_panel(
+    let panel = spawn_preview_panel(
         world,
         parent,
         title,
@@ -780,12 +698,12 @@ fn spawn_card(
     };
     if route == R_SONGS {
         world
-            .entity_mut(heading)
+            .entity_mut(panel.heading)
             .insert(ClassList::new("ordinary-music-songs-heading"));
     }
     let preview = world
         .spawn((
-            ChildOf(card),
+            ChildOf(panel.card),
             ClassList::new(preview_classes),
             Pickable::IGNORE,
             Node {
@@ -797,7 +715,14 @@ fn spawn_card(
             },
         ))
         .id();
-    (heading, preview)
+    (panel, preview)
+}
+
+pub(super) struct PreviewPanel {
+    pub card: Entity,
+    pub heading: Entity,
+    pub title: Entity,
+    action: Entity,
 }
 
 pub(super) fn spawn_preview_panel(
@@ -807,7 +732,7 @@ pub(super) fn spawn_preview_panel(
     link: PageLink,
     icons: &SvgIconsArc,
     compact: bool,
-) -> (Entity, Entity) {
+) -> PreviewPanel {
     let card = world
         .spawn((
             ChildOf(parent),
@@ -825,7 +750,7 @@ pub(super) fn spawn_preview_panel(
             },
         ))
         .id();
-    preview::spawn_category_hit(world, card, title.clone(), link);
+    let action = preview::spawn_category_hit(world, card, title.clone(), link);
     let heading = world
         .spawn((
             ChildOf(card),
@@ -838,25 +763,32 @@ pub(super) fn spawn_preview_panel(
                 column_gap: Val::Px(8.0),
                 ..default()
             },
-            children![
-                (
-                    Text::new(title),
-                    ClassList::new("ordinary-music-category-title"),
-                    TextLayout::no_wrap(),
-                    ui_widget::text_clip_node(),
-                    Pickable::IGNORE
-                ),
-                (
-                    icons.chevron_right(),
-                    ClassList::new("music-category-chevron"),
-                    icon_size(16.0),
-                    ThemeTextColor(tokens::TEXT_MUTED),
-                    Pickable::IGNORE
-                )
-            ],
         ))
         .id();
-    (card, heading)
+    let title = world
+        .spawn((
+            ChildOf(heading),
+            Text::new(title),
+            ClassList::new("ordinary-music-category-title"),
+            TextLayout::no_wrap(),
+            ui_widget::text_clip_node(),
+            Pickable::IGNORE,
+        ))
+        .id();
+    world.spawn((
+        ChildOf(heading),
+        icons.chevron_right(),
+        ClassList::new("music-category-chevron"),
+        icon_size(16.0),
+        ThemeTextColor(tokens::TEXT_MUTED),
+        Pickable::IGNORE,
+    ));
+    PreviewPanel {
+        card,
+        heading,
+        title,
+        action,
+    }
 }
 
 fn present(world: &mut World, page: Entity, section: Section, preview: IndexPreview) {
@@ -889,9 +821,7 @@ fn present(world: &mut World, page: Entity, section: Section, preview: IndexPrev
         }
         IndexPreview::Songs(mut tracks) => {
             let first = tracks.as_mut().and_then(|preview| preview.first.take());
-            if let Some(mut node) = world.get_mut::<Node>(slots.play) {
-                node.display = if first.is_some() { Display::Flex } else { Display::None };
-            }
+            ui_widget::focus::set_flex(world, slots.play, first.is_some(), slots.open_songs);
             world.get_mut::<MusicIndex>(page).unwrap().first = first;
             let count = tracks
                 .as_ref()
@@ -928,11 +858,12 @@ fn present(world: &mut World, page: Entity, section: Section, preview: IndexPrev
                     .items
                     .into_iter()
                     .map(|album| {
-                        let album = super::albums::album_card_item(album, &unknown);
-                        let link = detail_link(&CardItem::Album(album.clone()));
-                        let id = album.catalog.as_ref().map_or_else(
+                        let album = super::albums::album_card_item(album, &unknown, "");
+                        let (route, args) = album.route();
+                        let link = PageLink::push(page_location(route, args));
+                        let id = album.catalog.filter(|object| !object.object_id.is_empty()).map_or_else(
                             || format!("{}\0{}", album.album_name, album.album_artist),
-                            |object| object.object_id.clone(),
+                            |object| object.object_id,
                         );
                         PreviewRow::new(
                             id,
@@ -955,11 +886,12 @@ fn present(world: &mut World, page: Entity, section: Section, preview: IndexPrev
                     .into_iter()
                     .map(|artist| {
                         let artist = super::artists::artist_card_item_from_info(artist, &unknown);
-                        let link = detail_link(&CardItem::Artist(artist.clone()));
+                        let (route, args) = artist.route();
+                        let link = PageLink::push(page_location(route, args));
                         let id = artist
                             .catalog
-                            .as_ref()
-                            .map_or_else(|| artist.artist_name.clone(), |object| object.object_id.clone());
+                            .filter(|object| !object.object_id.is_empty())
+                            .map_or_else(|| artist.artist_name, |object| object.object_id);
                         PreviewRow::new(
                             id,
                             artist.name,
@@ -1074,11 +1006,6 @@ fn render_library_previews(world: &mut World, page: Entity, parent: Entity, i18n
         rows,
         message.map(|text| (text, "ordinary-music-preview-empty")),
     );
-}
-
-fn detail_link(item: &CardItem) -> PageLink {
-    let (route, args) = detail_route_for_card(item);
-    PageLink::push(page_location(route, args))
 }
 
 fn icon_size(size: f32) -> Node {

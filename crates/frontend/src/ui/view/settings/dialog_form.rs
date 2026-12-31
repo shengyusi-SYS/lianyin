@@ -1,32 +1,6 @@
-//! Locate the fields and receipt target of the settings dialog being submitted.
-use bevy::{ecs::system::SystemParam, prelude::*, ui::InteractionDisabled};
-use ui_widget::{DialogOverlay, RequestDialogClose, TextInputValue};
-
-#[derive(SystemParam)]
-pub(in crate::ui::view) struct DialogForm<'w, 's> {
-    parents: Query<'w, 's, &'static ChildOf>,
-    children: Query<'w, 's, &'static Children>,
-    overlays: Query<'w, 's, (), With<DialogOverlay>>,
-    inputs: Query<'w, 's, &'static TextInputValue>,
-}
-
-impl DialogForm<'_, '_> {
-    pub(super) fn field(&self, button: Entity, matches: impl FnMut(&Entity) -> bool) -> Option<Entity> {
-        let overlay = self.overlay(button)?;
-        self.children.iter_descendants(overlay).find(matches)
-    }
-
-    pub(super) fn overlay(&self, control: Entity) -> Option<Entity> {
-        self.parents
-            .iter_ancestors(control)
-            .find(|entity| self.overlays.contains(*entity))
-    }
-
-    pub(in crate::ui::view) fn text(&self, button: Entity) -> Option<&str> {
-        let entity = self.field(button, |entity| self.inputs.contains(*entity))?;
-        Some(self.inputs.get(entity).ok()?.0.as_str())
-    }
-}
+//! Route settings submission results to the original button or close its dialog.
+use bevy::{prelude::*, ui::InteractionDisabled};
+use ui_widget::RequestDialogClose;
 
 pub(in crate::ui::view) fn finish_submit(world: &mut World, button: Entity, error: Option<&str>) {
     let Ok(mut submit) = world.get_entity_mut(button) else {
@@ -76,6 +50,7 @@ mod tests {
         },
     };
     use ui_widget::design_system::OpenOverlays;
+    use ui_widget::{DialogOverlay, TextInputValue};
 
     #[derive(Resource, Default)]
     struct Tasks(Vec<AsyncTask>);
@@ -455,7 +430,7 @@ mod tests {
             let i18n = world.resource::<crate::i18n::I18n>().clone();
             let pending = world
                 .spawn(network::onboarding_remote_clients_region(
-                    Vec::new(),
+                    Default::default(),
                     Vec::new(),
                     CommercialAccessView::Active,
                     network::DeviceListState {

@@ -6,11 +6,14 @@ use super::card::{
 };
 use super::{FavoriteMusiclistManualSyncUiState, musiclist_grid};
 use crate::ui::view::musiclist_detail_dialog::{MusiclistDetailDialogTarget, OpenMusiclistDetailDialog};
+use crate::ui::{
+    source_label::SourceLabel,
+    widget::{card_grid::CardGrid, empty_state},
+};
 use crate::{i18n::I18n, plugin::svg_icon::SvgIconsArc};
 use bevy::{prelude::*, ui::InteractionDisabled};
 use lianyin_share::structs::invoke::FavoritedMusiclistInfo;
-use std::collections::HashMap;
-use ui_widget::{TapActivate, ThemeTextColor, controls::toast::ShowToast, tokens};
+use ui_widget::{TapActivate, ThemeTextColor, controls::toast::ShowToast, design_system as ds, retained, tokens};
 
 #[derive(Component, PartialEq, Eq)]
 struct PageCard {
@@ -19,25 +22,17 @@ struct PageCard {
     favorited: bool,
 }
 #[derive(Component)]
-struct PageGrid;
-#[derive(Component)]
-struct FavoriteEmpty;
-#[derive(Component)]
 struct OriginText;
 #[derive(Component)]
 struct DetailButton(Entity);
 #[derive(Component)]
 struct SyncButton(Entity);
 #[derive(Component, PartialEq, Eq)]
-struct Actions {
-    action: Option<FavoriteCardAction>,
-    caption: Option<String>,
-}
+struct Actions(Option<FavoriteCardAction>);
 struct CardData {
     body: MusiclistCardDisplayData,
-    origin: Option<String>,
-    source_label: crate::ui::source_label::SourceLabel,
-    actions: Actions,
+    origin: Option<SourceLabel>,
+    action: Option<FavoriteCardAction>,
     busy: bool,
 }
 
@@ -93,16 +88,16 @@ pub(super) fn update_local_cards(
     icons: SvgIconsArc,
     mobile: bool,
 ) {
+    if data.is_empty() {
+        empty_state::show_message(world, content, "musiclist-empty-local", None);
+        return;
+    }
     let data = data
         .into_iter()
         .map(|body| CardData {
             body,
             origin: None,
-            source_label: Default::default(),
-            actions: Actions {
-                action: None,
-                caption: None,
-            },
+            action: None,
             busy: false,
         })
         .collect();
@@ -117,86 +112,27 @@ pub(super) fn update_favorited_cards(
     i18n: &I18n,
 ) {
     if favorites.is_empty() {
-        let empty = world.get::<Children>(content).and_then(|children| {
-            children
-                .iter()
-                .find(|child| world.get::<FavoriteEmpty>(*child).is_some())
-        });
-        let caption = i18n.t("musiclist-empty");
-        if let Some(empty) = empty {
-            let text = world
-                .get::<Children>(empty)
-                .and_then(|children| children.iter().find(|child| world.get::<Text>(*child).is_some()));
-            if let Some(text) = text {
-                if let Some(mut current) = world.get_mut::<Text>(text) {
-                    if current.0 != caption {
-                        current.0 = caption;
-                    }
-                }
-            }
-        } else {
-            world.entity_mut(content).despawn_children();
-            world.spawn((
-                ChildOf(content),
-                FavoriteEmpty,
-                Node {
-                    flex_direction: FlexDirection::Column,
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::Center,
-                    padding: UiRect::vertical(Val::Px(64.0)),
-                    row_gap: Val::Px(16.0),
-                    column_gap: Val::Px(16.0),
-                    ..default()
-                },
-                children![
-                    (
-                        icons.heart(),
-                        Node {
-                            width: Val::Px(56.0),
-                            height: Val::Px(56.0),
-                            ..default()
-                        },
-                        ThemeTextColor(tokens::TEXT_MUTED)
-                    ),
-                    (
-                        Text::new(caption),
-                        TextFont {
-                            font_size: bevy::text::FontSize::Px(14.0),
-                            ..default()
-                        },
-                        ThemeTextColor(tokens::TEXT_MUTED)
-                    ),
-                ],
-            ));
-        }
+        empty_state::show_message(world, content, "musiclist-empty", None);
         return;
     }
+    let mut placeholder = fluent_bundle::FluentArgs::new();
+    placeholder.set("name", "{source}");
+    let template = i18n.t_args("musiclist-from-source", &placeholder);
+    let (prefix, suffix) = template.split_once("{source}").unwrap_or(("", ""));
     let data = favorites
         .iter()
         .map(|favorite| {
-            let action = favorite_card_action(&favorite.sync_meta);
-            let caption = match action {
-                Some(FavoriteCardAction::SourceDeleted) => Some(i18n.t("musiclist-favorite-source-deleted")),
-                _ => None,
-            };
-            let mut args = fluent_bundle::FluentArgs::new();
-            args.set("name", favorite.source.origin_display_name.clone());
             let busy = world
                 .get_resource::<FavoriteMusiclistManualSyncUiState>()
                 .is_some_and(|state| state.in_flight.contains(&favorite.meta.music_list.id));
             CardData {
                 body: super::loaders::favorited_musiclist_card_display_data(favorite, i18n),
-                origin: Some(i18n.t_args("musiclist-from-source", &args)),
-                source_label: {
-                    let mut placeholder = fluent_bundle::FluentArgs::new();
-                    placeholder.set("name", "{source}");
-                    let template = i18n.t_args("musiclist-from-source", &placeholder);
-                    let (prefix, suffix) = template.split_once("{source}").unwrap_or(("", ""));
-                    crate::ui::source_label::SourceLabel::source(&favorite.source)
+                origin: Some(
+                    SourceLabel::source(&favorite.source)
                         .prefix(prefix.into())
-                        .suffix(suffix.into())
-                },
-                actions: Actions { action, caption },
+                        .suffix(suffix.into()),
+                ),
+                action: favorite_card_action(&favorite.sync_meta),
                 busy,
             }
         })
@@ -204,28 +140,20 @@ pub(super) fn update_favorited_cards(
     update_cards(world, content, data, icons, mobile);
 }
 
-fn grid(world: &mut World, content: Entity, mobile: bool) -> Option<Entity> {
-    let viewport = world
-        .get::<Children>(content)
-        .and_then(|children| children.iter().find(|child| world.get::<PageGrid>(*child).is_some()));
-    Some(viewport.unwrap_or_else(|| {
-        world.entity_mut(content).despawn_children();
-        world.spawn((ChildOf(content), PageGrid, musiclist_grid(mobile))).id()
-    }))
+pub(super) fn grid(world: &mut World, content: Entity, mobile: bool) -> Entity {
+    let mounted = retained::rows::<CardGrid>(world, content)
+        .next()
+        .map(|(entity, _)| entity);
+    mounted.unwrap_or_else(|| {
+        let grid = world.spawn(musiclist_grid(mobile)).id();
+        retained::sync(world, content, &[grid], content);
+        grid
+    })
 }
+
 fn update_cards(world: &mut World, content: Entity, data: Vec<CardData>, icons: SvgIconsArc, mobile: bool) {
-    let Some(grid) = grid(world, content, mobile) else {
-        return;
-    };
-    let old_order: Vec<_> = world
-        .get::<Children>(grid)
-        .into_iter()
-        .flat_map(|children| children.iter())
-        .collect();
-    let mut old: HashMap<_, _> = old_order
-        .iter()
-        .filter_map(|entity| world.get::<PageCard>(*entity).map(|card| (card.id.clone(), *entity)))
-        .collect();
+    let grid = grid(world, content, mobile);
+    let mut old = retained::by_key(world, grid, |card: &PageCard| card.id.clone());
     let mut order = Vec::with_capacity(data.len());
     for data in data {
         let page = PageCard {
@@ -246,17 +174,14 @@ fn update_cards(world: &mut World, content: Entity, data: Vec<CardData>, icons: 
                 if world.get::<super::card::MusiclistCardTarget>(child).is_some() {
                     patch_musiclist_card(world, child, &data.body);
                 }
-                if world.get::<OriginText>(child).is_some() {
-                    if data.origin.is_some() {
-                        let origin = data.source_label.text(world);
-                        if world.get::<crate::ui::source_label::SourceLabel>(child) != Some(&data.source_label) {
-                            world.entity_mut(child).insert(data.source_label.clone());
-                        }
-                        if let Some(mut text) = world.get_mut::<Text>(child) {
-                            if text.0 != origin {
-                                text.0 = origin;
-                            }
-                        }
+                if world.get::<OriginText>(child).is_some()
+                    && let Some(source) = &data.origin
+                    && world.get::<SourceLabel>(child) != Some(source)
+                {
+                    let text = source.text(world);
+                    world.entity_mut(child).insert(source.clone());
+                    if let Some(mut current) = world.get_mut::<Text>(child) {
+                        current.set_if_neq(Text::new(text));
                     }
                 }
                 if world.get::<MusiclistCardControl>(child).is_some() {
@@ -291,8 +216,8 @@ fn update_cards(world: &mut World, content: Entity, data: Vec<CardData>, icons: 
                 world.spawn((
                     ChildOf(entity),
                     OriginText,
-                    data.source_label.clone(),
-                    Text::new(origin.clone()),
+                    origin.clone(),
+                    Text::new(origin.text(world)),
                     (
                         Node {
                             padding: UiRect::horizontal(Val::Px(2.0)),
@@ -333,101 +258,86 @@ fn update_cards(world: &mut World, content: Entity, data: Vec<CardData>, icons: 
                     .entity_mut(entity)
                     .insert(bevy_flair::prelude::ClassList::new("ordinary-local-musiclist"));
             }
+            world.spawn((
+                ChildOf(controls),
+                DetailButton(entity),
+                Name::new("musiclist_card_more"),
+                Node {
+                    margin: UiRect::left(if data.origin.is_some() { Val::Auto } else { Val::ZERO }),
+                    ..default()
+                },
+                ds::icon_button_bundle(
+                    world.resource::<I18n>().t("musiclist-detail"),
+                    icons.more(),
+                    ds::ButtonKind::Ghost,
+                ),
+                bevy::ui_widgets::observe(open_detail),
+            ));
             update_actions(world, controls, entity, &data, &icons);
             entity
         };
         order.push(entity);
     }
-    for (_, entity) in old {
-        world.despawn(entity);
-    }
-    if old_order != order {
-        world.entity_mut(grid).replace_children(&order);
-    }
+    retained::sync(world, grid, &order, grid);
 }
 fn update_actions(world: &mut World, controls: Entity, owner: Entity, data: &CardData, icons: &SvgIconsArc) {
-    if world.get::<Actions>(controls) != Some(&data.actions) {
-        world.entity_mut(controls).despawn_children();
-        match data.actions.action {
+    if world.get::<Actions>(controls).and_then(|current| current.0) != data.action {
+        let Some((detail, _)) = retained::rows::<DetailButton>(world, controls).next() else {
+            return;
+        };
+        let mut order = Vec::with_capacity(3);
+        match data.action {
             Some(FavoriteCardAction::Refreshable) => {
-                world.spawn((
-                    ChildOf(controls),
-                    SyncButton(owner),
-                    ui_widget::design_system::icon_button_root(
-                        world.resource::<I18n>().t("musiclist-sync"),
-                        ui_widget::design_system::ButtonKind::Ghost,
-                    ),
-                    children![ui_widget::design_system::button_icon(icons.refresh_cw())],
-                    bevy::ui_widgets::observe(sync_favorite),
-                ));
+                order.push(
+                    world
+                        .spawn((
+                            SyncButton(owner),
+                            ds::icon_button_bundle(
+                                world.resource::<I18n>().t("musiclist-sync"),
+                                icons.refresh_cw(),
+                                ds::ButtonKind::Ghost,
+                            ),
+                            bevy::ui_widgets::observe(sync_favorite),
+                        ))
+                        .id(),
+                );
             }
             Some(FavoriteCardAction::SourceDeleted) => {
-                world.spawn((
-                    ChildOf(controls),
-                    icons.info(),
-                    Node {
-                        width: Val::Px(14.0),
-                        height: Val::Px(14.0),
-                        ..default()
-                    },
-                    ThemeTextColor(tokens::TEXT_MUTED),
-                ));
-                world.spawn((
-                    ChildOf(controls),
-                    Text::new(data.actions.caption.clone().unwrap_or_default()),
-                    TextFont {
-                        font_size: bevy::text::FontSize::Px(10.0),
-                        ..default()
-                    },
-                    ThemeTextColor(tokens::TEXT_MUTED),
-                ));
+                order.push(
+                    world
+                        .spawn((
+                            icons.info(),
+                            Node {
+                                width: px(14),
+                                height: px(14),
+                                ..default()
+                            },
+                            ThemeTextColor(tokens::TEXT_MUTED),
+                        ))
+                        .id(),
+                );
+                order.push(
+                    world
+                        .spawn((
+                            Text::new(world.resource::<I18n>().t("musiclist-favorite-source-deleted")),
+                            ui_widget::ui_text_font(10.0),
+                            ThemeTextColor(tokens::TEXT_MUTED),
+                        ))
+                        .id(),
+                );
             }
             None => {}
         }
-        let detail_parent = if data.origin.is_some() {
-            world
-                .spawn((
-                    ChildOf(controls),
-                    Node {
-                        display: Display::Flex,
-                        margin: UiRect::left(Val::Auto),
-                        ..default()
-                    },
-                ))
-                .id()
-        } else {
-            controls
-        };
-        world.spawn((
-            ChildOf(detail_parent),
-            DetailButton(owner),
-            Name::new("musiclist_card_more"),
-            ui_widget::design_system::icon_button_root(
-                world.resource::<I18n>().t("musiclist-detail"),
-                ui_widget::design_system::ButtonKind::Ghost,
-            ),
-            Node::default(),
-            children![ui_widget::design_system::button_icon(icons.more())],
-            bevy::ui_widgets::observe(open_detail),
-        ));
-        world.entity_mut(controls).insert(Actions {
-            action: data.actions.action,
-            caption: data.actions.caption.clone(),
-        });
+        order.push(detail);
+        retained::sync(world, controls, &order, detail);
+        world.entity_mut(controls).insert(Actions(data.action));
     }
-    let buttons: Vec<_> = world
-        .get::<Children>(controls)
-        .into_iter()
-        .flat_map(|children| children.iter())
-        .filter(|child| world.get::<SyncButton>(*child).is_some())
-        .collect();
-    for button in buttons {
-        if world.get::<InteractionDisabled>(button).is_some() != data.busy {
-            if data.busy {
-                world.entity_mut(button).insert(InteractionDisabled);
-            } else {
-                world.entity_mut(button).remove::<InteractionDisabled>();
-            }
+    if data.action == Some(FavoriteCardAction::Refreshable) {
+        let button = retained::rows::<SyncButton>(world, controls)
+            .next()
+            .map(|(entity, _)| entity);
+        if let Some(button) = button {
+            ds::set_disabled(world, button, data.busy);
         }
     }
 }

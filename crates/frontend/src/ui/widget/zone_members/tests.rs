@@ -105,18 +105,37 @@ async fn joined_overview_renders_before_client_names() {
     app.init_asset::<SvgAsset>().add_observer(roster::refresh_section);
     let icons = Icons::new(app.world().resource::<AssetServer>().clone());
     app.insert_resource(ResSvgIcons { icons });
-    let i18n = app.world().resource::<I18n>().clone();
-    let list = app.world_mut().spawn_empty().id();
-    let progress = app.world_mut().spawn(Node::default()).id();
-    app.world_mut().spawn((
-        overview_section(&i18n),
-        JoinedZoneManagement {
-            incoming_requests: list,
-            progress,
-        },
-    ));
+    let overview = app.world_mut().spawn(Node::default()).id();
+    let group = app
+        .world_mut()
+        .spawn((
+            Node {
+                display: Display::None,
+                ..default()
+            },
+            ChildOf(overview),
+        ))
+        .id();
+    let management = JoinedZoneManagement {
+        overview,
+        incoming_requests: app.world_mut().spawn_empty().id(),
+        progress: app.world_mut().spawn(Node::default()).id(),
+    };
+    app.world_mut().spawn((Node::default(), ChildOf(group), management));
 
     app.world_mut().trigger(RefreshZoneClientMembers);
+    app.world_mut().flush();
+    let (run, mut rx) = task(&mut app);
+    let Ivk::GetJoinedZones(reply) = rx.recv().await.unwrap() else {
+        panic!()
+    };
+    reply.send(Err(anyhow::anyhow!("unavailable"))).unwrap();
+    run.await.unwrap().unwrap().apply(app.world_mut());
+    app.world_mut().flush();
+    let label = app.world().resource::<I18n>().t("zone-clients-refresh");
+    let retry = button(app.world_mut(), &label);
+    assert!(ui_widget::focus::is_displayed(app.world(), retry));
+    app.world_mut().trigger(TapActivate { entity: retry });
     app.world_mut().flush();
     let (run, mut rx) = task(&mut app);
     let Ivk::GetJoinedZones(reply) = rx.recv().await.unwrap() else {
@@ -144,6 +163,7 @@ async fn joined_overview_renders_before_client_names() {
             .iter(app.world())
             .any(|text| text.0 == "Living room")
     );
+    assert!(app.world().get_entity(retry).is_err());
     let unavailable = app.world().resource::<I18n>().t("zone-clients-unavailable");
     assert!(
         !app.world_mut()
@@ -153,16 +173,7 @@ async fn joined_overview_renders_before_client_names() {
         "an unread directory does not establish that the host is unavailable"
     );
 
-    let reopened = app
-        .world_mut()
-        .spawn((
-            overview_section(&i18n),
-            JoinedZoneManagement {
-                incoming_requests: list,
-                progress,
-            },
-        ))
-        .id();
+    let reopened = app.world_mut().spawn((Node::default(), management)).id();
     app.world_mut().trigger(RefreshZoneClientMembers);
     app.world_mut().flush();
     assert!(
@@ -659,6 +670,7 @@ async fn zone_shared_control_details_apply_membership_before_observation_and_cli
             members: Vec::new(),
             joins: vec![join],
             output_levels: Default::default(),
+            output_channels: Default::default(),
             output_device_names: HashMap::from([("speaker".into(), "Saved speaker".into())]),
         }))
         .unwrap();
@@ -752,22 +764,11 @@ async fn zone_shared_control_details_recover_after_initial_read_failure() {
         .id();
     let retry = app.world_mut().spawn(refresh_button(owner, "Refresh".into())).id();
     app.world_mut().entity_mut(refresh).add_child(retry);
-    let title = app
-        .world_mut()
-        .spawn((Text::new("Old dialog title"), dialog_surface::HeadingPart::Title))
-        .id();
-    let subtitle = app
-        .world_mut()
-        .spawn((Text::new("Old host"), dialog_surface::HeadingPart::Subtitle))
-        .id();
-    let header = app
-        .world_mut()
-        .spawn(ui_widget::DialogHeader)
-        .add_children(&[title, subtitle])
-        .id();
+    let title = app.world_mut().spawn(Text::new("Old dialog title")).id();
+    let subtitle = app.world_mut().spawn(Text::new("Old host")).id();
     app.world_mut()
-        .spawn(ui_widget::DialogContainer)
-        .add_children(&[header, owner]);
+        .spawn(dialog_surface::Heading { title, subtitle })
+        .add_child(owner);
     let (run, mut rx) = task(&mut app);
     let Ivk::GetLocalIdentity(reply) = rx.recv().await.unwrap() else {
         panic!("local identity request")
@@ -959,7 +960,7 @@ async fn zone_shared_control_details_recover_after_initial_read_failure() {
         membership_id: Uuid::from_u128(2),
         status: JoinedZoneStatus::Joined,
     }];
-    update_joined_names(world, &mut joined, &HashMap::from([(target.clone(), fresh)]));
+    update_joined_names(world, &mut joined, &HashMap::from([(target.clone(), fresh.into())]));
     assert_eq!(world.get::<Text>(remote_name).unwrap().0, "New name from host");
     assert_eq!(world.get::<Text>(local_name).unwrap().0, "Local name");
     assert_eq!(
@@ -973,7 +974,11 @@ async fn zone_shared_control_details_recover_after_initial_read_failure() {
         .clone();
     replacement.host_runtime_epoch = Uuid::from_u128(501);
     replacement.name = "New host name".into();
-    update_joined_names(world, &mut joined, &HashMap::from([(target.clone(), replacement)]));
+    update_joined_names(
+        world,
+        &mut joined,
+        &HashMap::from([(target.clone(), replacement.into())]),
+    );
     world.trigger(crate::ui::ui_event::ZoneSharedStateChanged { target: target.clone() });
     world.flush();
     assert_eq!(
@@ -1012,6 +1017,52 @@ async fn zone_shared_control_details_recover_after_initial_read_failure() {
 }
 
 #[test]
+fn zone_channels_preset_and_wiring_share_one_device_delta() {
+    use super::channels::draft::{Draft, Jack, Role};
+    use lianyin_share::structs::audio_format::ChannelSource::{Fc, L, R};
+    use serde_json::json;
+    let saved = serde_json::from_value(json!({"remote:office:speaker": {"3":["FC"]}})).unwrap();
+    let mut draft = Draft::new([("speaker", 2), ("remote:office:speaker", 0)], &saved);
+    let input = Jack::Input(0, 1.try_into().unwrap());
+    let absent = Jack::Input(1, 3.try_into().unwrap());
+
+    draft.assign(0, Role::Left);
+    draft.pick(input);
+    draft.pick(Jack::Source(R));
+    assert_eq!(draft.role(0), None);
+    assert_eq!(
+        serde_json::to_value(draft.changes()).unwrap(),
+        json!({"speaker":{"1":["L","R"],"2":["L"]}})
+    );
+    draft.pick(Jack::Source(R));
+    assert_eq!(draft.role(0), Some(Role::Left));
+    draft.pick(input);
+    draft.pick(Jack::Source(L));
+    draft.pick(input);
+    draft.pick(Jack::Input(0, 2.try_into().unwrap()));
+    assert_eq!(serde_json::to_value(draft.changes()).unwrap(), json!({"speaker":{}}));
+    assert!(draft.outputs[0].silent());
+    draft.assign(0, Role::Auto);
+    assert!(!draft.outputs[0].silent());
+    assert!(draft.changes().is_empty());
+
+    // An offline device with no width may only disconnect a saved port.
+    draft.pick(absent);
+    assert!(draft.changes().is_empty());
+    draft.pick(Jack::Source(Fc));
+    draft.pick(absent);
+    assert_eq!(
+        serde_json::to_value(draft.changes()).unwrap(),
+        json!({"remote:office:speaker":{}})
+    );
+    draft.assign(1, Role::Auto);
+    assert_eq!(
+        serde_json::to_value(draft.changes()).unwrap(),
+        json!({"remote:office:speaker":null})
+    );
+}
+
+#[test]
 fn zone_output_labels_prefer_current_names_then_saved_names_and_provider() {
     use lianyin_share::structs::player_state::{PlaybackState, ZoneInfo};
 
@@ -1038,6 +1089,7 @@ fn zone_output_labels_prefer_current_names_then_saved_names_and_provider() {
         members: Vec::new(),
         joins: Vec::new(),
         output_levels: Default::default(),
+        output_channels: Default::default(),
         output_device_names: HashMap::from([
             (saved_id.clone(), "Saved speaker".into()),
             (default_id.clone(), "Saved default".into()),
@@ -1050,14 +1102,7 @@ fn zone_output_labels_prefer_current_names_then_saved_names_and_provider() {
         let entity = world
             .spawn((
                 Text::new("Audio output"),
-                live_details::OutputLabel {
-                    target: target.clone(),
-                    device,
-                    cached_name: None,
-                    prefix: None,
-                    suffix: None,
-                    provider_name: None,
-                },
+                live_details::OutputLabel::new(target.clone(), device),
             ))
             .id();
         world.flush();
@@ -1083,21 +1128,8 @@ fn zone_output_labels_prefer_current_names_then_saved_names_and_provider() {
     });
     let current = spawn_label(app.world_mut(), saved_id.clone());
     assert_eq!(app.world().get::<Text>(current).unwrap().0, "Laptop:Current speaker");
-    let detail = app
-        .world_mut()
-        .spawn((
-            Text::new("Output"),
-            live_details::OutputLabel {
-                target,
-                device: saved_id,
-                cached_name: None,
-                prefix: None,
-                suffix: None,
-                provider_name: Some("Laptop".into()),
-            },
-        ))
-        .id();
-    app.world_mut().flush();
+    let detail = app.world_mut().spawn(Text::new("Output")).id();
+    live_details::OutputLabel::bind(app.world_mut(), detail, &target, &saved_id, Some("Laptop"), None);
     assert_eq!(app.world().get::<Text>(detail).unwrap().0, "Current speaker");
 }
 

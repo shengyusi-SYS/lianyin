@@ -9,6 +9,7 @@ pub(crate) use trace::overlay_reply;
 
 use super::http_range_reader::ReaderStatsSnapshot;
 use super::types::{LoadSource, RendererOutputScope};
+use lianyin_media::metadata::FileFormat;
 use lianyin_share::structs::{
     player_state::ZoneTransportPreference, resource::ResourceReadConstraint, sync_types::SyncSampleFormat,
 };
@@ -134,14 +135,6 @@ impl From<&LoadSource> for FileLocation {
         };
         Self { origin, resource }
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct FileFormat {
-    pub rate_hz: u32,
-    pub channels: u16,
-    pub layout: Option<symphonia::core::audio::Channels>,
-    pub source_bits: Option<u32>,
 }
 
 #[derive(Debug)]

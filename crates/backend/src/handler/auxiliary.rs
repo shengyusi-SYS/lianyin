@@ -2,15 +2,18 @@
 mod cover;
 mod repair;
 
-use super::Handler;
+use super::{
+    Handler,
+    cover_download::{DownloadOutcome, MAX_CONCURRENT},
+};
 use crate::db::sqlite_store::MusicLyricsRow;
 use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, stream};
 use lianyin_media::metadata::{AuxiliaryRequest, AuxiliaryResult};
 use lianyin_share::structs::{
-    emit::{EmitSenderTrait, MusicMetadataUpdatedMsg, RemoteCoversDownloadedMsg},
-    external_source::ExternalSourceKind,
-    invoke::EnsureCoversInvoke,
+    emit::{CoverDemand, EmitSenderTrait, MusicMetadataUpdatedMsg, RemoteCoversDownloadedMsg},
+    external_source::{ExternalSourceError, ExternalSourceKind},
+    invoke::{CoverTemporarilyUnavailable, EnsureCoversInvoke},
     lyrics::{LyricsStatus, MusicLyrics},
     music::MusicId,
     resource::{ResourceLocator, ResourceReadCandidate},
@@ -58,61 +61,97 @@ impl Handler {
     }
 
     pub async fn ensure_covers(&self, params: EnsureCoversInvoke) -> Result<()> {
-        let mut ids = params.music_ids.clone();
-        ids.extend(self.db.music_ids_for_auxiliary_covers(&params.cover_hashes)?);
-        ids.sort();
-        ids.dedup();
+        self.fill_covers(params).await.map(|_| ())
+    }
+
+    /// One job per requested reference, not per track sharing an album image.
+    /// The exact-entry reader also needs to distinguish a temporary miss from
+    /// absent artwork when replying to a joined device.
+    pub(super) async fn fill_covers(&self, params: EnsureCoversInvoke) -> Result<bool> {
         let enabled = params.manual || self.db.get_backend_settings()?.automatic_auxiliary_fetch;
-        let mut success = Vec::new();
-        let mut work: Vec<_> = params.music_ids.iter().cloned().map(|id| (id, None)).collect();
-        for hash in &params.cover_hashes {
-            if lianyin_share::load_cover_from_disk(hash).is_none() {
-                work.extend(
-                    self.db
-                        .music_ids_for_auxiliary_covers(std::slice::from_ref(hash))?
-                        .into_iter()
-                        .map(|id| (id, Some(hash.clone()))),
-                );
+        let mut receipt = RemoteCoversDownloadedMsg {
+            settled_hashes: params.cover_hashes,
+            settled_music_ids: params.music_ids.clone(),
+            ..Default::default()
+        };
+        let mut work = Vec::new();
+        for hash in &receipt.settled_hashes {
+            let ids = self.db.music_ids_for_auxiliary_covers(std::slice::from_ref(hash))?;
+            receipt.settled_music_ids.extend(ids.iter().cloned());
+            if lianyin_share::load_cover_from_disk(hash).is_some() {
+                receipt.cover_hashes.push(hash.clone());
+            } else if enabled {
+                work.push((
+                    CoverDemand::Hash {
+                        hash: hash.clone(),
+                        endpoint_id: None,
+                    },
+                    ids,
+                ));
             }
         }
         if enabled {
-            for object in &params.catalog_objects {
-                for id in self.db.auxiliary_catalog_candidates(object)? {
-                    ids.push(id.clone());
-                    match self.acquire_cover_from_sources(&id, AuxiliarySources::All, None).await {
-                        Ok(CoverAcquisition::Available(hash)) => {
-                            success.push(hash);
+            for id in params.music_ids {
+                work.push((CoverDemand::Track(id.clone()), vec![id]));
+            }
+            for object in params.catalog_objects {
+                let ids = self.db.auxiliary_catalog_candidates(&object)?;
+                receipt.settled_music_ids.extend(ids.iter().cloned());
+                work.push((CoverDemand::Catalog(object), ids));
+            }
+        }
+        receipt.settled_music_ids.sort();
+        receipt.settled_music_ids.dedup();
+
+        let mut jobs = stream::iter(work.into_iter().map(|(demand, ids)| async move {
+            let reference = match &demand {
+                CoverDemand::Hash { hash, .. } => Some(hash.as_str()),
+                _ => None,
+            };
+            let mut temporary = false;
+            for id in ids {
+                match self
+                    .acquire_cover_from_sources(&id, AuxiliarySources::All, reference)
+                    .await
+                {
+                    Ok(CoverAcquisition::Available(hash)) => return (demand, Some(hash), false),
+                    Ok(_) => {}
+                    Err(error) => {
+                        temporary |= error.is::<CoverTemporarilyUnavailable>();
+                        tracing::debug!(?error, "cover acquisition ended without content");
+                        // Several tracks on the same album can name the same
+                        // unavailable file. Let the visible binding retry once
+                        // per reference rather than once per track.
+                        if temporary && reference.is_some() {
                             break;
                         }
-                        Ok(_) => {}
-                        Err(error) => tracing::debug!(%error, "catalog cover candidate unavailable"),
                     }
                 }
             }
-            let results = stream::iter(work.into_iter().map(|(id, hash)| async move {
-                self.acquire_cover_from_sources(&id, AuxiliarySources::All, hash.as_deref())
-                    .await
-            }))
-            .buffer_unordered(4)
-            .collect::<Vec<_>>()
-            .await;
-            for result in results {
-                match result {
-                    Ok(CoverAcquisition::Available(hash)) => success.push(hash),
-                    Ok(_) => {}
-                    Err(error) => tracing::debug!(%error, "cover acquisition ended without content"),
+            (demand, None, temporary)
+        }))
+        .buffer_unordered(MAX_CONCURRENT);
+        let mut missing = Vec::new();
+        while let Some((demand, hash, temporary)) = jobs.next().await {
+            if let Some(hash) = hash {
+                receipt.cover_hashes.push(hash);
+            } else if temporary {
+                if !params.manual {
+                    receipt.retryable.push(demand);
                 }
+            } else if let CoverDemand::Hash { hash, .. } = demand {
+                missing.push(hash);
             }
-            // Collection images without a song binding still use the existing peer download owner.
-            let missing: Vec<_> = params
-                .cover_hashes
-                .iter()
-                .filter(|h| lianyin_share::load_cover_from_disk(h).is_none())
-                .cloned()
-                .collect();
-            if let Some(endpoint) = self.endpoint() {
-                for (hash, source) in self.db.find_endpoints_for_covers(&missing)? {
-                    if self
+        }
+        // A retained collection reference may have only an origin endpoint.
+        if !missing.is_empty()
+            && let Some(endpoint) = self.endpoint()
+        {
+            let origins = self.db.find_endpoints_for_covers(&missing)?;
+            let mut downloads = stream::iter(origins.into_iter().map(|(hash, source)| {
+                let endpoint = endpoint.clone();
+                async move {
+                    let outcome = if self
                         .check_permission(
                             &source.endpoint_id,
                             lianyin_share::structs::permission::Permissions::LIB_READ_META,
@@ -120,27 +159,33 @@ impl Handler {
                         .is_ok()
                     {
                         self.cover_download
-                            .enqueue(endpoint.clone(), &source.endpoint_id, vec![hash])
-                            .await;
+                            .fetch_origin(endpoint, &source.endpoint_id, hash.clone())
+                            .await
+                    } else {
+                        DownloadOutcome::Unavailable
+                    };
+                    (hash, outcome)
+                }
+            }))
+            .buffer_unordered(MAX_CONCURRENT);
+            while let Some((hash, outcome)) = downloads.next().await {
+                match outcome {
+                    DownloadOutcome::Published => receipt.cover_hashes.push(hash),
+                    DownloadOutcome::Temporary if !params.manual => {
+                        receipt.retryable.push(CoverDemand::Hash {
+                            hash,
+                            endpoint_id: None,
+                        });
                     }
+                    _ => {}
                 }
             }
         }
-        for hash in &params.cover_hashes {
-            if lianyin_share::load_cover_from_disk(hash).is_some() {
-                success.push(hash.clone());
-            }
-        }
-        success.sort();
-        success.dedup();
-        self.emit_sender
-            .remote_covers_downloaded(RemoteCoversDownloadedMsg {
-                cover_hashes: success,
-                settled_hashes: params.cover_hashes,
-                settled_music_ids: ids,
-            })
-            .await;
-        Ok(())
+        receipt.cover_hashes.sort();
+        receipt.cover_hashes.dedup();
+        let temporary = !receipt.retryable.is_empty();
+        self.emit_sender.remote_covers_downloaded(receipt).await;
+        Ok(temporary)
     }
 
     /// Both local reads and authorized peer reads can fill gaps from the source.
@@ -211,6 +256,7 @@ impl Handler {
             return Ok(CoverAcquisition::Available(expected_hash));
         }
         let mut last_error = None;
+        let mut transient = None;
         let mut checked_empty = false;
         for candidate in self.db.resolve_music_resources(&music.meta.id)? {
             let allowed = match candidate.locator {
@@ -291,10 +337,26 @@ impl Handler {
                         },
                     );
                 }
-                Err(error) => last_error = Some(error),
+                Err(error) => {
+                    if error.is::<CoverTemporarilyUnavailable>() {
+                        transient = Some(error);
+                    } else if matches!(
+                        error.downcast_ref::<ExternalSourceError>(),
+                        Some(
+                            ExternalSourceError::Connection
+                                | ExternalSourceError::Timeout
+                                | ExternalSourceError::Transport
+                                | ExternalSourceError::HttpStatus(408 | 429 | 500 | 502..=504)
+                        )
+                    ) {
+                        transient = Some(error.context(CoverTemporarilyUnavailable));
+                    } else {
+                        last_error = Some(error);
+                    }
+                }
             }
         }
-        if let Some(error) = last_error {
+        if let Some(error) = transient.or(last_error) {
             return Err(error);
         }
         Ok(if checked_empty {

@@ -1,20 +1,13 @@
 //! Submitted content may need ordinary sharing settings. Reuse the existing
 //! actionable toast without waiting for confirmation or changing settings.
-use bevy::{prelude::*, ui::InteractionDisabled, ui_widgets::observe};
-use fluent_bundle::FluentArgs;
-use ui_widget::design_system as ds;
-use ui_widget::{
-    TapActivate,
-    controls::toast::{ToastContainer, ToastLevel, toast_item_bundle},
-};
-
 use crate::{
     i18n::I18n,
-    plugin::DeferredTask,
-    router_setup::{
-        PageArgs, PageLink, PageNavigator, R_LIBRARY, R_MUSICLISTS, R_SETTINGS_NETWORK, handle_page_link, page_location,
-    },
+    router_setup::{PageArgs, PageLink, R_LIBRARY, R_MUSICLISTS, R_SETTINGS_NETWORK, page_location},
 };
+use bevy::prelude::*;
+use fluent_bundle::FluentArgs;
+use ui_widget::controls::toast::{ToastContainer, ToastLevel, dismiss_on_activate, toast_item_bundle};
+use ui_widget::design_system as ds;
 
 use crate::ui::ui_event::SourceSharingHint;
 
@@ -45,64 +38,30 @@ pub(super) fn on_source_sharing_hint(
             ("zone-source-sharing-open-musiclists", R_MUSICLISTS),
         ]);
     }
-    let notification = commands
-        .spawn((
-            toast_item_bundle(&message, &ToastLevel::Info, 10000),
-            ChildOf(container),
-            crate::ui::layout::OrdinarySkinScope,
-        ))
-        .id();
-    commands.queue(move |world: &mut World| {
-        let children = world
-            .get::<Children>(notification)
-            .map(|children| children.iter().collect::<Vec<_>>())
-            .unwrap_or_default();
-        if let Some(mut node) = world.get_mut::<Node>(notification) {
-            node.flex_direction = FlexDirection::Column;
-        }
-        let message_row = world
-            .spawn(Node {
-                align_items: AlignItems::FlexStart,
-                row_gap: Val::Px(12.0),
-                column_gap: Val::Px(12.0),
-                width: Val::Percent(100.0),
-                min_width: Val::Px(0.0),
-                ..default()
-            })
-            .id();
-        world.entity_mut(message_row).add_children(&children);
-        world.entity_mut(notification).add_child(message_row);
-    });
-    commands.entity(notification).with_children(|parent| {
+    let mut toast = commands.spawn((
+        toast_item_bundle(&message, &ToastLevel::Info, 10000),
+        ChildOf(container),
+    ));
+    if actions.is_empty() {
+        return;
+    }
+    let notification = toast.id();
+    toast.with_children(|parent| {
         parent
             .spawn(Node {
                 flex_wrap: FlexWrap::Wrap,
                 row_gap: Val::Px(8.0),
                 column_gap: Val::Px(8.0),
-                width: Val::Percent(100.0),
+                max_width: Val::Px(336.0),
+                flex_shrink: 0.0,
                 ..default()
             })
-            .with_children(|parent| {
+            .with_children(|row| {
                 for (label, route) in actions {
-                    parent.spawn((
+                    row.spawn((
                         ds::labelled_button(i18n.t(label), ds::ButtonKind::Ghost, None),
-                        (
-                            PageLink::push(page_location(route, PageArgs::new())),
-                            observe(
-                                move |event: On<TapActivate>,
-                                      links: Query<&PageLink>,
-                                      mut navigation: PageNavigator,
-                                      mut commands: Commands| {
-                                    handle_page_link(event.entity, &links, &mut navigation);
-                                    commands
-                                        .entity(notification)
-                                        .insert((Visibility::Hidden, InteractionDisabled));
-                                    commands.trigger(DeferredTask::next(move |commands| {
-                                        commands.entity(notification).try_despawn();
-                                    }));
-                                },
-                            ),
-                        ),
+                        PageLink::push(page_location(route, PageArgs::new())),
+                        dismiss_on_activate(notification),
                     ));
                 }
             });
@@ -116,6 +75,7 @@ mod tests {
         PageNavigationState, TestNavigationPlugin, push_page_fixture, test_support::settle_navigation,
     };
     use lianyin_share::structs::zone_control::ZoneSourceSharingHint;
+    use ui_widget::TapActivate;
 
     #[test]
     fn zone_shared_source_hint_preserves_page_until_existing_settings_action() {
@@ -173,7 +133,7 @@ mod tests {
             entity: permission_button,
         });
         world.flush();
-        assert_eq!(world.get::<Visibility>(notification), Some(&Visibility::Hidden));
+        assert!(world.get_entity(notification).is_err());
         settle_navigation(&mut app);
         assert_eq!(
             app.world()

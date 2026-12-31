@@ -388,7 +388,7 @@ fn show(world: &mut World, root: Entity, snapshot: ZoneSharedSnapshot, cursor: T
                 cache
                     .zone_roster
                     .get(&zone.zone_id)
-                    .cloned()
+                    .map(|labels| labels.name.clone())
                     .unwrap_or_else(|| zone.zone_id.clone()),
             );
         }

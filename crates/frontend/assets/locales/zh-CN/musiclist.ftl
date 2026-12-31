@@ -2,9 +2,11 @@
 
 musiclist-title = 歌单
 musiclist-create = 新建
+musiclist-empty-local = 还没有本地歌单
 musiclist-empty = 还没有收藏歌单
 musiclist-share = 共享
 musiclist-cover = 封面图
+musiclist-cover-read-failed = 无法读取图片，请重新选择
 musiclist-select-image = 选择图片
 musiclist-delete = 删除
 music-item-add-to-musiclist = 添加到歌单
@@ -72,8 +74,7 @@ musiclist-field-name = 歌单名称
 musiclist-name-placeholder = 输入歌单名称
 musiclist-name-required = 请输入歌单名称
 musiclist-field-description = 描述
-musiclist-description-placeholder = 添加公开描述...
-musiclist-description-public-hint = 公开描述会随共享和收藏快照同步给其他设备。
+musiclist-description-public-hint = 随歌单共享
 musiclist-description-full-edition-hint = 如果在完整版中共享歌单，其他设备也能看到这段描述。
 musiclist-delete-confirm = 确定要删除歌单「{ $name }」吗？此操作不可撤销。
 musiclist-create-success = 已创建歌单「{ $name }」
@@ -110,7 +111,7 @@ musiclist-import-no-matches-library-nonempty = 没有可确定匹配的音乐；
 musiclist-import-result = 已导入 { $imported } 首，跳过 { $skipped } 条
 musiclist-import-no-match = 未找到可导入的已入库歌曲
 musiclist-import-unsupported-format = 当前仅支持导入 M3U 或 M3U8 文件
-musiclist-import-hls-unsupported = 该 M3U8 文件看起来是 HLS 清单，暂不支持导入
+musiclist-import-hls-unsupported = HLS 清单不能导入为歌单。
 musiclist-import-parse-failed = 歌单文件解析失败
 musiclist-import-file-too-large = 歌单文件过大，无法导入
 musiclist-import-file-missing = 选中的歌单文件不存在
@@ -142,8 +143,7 @@ musiclist-sync-state-partial = 部分同步（{ $resolved }/{ $total }）
 musiclist-sync-state-dirty = 可更新
 musiclist-sync-state-failed = 更新失败
 musiclist-field-note = 备注
-musiclist-note-placeholder = 添加本机私有备注...
-musiclist-note-private-hint = 本机私有备注不会共享或同步。
+musiclist-note-private-hint = 仅本机可见
 musiclist-save-note = 确认
 musiclist-detail = 详情
 musiclist-detail-basic = 基础
@@ -433,10 +433,6 @@ metadata-updates-zone = 区域
 metadata-updates-external = 外部来源
 
 metadata-updates-item-summary = 来自 { $source } · { $count } 首待确认
-
-metadata-updates-item-fetching = 来自 { $source } · 正在获取元数据…
-
-metadata-updates-item-failed = 来自 { $source } · 部分内容未能更新
 
 metadata-updates-source = 来自
 metadata-updates-review-count = { $count } 首待确认

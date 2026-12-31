@@ -593,6 +593,20 @@ pub struct ModalParts {
     pub dialog: Entity,
 }
 
+/// Nearest modal that can receive focus when one of its rows disappears.
+pub fn containing_dialog(world: &World, subtree: Entity) -> Option<Entity> {
+    std::iter::successors(Some(subtree), |entity| {
+        world.get::<ChildOf>(*entity).map(ChildOf::parent)
+    })
+    .find_map(|entity| world.get::<ModalParts>(entity).map(|parts| parts.dialog))
+}
+
+pub fn leave_dialog_subtree(world: &mut World, subtree: Entity) {
+    if let Some(dialog) = containing_dialog(world, subtree) {
+        crate::focus::leave_subtree(world, subtree, dialog);
+    }
+}
+
 /// The barrier owns the native tab group so even a loading surface can receive
 /// Escape and keep subsequent Tab navigation within the modal.
 #[derive(Component, FromTemplate, Clone, Default)]
@@ -605,7 +619,7 @@ pub struct ModalInitialFocus(pub Entity);
 
 /// Scroll viewport handle owned by `dialog_shell`. Its header and footer remain
 /// outside this viewport. Use the existing ScrollToOffset API for positioning.
-#[derive(Component, FromTemplate, Clone)]
+#[derive(Component, FromTemplate, Clone, Copy)]
 pub struct DialogShell {
     pub header: Entity,
     pub body: Entity,
@@ -930,9 +944,13 @@ fn close_popover_world(world: &mut World, owner: Entity) {
 /// The shared focus scope initializes native Tab navigation after the scene
 /// mounts. Nested dialogs return focus to their opener in the parent dialog.
 pub fn modal(id: String, opener: Entity, content: impl SceneList) -> impl Scene {
+    modal_scene(id, opener, None, content)
+}
+
+fn modal_scene(id: String, opener: Entity, label: Option<String>, content: impl SceneList) -> impl Scene {
     let barrier_name = format!("{id}-barrier");
     let dialog_name = format!("{id}-dialog");
-    let accessibility = modal_accessibility(None);
+    let accessibility = modal_accessibility(label);
     bsn! {
         ModalFocusScope Node::default() ClassList::new("barrier") GlobalZIndex(200)
         Name::new(barrier_name) DismissibleModal {return_focus:opener}
@@ -993,6 +1011,73 @@ pub fn dialog_shell(header: impl SceneList, body: impl SceneList, footer: impl S
         ]
     }
 }
+
+/// A mounted dialog exposes its slots directly. It owns no application state
+/// and does not decide which overlay should host or cover another dialog.
+pub struct MountedDialog {
+    pub root: Entity,
+    pub panel: Entity,
+    pub slots: DialogShell,
+}
+
+/// Mount a complete focus scope and its first page. Additional pages and
+/// caller-owned overlays use the same shell without opening another scope.
+pub fn mount_dialog(
+    world: &mut World,
+    name: &str,
+    opener: Entity,
+    label: String,
+    header: impl SceneList,
+) -> Option<MountedDialog> {
+    let scene = modal_scene(name.into(), opener, Some(label), ());
+    let root = match world.spawn_scene(scene) {
+        Ok(root) => root.id(),
+        Err(error) => {
+            error!(?error, name, "could not mount dialog");
+            return None;
+        }
+    };
+    let panel = world
+        .get::<ModalParts>(root)
+        .expect("modal_scene binds its panel")
+        .dialog;
+    let Some((page, slots)) = spawn_dialog_page(world, header) else {
+        world.despawn(root);
+        return None;
+    };
+    world.entity_mut(page).insert(ChildOf(panel));
+    Some(MountedDialog { root, panel, slots })
+}
+
+/// One page inside an existing dialog, including caller-owned pickers.
+pub fn mount_dialog_page(world: &mut World) -> Option<(Entity, DialogShell)> {
+    spawn_dialog_page(world, ())
+}
+
+fn spawn_dialog_page(world: &mut World, header: impl SceneList) -> Option<(Entity, DialogShell)> {
+    match world.spawn_scene(dialog_shell(header, (), ())) {
+        Ok(page) => {
+            let slots = *page.get::<DialogShell>().expect("dialog_shell binds its three slots");
+            Some((page.id(), slots))
+        }
+        Err(error) => {
+            error!(?error, "could not mount dialog page");
+            None
+        }
+    }
+}
+
+/// A close action for a dismissible modal. The nearest modal remains the
+/// decision maker, including any caller-provided close guard.
+pub fn modal_close_button(label: String, icon: bevy_resvg::prelude::UiSvg) -> impl Scene {
+    bsn! {
+        @super::icon_button(label, bsn_list! { @super::svg_icon(icon) ClassList::new("button-icon") }, super::ButtonKind::Ghost)
+        on(|event: On<bevy::ui_widgets::Activate>, mut commands: Commands| {
+            commands.trigger(RequestClose { source: event.entity });
+        })
+    }
+}
+
 /// Title and close action for a dialog which keeps its targeted close policy.
 pub fn dialog_heading(title: String, close: String, icon: bevy_resvg::prelude::UiSvg) -> impl Bundle {
     children![
@@ -1005,26 +1090,20 @@ pub fn dialog_heading(title: String, close: String, icon: bevy_resvg::prelude::U
                 ..default()
             }
         ),
-        dialog_close_button(Some(close), icon)
+        dialog_close_button(close, icon)
     ]
 }
 
 /// Shared icon action for a business-owned dialog and its targeted close event.
-pub fn dialog_close_button(label: Option<String>, icon: bevy_resvg::prelude::UiSvg) -> impl Bundle {
-    let (button, hovered, tab, mut classes) = super::button_root(super::ButtonKind::Ghost);
-    classes.add("icon-button");
+pub fn dialog_close_button(label: String, icon: bevy_resvg::prelude::UiSvg) -> impl Bundle {
+    let (button, hovered, tab, mut classes, accessible) = super::icon_button_root(label, super::ButtonKind::Ghost);
     classes.add("touch-target");
-    let mut accessible = accesskit::Node::new(accesskit::Role::Button);
-    if let Some(label) = label {
-        accessible.set_label(label);
-    }
     (
         button,
         hovered,
         tab,
         classes,
-        AccessibilityNode(accessible),
-        Node::default(),
+        accessible,
         children![super::button_icon(icon)],
         observe(|event: On<bevy::ui_widgets::Activate>, mut commands: Commands| {
             commands.trigger(crate::RequestDialogClose { entity: event.entity });

@@ -397,7 +397,7 @@ pub(super) fn bind_button(endpoint: String, i18n: &I18n, icon: bevy_resvg::prelu
 fn start_pairing(
     ev: On<TapActivate>,
     buttons: Query<&StartPairing, Without<InteractionDisabled>>,
-    form: super::super::dialog_form::DialogForm,
+    form: ui_widget::DialogForm,
     mut operations: ResMut<StartOperations>,
     mut commands: Commands,
 ) {
@@ -544,7 +544,6 @@ pub(super) fn comparison_actions(endpoint: String, pairing: PairingCard, i18n: I
         _ => None,
     };
     (
-        bevy_flair::prelude::ClassList::new("ly-pairing-comparison-actions"),
         super::pending_request::pending_actions_node(),
         Children::spawn(SpawnWith(move |actions: &mut RelatedSpawner<ChildOf>| {
             actions.spawn(comparison_button(

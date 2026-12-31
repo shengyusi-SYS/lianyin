@@ -227,8 +227,6 @@ fn apply_toast_status_icon(
         },
         icon,
         SvgSize::auto(),
-        // Keep the Toast's inherited body color from replacing its status color.
-        bevy::app::PropagateOver::<TextColor>::default(),
         ThemeTextColor(toast_icon_color(&status_icon.level)),
     ));
 }

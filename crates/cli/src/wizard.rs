@@ -232,16 +232,7 @@ async fn continue_setup(terminal: &mut Terminal, ctx: &output::Context) -> Resul
                 let Some(command) = super::library_flow::select(ctx).await? else {
                     continue;
                 };
-                let response = super::send_cli_command(uuid::Uuid::now_v7().to_string(), command.clone()).await;
-                if !response.ok {
-                    return Err(RequestFailed(response).into());
-                }
-                if let Some(exit) = super::wait::observe_submission(&command, &response, ctx).await? {
-                    rendered(exit)?;
-                } else {
-                    rendered(super::render(response, false, Some(&command), ctx))?;
-                }
-                return Ok(());
+                return super::terminal::submit_and_observe(command, ctx).await;
             }
             "2" => return super::connect_flow::pair(ctx, None).await,
             _ => {}

@@ -1,6 +1,7 @@
 //! Local complete files. Each action keeps the observation shown on its row.
 use super::super::{library, settings};
-use super::{catalog_back, catalog_header, catalog_heading, catalog_title, catalog_workspace};
+use super::catalog_workspace;
+use crate::ui::view::catalog_header;
 use crate::{
     i18n::I18n,
     plugin::{AsyncTask, svg_icon::ResSvgIcons},
@@ -10,13 +11,10 @@ use crate::{
             self, CatalogBrowserRecovery, CatalogQueryState, CatalogResults, RefreshCatalogView, RetryCatalogWindow,
         },
         layout::ShellScrollEnd,
-        observer::cache_actions,
+        observer::file_actions,
         player_state_cache::PlayerStateCache,
         viewport::{ViewportSize, ViewportWidthLayout},
-        widget::{
-            empty_state::catalog_empty,
-            music_detail_dialog::{format_file_size, open_cached_detail},
-        },
+        widget::{empty_state::catalog_empty, music_detail_dialog::open_cached_detail, statistics::format_file_size},
     },
 };
 use bevy::{
@@ -35,7 +33,7 @@ use lianyin_share::structs::invoke::{
 use ui_widget::{
     ShowToast, TapActivate,
     design_system::{self as ds, ButtonKind},
-    focus,
+    focus, retained,
 };
 
 const LIMIT: u32 = 20;
@@ -208,12 +206,12 @@ fn mount(world: &mut World, parent: Entity, from_settings: bool) -> Entity {
     let back = if from_settings {
         settings::detail_back(world).unwrap_or(page)
     } else {
-        let header = world.spawn((ChildOf(page), catalog_header())).id();
-        let back = world.spawn((ChildOf(header), catalog_back(&i18n, &icons))).id();
+        let header = world.spawn((ChildOf(page), catalog_header::toolbar())).id();
+        let back = world.spawn((ChildOf(header), catalog_header::back(&i18n, &icons))).id();
         world.spawn((
             ChildOf(header),
-            catalog_heading(),
-            children![catalog_title(i18n.t("settings-data-audio-cache"))],
+            catalog_header::heading(),
+            children![catalog_header::toolbar_title(i18n.t("settings-data-audio-cache"))],
         ));
         back
     };
@@ -233,7 +231,7 @@ fn mount(world: &mut World, parent: Entity, from_settings: bool) -> Entity {
             node.padding.top = px(if size < ViewportSize::Medium { 8. } else { 12. });
         })
     } else {
-        library::spawn_sidebar(world, layout, library::CACHE_TAB, &i18n, &icons);
+        library::spawn_sidebar(world, layout, back, library::CACHE_TAB, &i18n, &icons);
         library::library_content_insets()
     };
     let panel = world
@@ -373,9 +371,8 @@ fn present(world: &mut World, page: Entity, offset: u32, result: GetAudioCachePa
     let icons = world.resource::<ResSvgIcons>().icons.clone();
     let empty = result.total == 0;
     if previous.is_none_or(|(_, pages)| (pages == 0) != empty) {
-        for entity in [toolbar, hint] {
-            world.get_mut::<Node>(entity).unwrap().display = if empty { Display::None } else { Display::Flex };
-        }
+        focus::set_flex(world, toolbar, !empty, back);
+        ds::set_flex_visible(world, hint, !empty);
         world
             .entity_mut(body)
             .insert(ClassList::new(if empty { "" } else { "cache-list" }));
@@ -410,9 +407,7 @@ fn present(world: &mut World, page: Entity, offset: u32, result: GetAudioCachePa
             let Some(target) = target else { continue };
             world.spawn((
                 ChildOf(pager),
-                ds::icon_button_root(i18n.t(label), ButtonKind::Ghost),
-                Node::default(),
-                children![ds::button_icon(icon)],
+                ds::icon_button_bundle(i18n.t(label), icon, ButtonKind::Ghost),
                 observe(move |_: On<TapActivate>, mut commands: Commands| {
                     commands.queue(move |world: &mut World| {
                         if let Some(mut state) = world.get_mut::<CachePage>(page) {
@@ -425,10 +420,8 @@ fn present(world: &mut World, page: Entity, offset: u32, result: GetAudioCachePa
         }
     }
     // Preserve open menus, confirmation and keyboard focus on unaffected copies.
-    let mut old: Vec<_> = world
-        .get::<Children>(body)
-        .into_iter()
-        .flat_map(Children::iter)
+    let mut old: Vec<_> = retained::rows::<CacheRow>(world, body)
+        .map(|(entity, _)| entity)
         .collect();
     let mut order = Vec::with_capacity(result.items.len());
     let mut titles = std::collections::HashMap::new();
@@ -447,24 +440,21 @@ fn present(world: &mut World, page: Entity, offset: u32, result: GetAudioCachePa
             None => spawn_row(world, page, item, &i18n),
         };
         if let Some(data) = world.get::<CacheRow>(entity) {
-            let path = data.path;
-            let display = if repeated { Display::Flex } else { Display::None };
-            if let Some(mut node) = world.get_mut::<Node>(path)
-                && node.display != display
-            {
-                node.display = display;
-            }
+            ds::set_flex_visible(world, data.path, repeated);
         }
         order.push(entity);
     }
-    if old.is_empty()
-        && world
-            .get::<Children>(body)
-            .is_some_and(|children| children.iter().eq(order.iter().copied()))
-    {
-        return;
+    if order.is_empty() {
+        order.push(
+            world
+                .spawn(catalog_empty(
+                    i18n.t("audio-cache-empty"),
+                    i18n.t("audio-cache-empty-hint"),
+                ))
+                .id(),
+        );
     }
-    for entity in old {
+    retained::sync_with(world, body, &order, |world, entity| {
         let destination = world
             .get::<Children>(body)
             .and_then(|children| children.iter().position(|row| row == entity))
@@ -485,16 +475,7 @@ fn present(world: &mut World, page: Entity, offset: u32, result: GetAudioCachePa
             }
         }
         focus::leave_subtree(world, entity, destination);
-        world.despawn(entity);
-    }
-    if order.is_empty() {
-        world.spawn((
-            ChildOf(body),
-            catalog_empty(i18n.t("audio-cache-empty"), i18n.t("audio-cache-empty-hint")),
-        ));
-    } else {
-        world.entity_mut(body).replace_children(&order);
-    }
+    });
 }
 
 fn display_title(item: &CachedAudio) -> &str {
@@ -557,7 +538,7 @@ fn spawn_row(world: &mut World, page: Entity, item: CachedAudio, i18n: &I18n) ->
     classes.add("cache-file-play");
     world.spawn((
         ChildOf(line),
-        cache_actions::FilePlayButton(true),
+        file_actions::FilePlayButton(true),
         InteractionDisabled,
         button,
         hovered,
@@ -622,12 +603,12 @@ fn spawn_row(world: &mut World, page: Entity, item: CachedAudio, i18n: &I18n) ->
                   i18n: Res<I18n>,
                   mut commands: Commands| {
                 if let Ok(data) = rows.get(row) {
-                    cache_actions::play(
+                    file_actions::play(
                         &mut commands,
                         cache.as_deref(),
                         &i18n,
                         lianyin_share::structs::invoke::ResourceFileTarget::Cache(data.item.file.clone()),
-                        data.item.meta.clone(),
+                        Some(&data.item.meta),
                     );
                 }
             },
@@ -797,7 +778,7 @@ fn submit(world: &mut World, row: Entity, action: Action) {
         }
     };
     let task = match action {
-        Action::Save => cache_actions::save(SaveToLibraryInvoke::Cache(file), move |world, result| {
+        Action::Save => file_actions::save(SaveToLibraryInvoke::Cache(file), move |world, result| {
             finish(world, result.is_some());
             true
         }),

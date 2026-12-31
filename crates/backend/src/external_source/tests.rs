@@ -218,6 +218,9 @@ async fn webdav_slow_extraction_keeps_other_branch_visible_and_playable() {
 #[derive(Default)]
 pub(crate) struct BlockedRange {
     pub(crate) enabled: AtomicBool,
+    /// Hold a single response at this absolute byte offset, after normal probing.
+    pub(crate) hold_at: AtomicUsize,
+    pub(crate) truncate_after: AtomicUsize,
     pub(crate) blocked: tokio::sync::Notify,
     pub(crate) release: tokio::sync::Notify,
 }
@@ -792,19 +795,31 @@ async fn service(State(state): State<Service>, request: Request) -> Response {
         state.observe_latch.started.notify_one();
         state.observe_latch.release.notified().await;
     }
-    let body = if state.blocked_range.enabled.load(Ordering::SeqCst)
-        && end > start
-        && (!state.dav_nested.load(Ordering::SeqCst) || path.ends_with("later.wav"))
+    let prefix = state.blocked_range.truncate_after.load(Ordering::SeqCst);
+    let truncate = prefix > 0 && end + 1 < state.bytes.len() && end - start >= prefix;
+    let hold_at = state.blocked_range.hold_at.load(Ordering::SeqCst);
+    let hold = hold_at > 0 && (start..=end).contains(&hold_at);
+    let body = if truncate
+        || hold
+        || (state.blocked_range.enabled.load(Ordering::SeqCst)
+            && end > start
+            && (!state.dav_nested.load(Ordering::SeqCst) || path.ends_with("later.wav")))
     {
         // Hold the same response open until the test either cancels or resumes it.
         let data = state.bytes.clone();
         let blocked = state.blocked_range.clone();
-        let next = (start + 12).min(end + 1);
+        let next = if truncate {
+            start + prefix
+        } else if hold {
+            hold_at
+        } else {
+            (start + 12).min(end + 1)
+        };
         Body::from_stream(async_stream::stream! {
             yield Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(&data[start..next]));
             blocked.blocked.notify_one();
             blocked.release.notified().await;
-            if next <= end {
+            if !truncate && next <= end {
                 yield Ok(bytes::Bytes::copy_from_slice(&data[next..=end]));
             }
         })
@@ -817,6 +832,10 @@ async fn service(State(state): State<Service>, request: Request) -> Response {
         Body::from(bytes)
     };
     let mut response = Response::builder().status(StatusCode::PARTIAL_CONTENT);
+    // A clean chunked EOF, so only the promised Content-Range exposes the lost bytes.
+    if !truncate {
+        response = response.header(header::CONTENT_LENGTH, end - start + 1);
+    }
     if !state.omit_etag.load(Ordering::SeqCst) {
         response = response.header(header::ETAG, etag);
     }
@@ -825,7 +844,6 @@ async fn service(State(state): State<Service>, request: Request) -> Response {
             header::CONTENT_RANGE,
             format!("bytes {start}-{end}/{}", state.bytes.len()),
         )
-        .header(header::CONTENT_LENGTH, end - start + 1)
         .body(body)
         .unwrap()
 }

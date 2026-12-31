@@ -166,7 +166,47 @@ fn keep_debug_window_running(mut settings: ResMut<bevy_winit::WinitSettings>, re
     }
 }
 
-fn snapshot(_: In<Option<Value>>, world: &mut World) -> BrpResult {
+// Match Bevy's stacking, clipping and pointer-transparent containers. Text and
+// images remain inspectable even when they pass input to the enclosing button.
+fn node_at(world: &World, point: Vec2) -> Option<Entity> {
+    use bevy::ui::{CalculatedClip, UiStack};
+
+    world
+        .get_resource::<UiStack>()?
+        .uinodes
+        .iter()
+        .rev()
+        .copied()
+        .find(|&entity| {
+            if world.get::<Pickable>(entity).is_some_and(|pick| !pick.is_hoverable)
+                && world.get::<Text>(entity).is_none()
+                && world.get::<ImageNode>(entity).is_none()
+                && world.get::<bevy_resvg::prelude::UiSvg>(entity).is_none()
+            {
+                return false;
+            }
+            let (Some(node), Some(transform)) = (
+                world.get::<ComputedNode>(entity),
+                world.get::<UiGlobalTransform>(entity),
+            ) else {
+                return false;
+            };
+            world
+                .get::<InheritedVisibility>(entity)
+                .is_some_and(|visibility| visibility.get())
+                && node.size().min_element() > 0.0
+                && node.contains_point(*transform, point)
+                && world
+                    .get::<CalculatedClip>(entity)
+                    .is_none_or(|clip| clip.contains_point(point))
+        })
+}
+
+fn snapshot(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
+    let picked = params
+        .and_then(|value| serde_json::from_value::<Vec2>(value.get("point")?.clone()).ok())
+        .and_then(|point| node_at(world, point))
+        .map(Entity::to_bits);
     let frame = world.resource::<FrameCount>().0;
     let windows: Vec<_> = world
         .query_filtered::<(Entity, &Window), With<PrimaryWindow>>()
@@ -190,10 +230,25 @@ fn snapshot(_: In<Option<Value>>, world: &mut World) -> BrpResult {
             Option<&ScrollPosition>,
             Option<&bevy::a11y::AccessibilityNode>,
             Option<&bevy::ui::InteractionDisabled>,
+            Has<bevy::ui::Checked>,
+            &InheritedVisibility,
         )>()
         .iter(world)
         .map(
-            |(entity, node, transform, name, text, font, parent, scroll, accessibility, disabled)| {
+            |(
+                entity,
+                node,
+                transform,
+                name,
+                text,
+                font,
+                parent,
+                scroll,
+                accessibility,
+                disabled,
+                checked,
+                visibility,
+            )| {
                 let font_size_px = font.and_then(|font| match font.font_size {
                     bevy::text::FontSize::Px(size) => Some(size),
                     _ => None,
@@ -203,7 +258,10 @@ fn snapshot(_: In<Option<Value>>, world: &mut World) -> BrpResult {
                     "text": text.map(|text| text.0.as_str()),
                     "label": accessibility.and_then(|accessibility| accessibility.label()),
                     "disabled": disabled.is_some(),
+                    "checked": checked,
+                    "inherited_visible": visibility.get(),
                     "font_size_px": font_size_px,
+                    "font_weight": font.map(|font| font.weight.0),
                     "parent": parent.map(|parent| parent.parent().to_bits()),
                     "center_physical": [transform.translation.x, transform.translation.y],
                     "size_physical": [node.size().x, node.size().y],
@@ -224,8 +282,10 @@ fn snapshot(_: In<Option<Value>>, world: &mut World) -> BrpResult {
         .get_resource::<ui_widget::design_system::OpenOverlays>()
         .and_then(ui_widget::design_system::OpenOverlays::top)
         .map(Entity::to_bits);
-    Ok(json!({"frame": frame, "windows": windows, "page": page, "nodes": nodes,
-        "focused_entity": focus, "focus_visible": focus_visible, "top_overlay": overlay}))
+    Ok(
+        json!({"frame": frame, "windows": windows, "page": page, "nodes": nodes, "picked": picked,
+        "focused_entity": focus, "focus_visible": focus_visible, "top_overlay": overlay}),
+    )
 }
 
 #[derive(Resource, Default)]

@@ -3,14 +3,9 @@
 #[cfg(test)]
 use super::build::QuickSlider;
 #[cfg(test)]
-use super::{
-    DismissZonePopupFamily, MobileZonePanel, MobileZoneToggle, ZonePopupOverlay, ZonePopupPanel,
-    build::mobile_zone_panel_bottom_offset,
-};
+use super::{DismissZonePopupFamily, MobileZonePanel, MobileZoneToggle, ZonePopupOverlay, ZonePopupPanel};
 #[cfg(test)]
 use super::{ZoneExpandedSection, ZoneHeaderPlayBtnContainer};
-#[cfg(test)]
-use crate::plugin::safe_area::SafeAreaInsets;
 #[cfg(test)]
 use bevy::ui_widgets::{MenuAction, MenuEvent};
 
@@ -35,6 +30,7 @@ use crate::{
         playback_projection::{
             context_reader::CurrentPlaybackContextReader,
             current_zone::CurrentZonePlaybackProjection,
+            outputs::OutputSummary,
             zone_summary_reader::{
                 ZoneSummaryReadModel, ZoneTransportReadState, evaluate_zone_summary_kernel, read_zone_summary,
                 read_zone_transport,
@@ -60,8 +56,7 @@ use super::{
     ZonePopupProgressRow, ZonePopupProgressSlider, ZonePopupProgressTotalMs, ZonePopupSongTitle, ZonePopupTotalTime,
     ZonePopupUiState, ZonePopupVolumeSlider, ZonePopupVolumeText, ZonePopupZoneName,
     build::{
-        ZonePopupActionButton, ZonePopupDeviceSummary, ZonePopupTransportControls, zone_device_summary,
-        zone_popup_play_control_displays,
+        ZonePopupActionButton, ZonePopupDeviceSummary, ZonePopupTransportControls, zone_popup_play_control_displays,
     },
     zone_popup_controls_disabled, zone_popup_selection_disabled,
 };
@@ -169,50 +164,6 @@ pub(crate) use rebuild::{
 mod helpers;
 
 pub(crate) use helpers::{set_progress_row_display, set_zone_popup_component_disabled};
-
-#[cfg(test)]
-pub(crate) fn sync_mobile_popup_bottom_offset(
-    insets: Res<SafeAreaInsets>,
-    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
-    bars: Query<(&ComputedNode, &UiGlobalTransform), With<crate::ui::widget::control_bar::UiControlBar>>,
-    mut mobile_panels: Query<&mut Node, With<MobileZonePanel>>,
-) {
-    let geometry = windows
-        .single()
-        .ok()
-        .zip(bars.single().ok())
-        .and_then(|(window, (bar, transform))| {
-            (bar.size().y > 0.0).then(|| {
-                let top = (transform.affine().translation.y - bar.size().y / 2.0) * bar.inverse_scale_factor();
-                let bottom = (window.height() - top).max(0.0);
-                (Val::Px(bottom), Val::Px((top - insets.structural_top - 8.0).max(0.0)))
-            })
-        });
-    let (bottom, max_height) = geometry.unwrap_or((
-        mobile_zone_panel_bottom_offset(insets.structural_bottom, insets.navigation_bottom),
-        Val::Vh(60.0),
-    ));
-    let left = Val::Px(insets.structural_left.max(insets.navigation_left));
-    let right = Val::Px(insets.structural_right.max(insets.navigation_right));
-
-    for mut node in &mut mobile_panels {
-        if node.bottom != bottom {
-            node.bottom = bottom;
-        }
-        if node.max_height != max_height {
-            node.max_height = max_height;
-        }
-        if node.left != left {
-            node.left = left;
-        }
-        if node.right != right {
-            node.right = right;
-        }
-        if node.width != Val::Auto {
-            node.width = Val::Auto;
-        }
-    }
-}
 
 /// A panel belongs to its current layout; close it when resizing crosses layouts.
 #[cfg(test)]
@@ -693,7 +644,7 @@ pub(crate) fn on_popup_vol_slider_changed(
         {
             entity.insert((
                 Text::new(display.to_string()),
-                super::RemoteQuickDisplayedNumber(display as u64),
+                super::RemoteQuickDisplayed(display as u64),
             ));
         }
     });
@@ -1259,9 +1210,7 @@ pub(super) fn on_remote_quick_shared_state(
         let cards = world
             .query::<(Entity, &super::RemoteQuickCard)>()
             .iter(world)
-            .filter_map(|(entity, card)| {
-                (card.target == target && super::surface::shown(world, entity)).then_some(entity)
-            })
+            .filter_map(|(entity, card)| (card.target == target).then_some(entity))
             .collect::<Vec<_>>();
         for card in cards {
             patch_remote_quick_card(world, card);
@@ -1308,7 +1257,7 @@ pub(super) fn on_remote_quick_authority(
 pub(crate) fn refresh_remote_quick_card(
     world: &mut World,
     owner: Entity,
-    snapshot: &lianyin_share::structs::zone_control::ZoneSharedSnapshot,
+    snapshot: &std::sync::Arc<lianyin_share::structs::zone_control::ZoneSharedSnapshot>,
 ) {
     let observation_generation = world
         .get_resource::<PlayerStateCache>()
@@ -1320,7 +1269,7 @@ pub(crate) fn refresh_remote_quick_card(
         });
         if newer {
             card.observation_generation = observation_generation;
-            card.snapshot = Some(std::sync::Arc::new(snapshot.clone()));
+            card.snapshot = Some(std::sync::Arc::clone(snapshot));
         }
     }
     world.entity_mut(owner).remove::<super::RemoteQuickUnavailable>();
@@ -1349,21 +1298,31 @@ pub(crate) fn patch_remote_quick_card(world: &mut World, owner: Entity) {
                 observation_generation: card.observation_generation,
             });
         if cache.shared_observation_closed(&card.target) {
-            if let Some(mut card) = world.get_mut::<RemoteQuickCard>(owner) {
+            if card.snapshot.is_some()
+                && let Some(mut card) = world.get_mut::<RemoteQuickCard>(owner)
+            {
                 card.snapshot = None;
             }
-        } else if let Some(snapshot) = cache.observed_snapshot_after(&card.target, applied) {
+        } else if let Some(snapshot) = cache.observed_snapshot_after(&card.target, applied)
+            && (card.observation_generation != cache.view_observation_generation(&card.target)
+                || card
+                    .snapshot
+                    .as_ref()
+                    .is_none_or(|current| !std::sync::Arc::ptr_eq(current, snapshot)))
+        {
             let generation = cache.view_observation_generation(&card.target);
-            let snapshot = std::sync::Arc::new(snapshot.clone());
+            let snapshot = std::sync::Arc::clone(snapshot);
             if let Some(mut card) = world.get_mut::<RemoteQuickCard>(owner) {
                 card.observation_generation = generation;
                 card.snapshot = Some(snapshot);
             }
         }
-        if failed {
-            world.entity_mut(owner).insert(super::RemoteQuickUnavailable);
-        } else {
-            world.entity_mut(owner).remove::<super::RemoteQuickUnavailable>();
+        if failed != world.get::<super::RemoteQuickUnavailable>(owner).is_some() {
+            if failed {
+                world.entity_mut(owner).insert(super::RemoteQuickUnavailable);
+            } else {
+                world.entity_mut(owner).remove::<super::RemoteQuickUnavailable>();
+            }
         }
         (available, failed)
     } else {
@@ -1376,7 +1335,7 @@ pub(crate) fn patch_remote_quick_card(world: &mut World, owner: Entity) {
         return;
     };
     super::native::cancel_invalid_remote_seek(world, owner, &card);
-    let snapshot = card.snapshot.as_ref();
+    let snapshot = card.snapshot.as_deref();
     let available = snapshot.is_some() && !failed && available;
     let allowed =
         |action| available && snapshot.is_some_and(|snapshot| remote_quick_command(&card, snapshot, action).is_ok());
@@ -1539,17 +1498,17 @@ pub(crate) fn patch_remote_quick_card(world: &mut World, owner: Entity) {
                     }
                 }
                 let value = volume.round() as u64;
-                if remote_quick_number_changed(world, entity, value) {
+                if remote_quick_value_changed(world, entity, value) {
                     text_value = Some(value.to_string());
                 }
             }
             RemoteQuickPartKind::CurrentTime => {
-                if remote_quick_number_changed(world, entity, current_ms / 1000) {
+                if remote_quick_value_changed(world, entity, current_ms / 1000) {
                     text_value = Some(format_time_ms(current_ms));
                 }
             }
             RemoteQuickPartKind::TotalTime => {
-                if remote_quick_number_changed(world, entity, total_ms / 1000) {
+                if remote_quick_value_changed(world, entity, total_ms / 1000) {
                     text_value = Some(format_time_ms(total_ms));
                 }
             }
@@ -1583,7 +1542,7 @@ pub(crate) fn patch_remote_quick_card(world: &mut World, owner: Entity) {
                 } else {
                     0
                 };
-                if remote_quick_number_changed(world, entity, status) {
+                if remote_quick_value_changed(world, entity, status) {
                     text_value = Some(match status {
                         1 => i18n.t("zone-clients-unavailable"),
                         2 => i18n.t("zone-quick-preparing"),
@@ -1593,16 +1552,13 @@ pub(crate) fn patch_remote_quick_card(world: &mut World, owner: Entity) {
                 }
             }
             RemoteQuickPartKind::Outputs => {
-                let count = snapshot.map(|snapshot| snapshot.devices.len() as u64);
-                if remote_quick_number_changed(world, entity, count.unwrap_or(u64::MAX)) {
-                    text_value = Some(count.map_or_else(
-                        || String::new(),
-                        |count| format!("{} · {}", i18n.t("zone-clients-output"), count),
-                    ));
+                let summary = snapshot.map(OutputSummary::from_shared);
+                if remote_quick_value_changed(world, entity, summary) {
+                    text_value = Some(summary.map(|summary| summary.label(&i18n)).unwrap_or_default());
                 }
             }
             RemoteQuickPartKind::Host => {
-                if !remote_quick_number_changed(world, entity, u64::from(selected) + 2 * u64::from(failed)) {
+                if !remote_quick_value_changed(world, entity, u64::from(selected) + 2 * u64::from(failed)) {
                     continue;
                 }
                 let label = world
@@ -1638,14 +1594,18 @@ pub(crate) fn patch_remote_quick_card(world: &mut World, owner: Entity) {
     }
 }
 
-fn remote_quick_number_changed(world: &mut World, entity: Entity, next: u64) -> bool {
+fn remote_quick_value_changed<T: PartialEq + Send + Sync + 'static>(
+    world: &mut World,
+    entity: Entity,
+    next: T,
+) -> bool {
     if world
-        .get::<super::RemoteQuickDisplayedNumber>(entity)
+        .get::<super::RemoteQuickDisplayed<T>>(entity)
         .is_some_and(|current| current.0 == next)
     {
         return false;
     }
-    world.entity_mut(entity).insert(super::RemoteQuickDisplayedNumber(next));
+    world.entity_mut(entity).insert(super::RemoteQuickDisplayed(next));
     true
 }
 
@@ -1860,10 +1820,17 @@ mod remote_quick_tests {
         );
         let mut no_volume = snapshot.clone();
         no_volume.player.volume = None;
+        no_volume.sync.sync_failure = Some(lianyin_share::structs::player_state::PreciseSyncFailure::TeardownUnproven);
         let mut no_volume_card = card.clone();
         no_volume_card.snapshot = Some(std::sync::Arc::new(no_volume));
         app.world_mut().entity_mut(owner).insert(no_volume_card);
         patch_remote_quick_card(app.world_mut(), owner);
+        assert_eq!(
+            app.world().get::<Text>(outputs).unwrap().0,
+            app.world()
+                .resource::<crate::i18n::I18n>()
+                .t("zone-output-teardown-unproven")
+        );
         assert_eq!(app.world().get::<Node>(volume).unwrap().display, Display::None);
         assert_eq!(app.world().get::<Node>(volume_text).unwrap().display, Display::None);
         app.world_mut().entity_mut(owner).insert(card.clone());
@@ -1872,7 +1839,10 @@ mod remote_quick_tests {
         assert_eq!(app.world().get::<Node>(progress).unwrap().display, Display::Flex);
         assert_eq!(app.world().get::<Node>(volume).unwrap().display, Display::Flex);
         assert_eq!(app.world().get::<Node>(volume_text).unwrap().display, Display::Flex);
-        assert!(app.world().get::<Text>(outputs).unwrap().0.ends_with('0'));
+        assert_eq!(
+            app.world().get::<Text>(outputs).unwrap().0,
+            app.world().resource::<crate::i18n::I18n>().t("connection-no-output")
+        );
         app.world_mut().trigger(super::super::RemoteQuickInput {
             owner,
             action: super::super::RemoteQuickAction::Toggle,
@@ -1994,6 +1964,7 @@ mod remote_quick_tests {
                 .is_none()
         );
         assert!((app.world().get::<SliderValue>(volume).unwrap().0 - 70.0).abs() < 0.001);
+        let updated = std::sync::Arc::new(updated);
         refresh_remote_quick_card(app.world_mut(), owner, &updated);
         assert!((app.world().get::<SliderValue>(volume).unwrap().0 - 70.0).abs() < 0.001);
         app.world_mut().trigger(ValueChange {

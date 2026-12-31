@@ -74,11 +74,7 @@ struct Row {
 #[derive(Deserialize)]
 struct SceneConfig {
     glass: GlassConfig,
-    water: WaterConfig,
 }
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WaterConfig {}
 #[derive(Deserialize)]
 struct GlassConfig {
     radius: f32,

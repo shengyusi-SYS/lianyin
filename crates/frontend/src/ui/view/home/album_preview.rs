@@ -2,7 +2,7 @@ use bevy::{
     ecs::world::CommandQueue,
     prelude::*,
     ui::InteractionDisabled,
-    ui_widgets::{Activate, RequestClose, observe},
+    ui_widgets::{RequestClose, observe},
 };
 use bevy_flair::prelude::*;
 use lianyin_share::structs::{
@@ -22,7 +22,7 @@ use crate::{
 };
 
 use super::{
-    SearchState,
+    HomeOverview,
     album_shelf::{ShelfAlbum, album_art},
 };
 use crate::ui::{
@@ -45,7 +45,7 @@ pub(super) fn open(album: ShelfAlbum) -> impl Bundle {
     observe(
         move |event: On<TapActivate>,
               parents: Query<&ChildOf>,
-              homes: Query<(), With<SearchState>>,
+              homes: Query<(), With<HomeOverview>>,
               previews: Query<(), With<Preview>>,
               mut commands: Commands| {
             let opener = event.entity;
@@ -88,63 +88,36 @@ fn mount(world: &mut World, home: Entity, opener: Entity, album: ShelfAlbum) {
     );
     let heading = album.release.name.clone();
     let close_label = i18n.t("home-album-preview-close");
-    let root = match world.spawn_scene(ds::modal(
-        "home-album-preview".into(),
+    let Some(ds::MountedDialog { root, slots: shell, .. }) = crate::ui::popup::mount_standard_dialog(
+        world,
+        home,
         opener,
+        "home-album-preview",
+        heading.clone(),
+        "home-album-preview-panel",
         bsn_list! {
-            @ds::dialog_shell(bsn_list! {
-                Node::default() ClassList::new("home-album-preview-heading") Children [
-                    Text(heading) ClassList::new("ly-dialog-title")
-                    --
-                    Text(subtitle) ClassList::new("ly-dialog-description")
-                ]
+            Node::default() ClassList::new("home-album-preview-heading") Children [
+                Text(heading) ClassList::new("ly-dialog-title")
                 --
-                @ds::icon_button(close_label, bsn_list! { @ds::svg_icon(icons.x()) }, ButtonKind::Ghost)
-                    on(|event: On<Activate>, mut commands: Commands| {
-                        commands.trigger(RequestClose { source: event.entity });
-                    })
-            }, (), ())
+                Text(subtitle) ClassList::new("ly-dialog-description")
+            ]
+            --
+            @ds::modal_close_button(close_label, icons.x())
         },
-    )) {
-        Ok(entity) => entity.id(),
-        Err(error) => {
-            error!(?error, "could not mount home album preview");
-            return;
-        }
+    ) else {
+        return;
     };
-    world.entity_mut(root).insert((
-        ChildOf(home),
-        Name::new("home-album-preview"),
-        Preview,
-        ClassList::new("barrier ly-standard-dialog-overlay"),
-    ));
-    let dialog = world.get::<ds::ModalParts>(root).expect("modal has a panel").dialog;
     world
-        .entity_mut(dialog)
-        .insert(ClassList::new("dialog ly-standard-dialog home-album-preview-panel"));
-    let shell = world
-        .get::<Children>(dialog)
-        .and_then(|children| children.iter().find_map(|entity| world.get::<ds::DialogShell>(entity)))
-        .cloned()
-        .expect("home album preview has a shell");
-    world
-        .entity_mut(shell.header)
-        .insert(ClassList::new("ly-dialog-header ly-standard-dialog-header"));
+        .entity_mut(root)
+        .insert((Name::new("home-album-preview"), Preview));
     let cover = world.spawn((cover, ClassList::new("home-album-preview-cover"))).id();
     world.entity_mut(shell.header).insert_children(0, &[cover]);
-    world.entity_mut(shell.footer).insert(Node {
-        display: Display::None,
-        ..default()
-    });
-    world
-        .entity_mut(shell.body)
-        .insert((
-            ClassList::new("ly-dialog-body ly-standard-dialog-body home-album-preview-tracks"),
-            PreviewTracks {
-                album: album.clone(),
-                items: Vec::new(),
-            },
-        ))
+    ui_widget::focus::set_display(world, shell.footer, Display::None, opener);
+    crate::ui::popup::dialog_slot(world, shell.body, "home-album-preview-tracks")
+        .insert(PreviewTracks {
+            album: album.clone(),
+            items: Vec::new(),
+        })
         .with_child((Text::new(i18n.t("loading")), ui_widget::ui_text_font(13.0)));
     world.commands().trigger(load(shell.body, None, album, 0));
 }

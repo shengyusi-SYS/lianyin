@@ -26,6 +26,9 @@ button-import = 导入
 # 文件夹浏览器
 folder-browser-title = 选择文件夹
 folder-browser-title-file = 选择文件
+folder-browser-title-cue = 选择 CUE 文件
+folder-browser-cue-hint = CUE 和对应的单个 FLAC 文件需放在同一目录。
+folder-browser-no-cue = 此目录没有 CUE 文件
 folder-browser-storage = 存储位置
 folder-browser-root-home = 主目录
 folder-browser-root-music = 音乐
@@ -42,7 +45,7 @@ folder-browser-title-playlist = 选择歌单
 folder-browser-select-external = 添加所选目录
 folder-browser-no-subdirectories = 这里没有子文件夹，可以选择当前文件夹。
 folder-browser-already-added = 这个文件夹已在音乐库中。
-folder-browser-empty = 此目录为空
+folder-browser-empty = 此目录没有可选文件
 
 # 直连对话框
 direct-dialog-title = 手动添加设备

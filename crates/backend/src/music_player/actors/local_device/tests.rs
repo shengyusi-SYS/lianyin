@@ -18,7 +18,8 @@ use crate::music_player::http_range_reader::SourceWorkerTasks;
 use crate::music_player::types::{
     AttachedPcmStreamRuntime, DeviceManagerMessage, ExecutionLivenessScope, LoadSource, LocalDeviceMessage,
     OutputRouteFailureReason, OutputSlotReservation, PipelineData, PreciseAttachError, PreciseExecutionMapping,
-    RendererOutputScope, RuntimeBindingIdentity, SessionLifecycleReason, StreamExecutionTuple, ZoneLifetimeId,
+    PreciseOutputSettings, RendererOutputScope, RuntimeBindingIdentity, SessionLifecycleReason, StreamExecutionTuple,
+    ZoneLifetimeId,
 };
 
 use super::{LocalDevice, LocalDeviceState, PerSessionPipeline};
@@ -244,7 +245,7 @@ fn precise_attach_idempotence_requires_exact_output_scope_and_reservation() {
     let replacement_reservation =
         OutputSlotReservation::issue_for_test("shared-output".into(), scope_a.clone(), execution);
     let metadata = pcm_metadata(48_000);
-    let device_delay = crate::music_player::types::PreciseDeviceDelayUs::new(0).unwrap();
+    let settings = PreciseOutputSettings::automatic(200);
 
     assert!(super::precise_attach_state_matches(
         Some(&scope_a),
@@ -253,10 +254,8 @@ fn precise_attach_idempotence_requires_exact_output_scope_and_reservation() {
         &reservation_a,
         Some(&metadata),
         &metadata,
-        Some(device_delay),
-        device_delay,
-        Some(200),
-        200,
+        Some(&settings),
+        &settings,
     ));
     assert!(
         !super::precise_attach_state_matches(
@@ -266,10 +265,8 @@ fn precise_attach_idempotence_requires_exact_output_scope_and_reservation() {
             &reservation_b,
             Some(&metadata),
             &metadata,
-            Some(device_delay),
-            device_delay,
-            Some(200),
-            200,
+            Some(&settings),
+            &settings,
         ),
         "same session and execution tuple in another Zone must not be treated as idempotent",
     );
@@ -281,12 +278,27 @@ fn precise_attach_idempotence_requires_exact_output_scope_and_reservation() {
             &replacement_reservation,
             Some(&metadata),
             &metadata,
-            Some(device_delay),
-            device_delay,
-            Some(200),
-            200,
+            Some(&settings),
+            &settings,
         ),
         "same scope with a different reservation token must not be treated as idempotent",
+    );
+    let silent = PreciseOutputSettings {
+        channel_map: Some(Default::default()),
+        ..settings.clone()
+    };
+    assert!(
+        !super::precise_attach_state_matches(
+            Some(&scope_a),
+            Some(&reservation_a),
+            &scope_a,
+            &reservation_a,
+            Some(&metadata),
+            &metadata,
+            Some(&settings),
+            &silent,
+        ),
+        "a replay cannot replace automatic output with an empty custom map"
     );
 }
 
@@ -952,6 +964,100 @@ fn output_terminal_handoff_topology_between_attach_and_schedule_keeps_original_c
     );
 }
 
+// T2: the real renewal handler must catch a silent renderer below the queue limit.
+#[tokio::test]
+async fn output_terminal_handoff_pending_audio_cannot_renew_indefinitely_without_consumption() {
+    use crate::music_player::sync::{lifecycle_clock::ManualPreciseLifecycleClock, pcm_chunk::SyncPcmChunk};
+    use lianyin_share::structs::{
+        request::{OutputPlaybackBudget, RenewZoneExecutionLivenessResponse as Renewal},
+        sync_types::SyncTimeval,
+    };
+    use sendspin::audio::{AudioFormat, Codec, synced_player::test_support::HeadlessPlayerHarness};
+
+    let output = HeadlessPlayerHarness::new(
+        AudioFormat {
+            codec: Codec::Pcm,
+            sample_rate: 48_000,
+            channels: 1,
+            bit_depth: 32,
+            codec_header: None,
+        },
+        RendererQueueLimits::new(4_800, 8, 960).unwrap(),
+    )
+    .unwrap();
+    let scope = ExecutionLivenessScope {
+        stream_id: uuid::Uuid::now_v7(),
+        generation: 1,
+        participant_epoch: 1,
+        execution_id: uuid::Uuid::now_v7(),
+        authority_revision: 1,
+    };
+    let format = SyncSampleFormat::new(48_000, 32, 1);
+    let runtime = Arc::new(
+        AttachedPcmStreamRuntime::new(
+            scope.stream(),
+            TransportProfileMetadata::pcm_f32le(48_000, 1),
+            0,
+            format,
+            None,
+        )
+        .with_canonical_test_player(output.player()),
+    );
+    let start = runtime.output_zone_now_us().unwrap();
+    runtime.arm_scheduled_start(start).unwrap();
+    runtime.install_execution(
+        scope,
+        PreciseExecutionMapping {
+            track_origin_position_ms: 0,
+            timeline_origin_zone_us: start,
+            transport_sample_rate_hz: 48_000,
+        },
+    );
+    let session = SessionId::from("silent-output".to_owned());
+    let mut pipeline = PerSessionPipeline::new(session.clone(), "silent".into());
+    pipeline.data.attached_pcm_runtime = Some(runtime.clone());
+    let clock = ManualPreciseLifecycleClock::shared(0);
+    let mut state = LocalDeviceState {
+        lifecycle_clock: clock.clone(),
+        ..Default::default()
+    };
+    state.pipelines.insert(session.clone(), pipeline);
+    let (actor, handle) = Actor::spawn(None, HermeticEvictLocalDevice, state).await.unwrap();
+    let renew = async |budget| {
+        call!(actor, |reply| LocalDeviceMessage::RenewExecutionLiveness {
+            session_id: session.clone(),
+            scope,
+            output_budget: budget,
+            reply,
+        })
+        .unwrap()
+    };
+    // No source data, then a held prefix. Neither consumes the stall allowance.
+    assert!(matches!(renew(None).await, Renewal::Accepted(_)));
+    let chunk = SyncPcmChunk::new(SyncTimeval::from_usec(start), vec![0; 960 * 4], format);
+    assert!(runtime.output_delivery(None).unwrap().chunk(&chunk).await.unwrap());
+    for _ in 0..2 {
+        clock.advance_by(Duration::from_secs(3));
+        assert!(matches!(
+            renew(Some(OutputPlaybackBudget::Hold)).await,
+            Renewal::Accepted(_)
+        ));
+    }
+    assert!(matches!(
+        renew(Some(OutputPlaybackBudget::Automatic)).await,
+        Renewal::Accepted(_)
+    ));
+    clock.advance_by(Duration::from_secs(3));
+    assert!(matches!(renew(None).await, Renewal::Accepted(_)));
+    clock.advance_by(Duration::from_secs(2));
+    assert_eq!(
+        renew(None).await,
+        Renewal::OutputTerminated(scope.output_termination(PlaybackOutputFailure::StreamInterrupted))
+    );
+    actor.stop(None);
+    handle.await.unwrap();
+}
+
 #[tokio::test]
 async fn output_terminal_handoff_faulted_renderer_cannot_renew_as_healthy() {
     use lianyin_share::structs::request::{
@@ -1296,6 +1402,41 @@ impl ractor::Actor for CompletionCapture {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn file_preparation_does_not_lend_the_read_budget_to_a_busy_device() {
+    use crate::music_player::{sync::queue_depth::PRECISE_PREPARE_BUDGET_MS, types::FileSupplyInput};
+
+    let (sender, mut messages) = tokio::sync::mpsc::unbounded_channel();
+    let (device, task) = Actor::spawn(None, CompletionCapture, sender).await.unwrap();
+    let execution = StreamExecutionTuple::new(uuid::Uuid::new_v4(), 1, 0);
+    let binding = RendererOutputScope::precise_for_test("raw-open", "local", execution);
+    let metadata = TransportProfileMetadata::pcm_f32le(48_000, 1);
+    let input = FileSupplyInput::new(
+        LoadSource::LocalFile {
+            path: "unused.wav".into(),
+            music_id: None,
+            acquisition: None,
+            resource: None,
+        },
+        uuid::Uuid::new_v4(),
+        0,
+    );
+    let (result, ()) = tokio::join!(
+        super::OutputFile::prepare_for(&device, &binding, execution, input, &metadata, None, None),
+        async {
+            let Some(LocalDeviceMessage::BeginFileOutputPreparation { reply, .. }) = messages.recv().await else {
+                panic!("expected the device preparation request");
+            };
+            // No file I/O. An already attached device replies after its own deadline.
+            tokio::time::sleep(std::time::Duration::from_millis(PRECISE_PREPARE_BUDGET_MS + 100)).await;
+            let _ = reply.send(Ok(None));
+        }
+    );
+    device.stop(None);
+    task.await.unwrap();
+    assert!(matches!(result, Err(PreciseAttachError::LeaseExpired)));
+}
+
 #[test]
 fn test_multi_pipeline_two_sessions_attach_same_device() {
     let mut state = LocalDeviceState::default();
@@ -1333,27 +1474,6 @@ fn test_multi_pipeline_clear_session_a_spares_b() {
     state.pipelines.remove(&sid_a);
 
     assert!(!state.pipelines.contains_key(&sid_a), "session A should be removed");
-    assert!(state.pipelines.contains_key(&sid_b), "session B should remain");
-}
-
-/// session A RuntimeError 只 evict A，session B 不受影响
-#[tokio::test]
-async fn test_multi_pipeline_runtime_error_session_a_spares_b() {
-    let mut state = LocalDeviceState::default();
-    let sid_a = SessionId::from("A".to_string());
-    let sid_b = SessionId::from("B".to_string());
-
-    state
-        .pipelines
-        .insert(sid_a.clone(), PerSessionPipeline::new(sid_a.clone(), "test-dev".into()));
-    state
-        .pipelines
-        .insert(sid_b.clone(), PerSessionPipeline::new(sid_b.clone(), "test-dev".into()));
-
-    // 对 session A 触发 RuntimeError
-    LocalDevice::handle_runtime_error(&mut state, Some(sid_a.clone()), "test error".into()).await;
-
-    assert!(!state.pipelines.contains_key(&sid_a), "session A should be evicted");
     assert!(state.pipelines.contains_key(&sid_b), "session B should remain");
 }
 
@@ -1411,8 +1531,7 @@ async fn local_device_clear_absent_precise_binding_fences_late_attach() {
                 endpoint_clock_capability: None,
             },
             transport_metadata: pcm_metadata(48_000),
-            device_delay: crate::music_player::types::PreciseDeviceDelayUs::new(0).unwrap(),
-            target_queue_depth_ms: 200,
+            settings: crate::music_player::types::PreciseOutputSettings::automatic(200),
             reply,
         })
     })
@@ -1764,27 +1883,6 @@ fn test_multi_pipeline_clear_session_only_affects_target() {
 }
 
 #[test]
-fn test_multi_pipeline_runtime_error_only_affects_target() {
-    let mut state = LocalDeviceState {
-        device_id: "test-dev".to_string(),
-        ..Default::default()
-    };
-    let sid_a = SessionId::from("remote-a".to_string());
-    let sid_b = SessionId::from("remote-b".to_string());
-    state.pipelines.insert(
-        sid_a.clone(),
-        PerSessionPipeline::new(sid_a.clone(), state.device_id.clone()),
-    );
-    state.pipelines.insert(
-        sid_b.clone(),
-        PerSessionPipeline::new(sid_b.clone(), state.device_id.clone()),
-    );
-    LocalDevice::evict_pipeline(&mut state, &sid_a, &SessionLifecycleReason::RuntimeError);
-    assert!(!state.pipelines.contains_key(&sid_a));
-    assert!(state.pipelines.contains_key(&sid_b));
-}
-
-#[test]
 fn test_multi_pipeline_a_set_volume_b_set_volume_independent() {
     let mut state = LocalDeviceState {
         device_id: "test-dev".to_string(),
@@ -1881,7 +1979,6 @@ async fn precise_attach_capacity_rejects_with_typed_output_capacity_and_preserve
                 output_reservation,
                 runtime_binding_identity: installed_identity,
                 transport_metadata,
-                target_queue_depth_ms,
                 attached_pcm_runtime,
                 precise_output_open,
                 ..
@@ -1890,7 +1987,6 @@ async fn precise_attach_capacity_rejects_with_typed_output_capacity_and_preserve
             *output_reservation = Some((device_manager.clone(), reservation.clone()));
             *installed_identity = Some(runtime_binding_identity);
             *transport_metadata = Some(pcm_metadata(48_000));
-            *target_queue_depth_ms = Some(200);
             *attached_pcm_runtime = Some(runtime);
             *precise_output_open = true;
         }
@@ -1952,8 +2048,7 @@ async fn precise_attach_capacity_rejects_with_typed_output_capacity_and_preserve
             endpoint_clock_capability: None,
         },
         transport_metadata: pcm_metadata(48_000),
-        device_delay: crate::music_player::types::PreciseDeviceDelayUs::new(0).unwrap(),
-        target_queue_depth_ms: 200,
+        settings: crate::music_player::types::PreciseOutputSettings::automatic(200),
         reply,
     })
     .expect("precise attach response");
@@ -2255,10 +2350,10 @@ async fn precise_media_boundary_initial_renew_and_teardown_share_source_fact() {
     fixture.shutdown().await;
 }
 
-// T2: the real runtime-error cleanup races ahead of the owner's teardown request.
-// Only the hardware/runtime sample is injected; LocalDevice owns release and reply.
+// T2: an interrupted feed reports its original cause before the owner requests
+// teardown. Session replacement can still independently release its own output.
 #[tokio::test]
-async fn output_terminal_handoff_runtime_error_preserves_final_teardown_result() {
+async fn output_terminal_handoff_stream_failure_preserves_final_teardown_result() {
     for evict in [false, true] {
         let scope = ExecutionLivenessScope {
             stream_id: uuid::Uuid::now_v7(),
@@ -2292,15 +2387,30 @@ async fn output_terminal_handoff_runtime_error_preserves_final_teardown_result()
             .unwrap()
             .unwrap();
         } else {
-            fixture
-                .actor
-                .cast(LocalDeviceMessage::RuntimeError {
-                    session_id: Some(fixture.session_id.clone()),
-                    msg: "output disconnected".into(),
-                })
-                .unwrap();
+            let (tx, rx) = tokio::sync::broadcast::channel(1);
+            drop(tx);
+            LocalDevice::consume_broadcast(
+                rx,
+                Arc::new(AtomicBool::new(false)),
+                "speaker".into(),
+                Arc::clone(&fixture.runtime),
+            )
+            .await;
+            let renewal = call!(fixture.actor, |reply| LocalDeviceMessage::RenewExecutionLiveness {
+                output_budget: None,
+                session_id: fixture.session_id.clone(),
+                scope,
+                reply,
+            })
+            .unwrap();
+            assert_eq!(
+                renewal,
+                lianyin_share::structs::request::RenewZoneExecutionLivenessResponse::OutputTerminated(
+                    scope.output_termination(PlaybackOutputFailure::StreamInterrupted)
+                )
+            );
+            assert!(fixture.runtime.finalization(scope).is_none());
         }
-        // Same sender/mailbox order ensures teardown observes completed error cleanup.
         let released = call!(fixture.actor, |reply| LocalDeviceMessage::TeardownZoneExecution {
             member_only: false,
             session_id: fixture.session_id.clone(),
@@ -2315,7 +2425,7 @@ async fn output_terminal_handoff_runtime_error_preserves_final_teardown_result()
             retained,
             Some(crate::music_player::types::PreciseOutputFinalization {
                 rendered_media: Vec::new(),
-                failure: None,
+                failure: (!evict).then_some(PlaybackOutputFailure::StreamInterrupted),
                 scope,
                 boundary_zone_us: Some(1_810_000),
             }),
@@ -2408,47 +2518,6 @@ async fn pcm_same_stream_local_retains_chunks_then_requires_eof() {
     );
 }
 
-// T0: production classification keeps a closed renderer distinct from invalid PCM.
-#[test]
-fn output_terminal_handoff_pcm_rejection_preserves_cause() {
-    use crate::music_player::sendspin_adapter::pcm::{CanonicalPcmEnqueueError, Gate0PcmEnqueueOutcome};
-    use crate::music_player::types::PreciseParticipantFailure;
-    use sendspin::audio::EnqueueOutcome;
-    for (outcome, fault, expected) in [
-        (
-            EnqueueOutcome::Closed,
-            Some(PlaybackOutputFailure::RouteInvalidated),
-            PreciseParticipantFailure::RouteInvalidated,
-        ),
-        (
-            EnqueueOutcome::Closed,
-            Some(PlaybackOutputFailure::RendererTerminal),
-            PreciseParticipantFailure::RendererTerminal,
-        ),
-        (
-            EnqueueOutcome::StaleScope,
-            None,
-            PreciseParticipantFailure::RendererTerminal,
-        ),
-        (
-            EnqueueOutcome::InvalidBuffer,
-            Some(PlaybackOutputFailure::RouteInvalidated),
-            PreciseParticipantFailure::TransportMalformed,
-        ),
-        (
-            EnqueueOutcome::Full {
-                queued_frames: 1,
-                queued_buffers: 1,
-            },
-            None,
-            PreciseParticipantFailure::PcmStreamFailed,
-        ),
-    ] {
-        let error = anyhow::Error::new(CanonicalPcmEnqueueError(Gate0PcmEnqueueOutcome::Enqueue(outcome)));
-        assert_eq!(LocalDevice::precise_pcm_enqueue_failure(&error, fault), expected);
-    }
-}
-
 pub(crate) struct ReopenedSourceEvidence {
     pub(crate) file_size: u64,
     pub(crate) resource: ResourceReadConstraint,
@@ -2459,12 +2528,7 @@ pub(crate) async fn prepare_and_reopen_remote_source(
 ) -> anyhow::Result<(TrackInfo, ReopenedSourceEvidence)> {
     use crate::music_player::audio_input::decode::{SourceMetadata, prepare_audio_source};
     let tasks = SourceWorkerTasks::default();
-    let metadata = || SourceMetadata {
-        id: uuid::Uuid::now_v7(),
-        title: "remote copy".into(),
-        artist: None,
-        album: None,
-    };
+    let metadata = || SourceMetadata::named(uuid::Uuid::now_v7(), "remote copy".into());
     let mut prepared = prepare_audio_source(
         source,
         metadata(),

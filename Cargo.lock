@@ -317,6 +317,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "ape-decoder"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95097ef8efebf7b1e1d638b77935cfce25576163614427b464efe256bb8b2ec1"
+dependencies = [
+ "crc32fast",
+ "md-5",
+]
+
+[[package]]
 name = "approx"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1673,7 +1683,7 @@ dependencies = [
 [[package]]
 name = "bevy_liquid_glass"
 version = "0.1.0"
-source = "git+https://github.com/shengyusi-SYS/bevy_liquid_glass_studio.git?rev=e0b5177414d6b5c60e3d795b1beac811eebc067b#e0b5177414d6b5c60e3d795b1beac811eebc067b"
+source = "git+https://github.com/shengyusi-SYS/bevy_liquid_glass_studio.git?rev=e4bdcae36d4e142e1387887f5a4fea4f6c3871eb#e4bdcae36d4e142e1387887f5a4fea4f6c3871eb"
 dependencies = [
  "bevy",
 ]
@@ -3532,6 +3542,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cuna"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a5facc425455986a13e7a8ad9fcf9c967e0740b72dcc0a3eaba3473a13c6ee1"
+dependencies = [
+ "nom 7.1.3",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3916,6 +3936,18 @@ name = "dpi"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
+
+[[package]]
+name = "dsd-file"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "374f67e5b0d2e44dc0a5f93c7bf21f72c6a56cf5c3ff472ab76e6974f870e442"
+
+[[package]]
+name = "dsd-pcm"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45584d879cc9a113de53ab1ceeadde2cea02ecd546c239a91816ac64411a5b82"
 
 [[package]]
 name = "dtoa"
@@ -5277,7 +5309,7 @@ dependencies = [
 [[package]]
 name = "h3"
 version = "0.0.8"
-source = "git+https://github.com/shengyusi-SYS/iroh-h3.git?rev=c2c7a13ee5576675dc8e4748bdb5479be0b29d11#c2c7a13ee5576675dc8e4748bdb5479be0b29d11"
+source = "git+https://github.com/shengyusi-SYS/iroh-h3.git?rev=edbcc3b45c2a53b81c681062ed13cb0fec24355f#edbcc3b45c2a53b81c681062ed13cb0fec24355f"
 dependencies = [
  "bytes",
  "fastrand",
@@ -6026,7 +6058,7 @@ dependencies = [
 [[package]]
 name = "iroh-h3"
 version = "0.3.0"
-source = "git+https://github.com/shengyusi-SYS/iroh-h3.git?rev=c2c7a13ee5576675dc8e4748bdb5479be0b29d11#c2c7a13ee5576675dc8e4748bdb5479be0b29d11"
+source = "git+https://github.com/shengyusi-SYS/iroh-h3.git?rev=edbcc3b45c2a53b81c681062ed13cb0fec24355f#edbcc3b45c2a53b81c681062ed13cb0fec24355f"
 dependencies = [
  "bytes",
  "futures",
@@ -6037,7 +6069,7 @@ dependencies = [
 [[package]]
 name = "iroh-h3-client"
 version = "0.5.0"
-source = "git+https://github.com/shengyusi-SYS/iroh-h3.git?rev=c2c7a13ee5576675dc8e4748bdb5479be0b29d11#c2c7a13ee5576675dc8e4748bdb5479be0b29d11"
+source = "git+https://github.com/shengyusi-SYS/iroh-h3.git?rev=edbcc3b45c2a53b81c681062ed13cb0fec24355f#edbcc3b45c2a53b81c681062ed13cb0fec24355f"
 dependencies = [
  "bytes",
  "cookie",
@@ -6575,7 +6607,7 @@ dependencies = [
 
 [[package]]
 name = "lianyin"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "bevy",
@@ -6591,7 +6623,8 @@ dependencies = [
  "tokio",
  "tracy-client",
  "windows 0.62.2",
- "winres",
+ "windows-core",
+ "winresource",
 ]
 
 [[package]]
@@ -6620,6 +6653,7 @@ name = "lianyin-backend"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ape-decoder",
  "async-dnssd",
  "async-stream",
  "async-trait",
@@ -6638,13 +6672,14 @@ dependencies = [
  "configparser",
  "cpal",
  "criterion",
- "crossbeam-channel",
  "crossbeam-queue",
  "dashmap",
  "deunicode",
  "directories",
  "dirs",
  "dispatch2",
+ "dsd-file",
+ "dsd-pcm",
  "dunce",
  "fslock-guard",
  "futures-util",
@@ -6716,6 +6751,7 @@ dependencies = [
  "windows 0.62.2",
  "windows-registry",
  "windows-sys 0.61.2",
+ "winresource",
 ]
 
 [[package]]
@@ -6750,6 +6786,7 @@ dependencies = [
  "toml 0.8.2",
  "uuid",
  "windows 0.62.2",
+ "winresource",
 ]
 
 [[package]]
@@ -6802,6 +6839,7 @@ dependencies = [
  "material-colors",
  "moka",
  "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
  "objc2-av-foundation",
  "objc2-foundation 0.3.2",
  "objc2-media-player",
@@ -6817,6 +6855,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
+ "sha2 0.10.9",
  "souvlaki",
  "sys-locale",
  "tempfile",
@@ -6891,10 +6930,15 @@ dependencies = [
  "blake3",
  "block2 0.6.2",
  "cpal",
+ "cuna",
+ "dsd-file",
+ "encoding_rs",
+ "flac-codec",
  "id3",
  "image",
  "jni 0.22.4",
  "lianyin-share",
+ "lofty",
  "md5",
  "objc2 0.6.4",
  "objc2-avf-audio",
@@ -6902,6 +6946,7 @@ dependencies = [
  "roxmltree 0.21.1",
  "serde_json",
  "symphonia",
+ "symphonia-metadata",
  "tempfile",
  "thiserror 2.0.20",
  "tracing",
@@ -7167,6 +7212,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "lofty"
+version = "0.25.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d47265289f8d95377487c1e253409cefaa37d95afb5bb5d515459aa374047899"
+dependencies = [
+ "byteorder",
+ "data-encoding",
+ "flate2",
+ "lofty_attr",
+ "log",
+ "ogg_pager",
+ "paste",
+]
+
+[[package]]
+name = "lofty_attr"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fdbca1b60ba7cea959ffc84ac27f3dbdbacd6dfda168c7eabbc00e48654bb9fd"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
+]
+
+[[package]]
 name = "log"
 version = "0.4.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7320,6 +7391,16 @@ checksum = "8ea1f30cedd69f0a2954655f7188c6a834246d2bcf1e315e2ac40c4b24dc9519"
 dependencies = [
  "cfg-if",
  "rayon",
+]
+
+[[package]]
+name = "md-5"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+dependencies = [
+ "cfg-if",
+ "digest 0.10.7",
 ]
 
 [[package]]
@@ -8238,6 +8319,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-services"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "583300ad934cba24ff5292aee751ecc070f7ca6b39a574cc21b7b5e588e06a0b"
+dependencies = [
+ "dispatch2",
+ "objc2 0.6.4",
+ "objc2-core-foundation",
+ "objc2-security",
+]
+
+[[package]]
 name = "objc2-core-text"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8277,6 +8370,7 @@ dependencies = [
  "libc",
  "objc2 0.6.4",
  "objc2-core-foundation",
+ "objc2-core-services",
 ]
 
 [[package]]
@@ -8491,6 +8585,15 @@ checksum = "e234d535da3521eb95106f40f0b73483d80bfb3aacf27c40d7e2b72f1a3e00a2"
 dependencies = [
  "log",
  "nonmax",
+]
+
+[[package]]
+name = "ogg_pager"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d36b1d6964c3ac92b7aea701057e02b6b91143d70d83b20abf75a231a3c0216"
+dependencies = [
+ "byteorder",
 ]
 
 [[package]]
@@ -10259,7 +10362,7 @@ checksum = "cd0b0ec5f1c1ca621c432a25813d8d60c88abe6d3e08a3eb9cf37d97a0fe3d73"
 [[package]]
 name = "sendspin"
 version = "0.3.6"
-source = "git+https://github.com/shengyusi-SYS/sendspin-rs.git?rev=1b5b0d20edbf3a481c30db25b4ba53c46e0d9324#1b5b0d20edbf3a481c30db25b4ba53c46e0d9324"
+source = "git+https://github.com/shengyusi-SYS/sendspin-rs.git?rev=8a348de26e8a629290c4eed44daa47ec5c3de185#8a348de26e8a629290c4eed44daa47ec5c3de185"
 dependencies = [
  "cpal",
  "crossbeam",
@@ -11618,15 +11721,6 @@ checksum = "d01145a2c788d6aae4cd653afec1e8332534d7d783d01897cefcafe4428de992"
 dependencies = [
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "toml"
-version = "0.5.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4f7f0dd8d50a853a531c426359045b1998f04219d88799810762cd4ad314234"
-dependencies = [
- "serde",
 ]
 
 [[package]]
@@ -13402,12 +13496,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "winres"
-version = "0.1.12"
+name = "winresource"
+version = "0.1.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b68db261ef59e9e52806f688020631e987592bd83619edccda9c47d42cde4f6c"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
 dependencies = [
- "toml 0.5.11",
+ "version_check",
 ]
 
 [[package]]

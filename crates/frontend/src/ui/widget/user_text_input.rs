@@ -128,7 +128,7 @@ mod tests {
             .insert_resource(ui_widget::UiTheme::default())
             .add_plugins(ui_widget::ThemeTextInputPlugin);
 
-        let entity = app.world_mut().spawn(ui_widget::text_input_with_props(props)).id();
+        let entity = app.world_mut().spawn(ui_widget::dialog_input(props)).id();
         app.update();
         app.world_mut()
             .get_mut::<EditableText>(entity)

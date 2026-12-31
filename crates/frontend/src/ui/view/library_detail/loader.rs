@@ -6,10 +6,10 @@ use lianyin_share::structs::{
     },
     library::{Library, LibraryMeta},
     music::MusicMeta,
-    music_list::{SortField, SortOrder},
 };
 use tracing::{debug, error};
 
+use super::super::catalog_tracks::{self, NextPage, RefreshRequest};
 use crate::invoke_sender::InvokeSender;
 
 #[derive(Default)]
@@ -20,7 +20,7 @@ pub(super) struct LoadedLibraryDetailData {
     pub music_metas: Vec<MusicMeta>,
     pub total_count: usize,
     pub fully_loaded: bool,
-    pub next_cursor: Option<lianyin_share::structs::query::MusicCursor>,
+    pub next: NextPage,
 }
 
 pub(super) async fn load_library_detail_data(
@@ -28,11 +28,10 @@ pub(super) async fn load_library_detail_data(
     lib_id: &str,
     endpoint_id: Option<&str>,
     remote_scope: Option<&RemoteLibraryReadScope>,
-    sort_by: SortField,
-    sort_order: SortOrder,
-    cursor: Option<lianyin_share::structs::query::MusicCursor>,
+    request: RefreshRequest,
+    load_count: usize,
 ) -> Result<LoadedLibraryDetailData> {
-    let mut next_cursor = None;
+    let mut next = NextPage::default();
     let (current_lib_opt, back_parent_meta_opt, children_libs, music_metas, total_count, fully_loaded) =
         if let Some(eid) = endpoint_id {
             let remote_libs = match ivk
@@ -99,8 +98,8 @@ pub(super) async fn load_library_detail_data(
                     endpoint_id: eid.to_string(),
                     library_id: lib_id.to_string(),
                     sort: SourceSortDescriptor {
-                        field: sort_by,
-                        order: sort_order,
+                        field: request.field,
+                        order: request.order,
                     },
                 });
                 let remote_musics = match ivk
@@ -169,30 +168,21 @@ pub(super) async fn load_library_detail_data(
                     ids: None,
                     parent_filter: ParentFilter::ChildOf(current.meta.id.clone()),
                 });
-                let musics_fut = ivk.get_library_musics(
-                    lianyin_share::structs::query::GetLibraryMusicsQuery {
-                        personal: false,
-                        library_id: lib_id.to_string(),
-                        cursor: cursor.clone(),
-                        limit: 200,
-                        sort_by,
-                        sort_order,
-                        has_file: false,
-                        include_total: true,
-                    }
-                    .into(),
+                let musics_fut = catalog_tracks::read(
+                    ivk,
+                    request.tracks(false, lib_id.to_owned(), String::new()),
+                    load_count,
+                    || true,
                 );
                 let (children, result) = tokio::try_join!(children_fut, musics_fut)?;
-                let count = result.total as usize;
-                let fully_loaded = cursor.is_none() && !result.has_more && result.items.len() == count;
-                next_cursor = result.next_cursor.filter(|_| result.has_more);
+                next = result.next;
                 (
                     Some(current),
                     back_parent_meta,
                     children,
                     result.items,
-                    count,
-                    fully_loaded,
+                    result.total,
+                    !next.has_more(),
                 )
             } else {
                 (None, None, vec![], vec![], 0, true)
@@ -206,6 +196,6 @@ pub(super) async fn load_library_detail_data(
         music_metas,
         total_count,
         fully_loaded,
-        next_cursor,
+        next,
     })
 }

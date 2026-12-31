@@ -42,6 +42,10 @@ impl EndpointClockSessionCapability {
         self.clock.health()
     }
 
+    pub(crate) fn is_current(&self) -> bool {
+        self.clock.validate().is_ok()
+    }
+
     pub(crate) fn clock_quality(&self) -> ClockQuality {
         self.health()
             .map_or(ClockQuality::Stale, |health| map_clock_quality(&health))

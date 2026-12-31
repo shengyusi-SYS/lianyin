@@ -119,9 +119,7 @@ fn local_refresh_preserves_scroll_and_unchanged_cards() {
     );
     assert_eq!(app.world().get::<ScrollPosition>(viewport).unwrap().y, 72.0);
     let rows = app.world().get::<ChildOf>(cards["b"]).unwrap().parent();
-    let panel =
-        crate::ui::widget::section_tabs::find_retained_section(app.world(), viewport, &super::LibrarySection::Local)
-            .unwrap();
+    let panel = ui_widget::find_retained_section(app.world(), viewport, &super::LibrarySection::Local).unwrap();
     let mut parents = app.world_mut().query::<&ChildOf>();
     assert!(
         parents
@@ -142,7 +140,16 @@ fn local_refresh_preserves_scroll_and_unchanged_cards() {
     );
     assert!(app.world().get::<Children>(root).unwrap().contains(&viewport));
 
+    use bevy::input_focus::{FocusCause, InputFocus};
+    app.init_resource::<InputFocus>();
+    app.world_mut()
+        .resource_mut::<InputFocus>()
+        .set(menu, FocusCause::Navigated);
     libs_command(CommandQueue::default(), Vec::new()).apply(app.world_mut());
+    assert_eq!(app.world().resource::<InputFocus>().get(), Some(rows));
+    let empty = empty_state::current(app.world(), rows).unwrap();
+    libs_command(CommandQueue::default(), Vec::new()).apply(app.world_mut());
+    assert_eq!(empty_state::current(app.world(), rows), Some(empty));
     assert!(
         app.world().get_entity(viewport).is_ok(),
         "empty content must retain the actual scroll target"

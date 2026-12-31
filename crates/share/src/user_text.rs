@@ -8,6 +8,8 @@ pub const NOTE_MAX_CHARACTERS: usize = 4096;
 pub const NOTE_MAX_BYTES: usize = 16384;
 pub const SEARCH_MAX_CHARACTERS: usize = 200;
 pub const SEARCH_MAX_BYTES: usize = 800;
+const ACCESS_MESSAGE_MAX_CHARACTERS: usize = 200;
+const ACCESS_MESSAGE_MAX_BYTES: usize = 800;
 pub const DIRECT_ADDRESS_MAX_CHARACTERS: usize = 260;
 pub const DIRECT_ADDRESS_MAX_BYTES: usize = 260;
 pub const EXTERNAL_SOURCE_URL_MAX_CHARACTERS: usize = 2048;
@@ -55,6 +57,17 @@ pub fn normalize_note(value: &str) -> Result<String, UserTextValidationError> {
 
 pub fn normalize_search(value: &str) -> Result<String, UserTextValidationError> {
     normalize_single_line(value, SEARCH_MAX_CHARACTERS, SEARCH_MAX_BYTES, false)
+}
+
+/// Exact retries compare the original message, including whitespace and absence.
+pub fn validate_access_message(message: Option<&str>) -> Result<(), UserTextValidationError> {
+    let Some(value) = message else { return Ok(()) };
+    validate_characters_and_length(
+        value,
+        ACCESS_MESSAGE_MAX_CHARACTERS,
+        ACCESS_MESSAGE_MAX_BYTES,
+        is_allowed_single_line_character,
+    )
 }
 
 pub fn normalize_direct_address(value: &str) -> Result<String, UserTextValidationError> {

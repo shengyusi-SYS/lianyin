@@ -1,18 +1,13 @@
-use std::{
-    env,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{env, path::Path, process::Command};
+
+#[path = "../../packaging/windows/icon.rs"]
+mod windows_icon;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     embed_build_revision();
-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-
-    if target_os == "windows" && matches!(target_env.as_str(), "msvc" | "gnu") {
-        embed_windows_icon_resource(&target_env);
-    } else if target_os == "android" {
+    windows_icon::embed("lianyin", "涟音");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
         // Packed relocations are supported by the app's minimum Android API (26).
         println!("cargo:rustc-link-arg-cdylib=-Wl,--pack-dyn-relocs=android");
     }
@@ -48,23 +43,4 @@ fn embed_build_revision() {
     }
     let revision = git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=LIANYIN_BUILD_REVISION={revision}");
-}
-
-fn embed_windows_icon_resource(target_env: &str) {
-    let icon_path = "../../packaging/windows/lianyin.ico";
-    println!("cargo:rerun-if-changed={icon_path}");
-    let mut res = winres::WindowsResource::new();
-    res.set_icon(icon_path);
-    res.set("ProductName", "涟音");
-    res.set("FileDescription", "涟音");
-    res.compile().expect("failed to embed Windows icon resource");
-
-    let resource_artifact_name = match target_env {
-        "msvc" => "resource.lib",
-        "gnu" => "resource.o",
-        _ => return,
-    };
-    let resource_artifact =
-        PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set by Cargo")).join(resource_artifact_name);
-    println!("cargo:rustc-link-arg-bin=lianyin={}", resource_artifact.display());
 }

@@ -13,7 +13,7 @@ perf-probe = ["dep:libc"]
 perf-uncapped = ["perf-probe"]
 perf-power = ["perf-probe"]
 design-workbench = ["dep:lianyin-scene-workbench"]
-component-workbench = ["ui-debug", "ui_widget/design-system", "bevy/file_watcher", "bevy/default_font"]
+component-workbench = ["ui-debug", "bevy/file_watcher", "bevy/default_font"]
 
 [[example]]
 name = "component_workbench"
@@ -155,7 +155,6 @@ workspace = true
 
 [dependencies.ui_widget]
 workspace = true
-features = ["design-system"]
 
 [dependencies.tempfile]
 workspace = true
@@ -232,6 +231,19 @@ workspace = true
 workspace = true
 
 [target."cfg(not(any(target_os = \"android\", target_os = \"ios\")))".dependencies.souvlaki]
+workspace = true
+
+[target."cfg(target_os = \"macos\")".dependencies.objc2]
+workspace = true
+
+[target."cfg(target_os = \"macos\")".dependencies.objc2-app-kit]
+workspace = true
+
+[target."cfg(target_os = \"macos\")".dependencies.objc2-foundation]
+workspace = true
+features = ["NSAppleEventManager", "NSAppleEventDescriptor", "NSNotification", "NSURL", "objc2-core-services"]
+
+[target."cfg(target_os = \"ios\")".dependencies.sha2]
 workspace = true
 
 [target."cfg(target_os = \"ios\")".dependencies.libc]

@@ -271,6 +271,14 @@ Source: https://static.crates.io/crates/anyhow/anyhow-1.0.104.crate
 Authors (package metadata): David Tolnay <dtolnay@gmail.com>
 Texts: LICENSE-APACHE -> 62c7a1e35f564068; LICENSE-MIT -> 23f18e03dc49df91
 
+ape-decoder 0.3.2
+Targets: android, headless, ios, linux, macos, windows
+Declared license: MIT OR Apache-2.0
+Selected license option: Apache-2.0
+Source: https://static.crates.io/crates/ape-decoder/ape-decoder-0.3.2.crate
+Authors (package metadata):
+Texts: Apache-2.0 -> 62c7a1e35f564068
+
 approx 0.5.1
 Targets: android, ios, linux, macos, windows
 Declared license: Apache-2.0
@@ -898,7 +906,7 @@ Selected Apache-2.0 terms: 62c7a1e35f564068
 bevy_liquid_glass 0.1.0
 Targets: android, ios, linux, macos, windows
 Declared license: MIT AND Apache-2.0
-Source: https://github.com/shengyusi-SYS/bevy_liquid_glass_studio/tree/e0b5177414d6b5c60e3d795b1beac811eebc067b
+Source: https://github.com/shengyusi-SYS/bevy_liquid_glass_studio/tree/e4bdcae36d4e142e1387887f5a4fea4f6c3871eb
 Authors (package metadata):
 Texts: LICENSE -> 477e59731848ba7e; NOTICE -> 4db4d2c9c15531fd; THIRD_PARTY_LICENSES -> c71d239df91726fc
 Selected Apache-2.0 terms: 62c7a1e35f564068
@@ -2003,6 +2011,13 @@ Authors (package metadata): RustCrypto Developers
 Texts: LICENSE-APACHE -> cfc7749b96f63bd3; LICENSE-MIT -> 91585c36e4fb9ab4
 Selected Apache-2.0 terms: 62c7a1e35f564068
 
+cuna 0.7.0
+Targets: android, headless, ios, linux, macos, windows
+Declared license: MIT
+Source: https://static.crates.io/crates/cuna/cuna-0.7.0.crate
+Authors (package metadata): snylonue <snylonue@gmail.com>
+Texts: LICENSE -> 0dac930abee2c028
+
 cursor-icon 1.2.0
 Targets: android, ios, linux, macos, windows
 Declared license: MIT OR Apache-2.0 OR Zlib
@@ -2326,6 +2341,22 @@ Declared license: Apache-2.0 AND MIT
 Source: https://static.crates.io/crates/dpi/dpi-0.1.2.crate
 Authors (package metadata):
 Texts: LICENSE -> 6dc0e068dcf3a5bc; LICENSE-LIBM-MIT -> 9eff396a99bafd20
+
+dsd-file 0.1.0
+Targets: android, headless, ios, linux, macos, windows
+Declared license: MIT OR Apache-2.0
+Selected license option: Apache-2.0
+Source: https://static.crates.io/crates/dsd-file/dsd-file-0.1.0.crate
+Authors (package metadata): Ben Braun (otoya)
+Texts: Apache-2.0 -> 62c7a1e35f564068
+
+dsd-pcm 0.1.0
+Targets: android, headless, ios, linux, macos, windows
+Declared license: MIT OR Apache-2.0
+Selected license option: Apache-2.0
+Source: https://static.crates.io/crates/dsd-pcm/dsd-pcm-0.1.0.crate
+Authors (package metadata):
+Texts: Apache-2.0 -> 62c7a1e35f564068
 
 dtoa 1.0.11
 Targets: android, ios, linux, macos, windows
@@ -3195,7 +3226,7 @@ Texts: LICENSE -> b21623012e6c453d
 h3 0.0.8
 Targets: android, headless, ios, linux, macos, windows
 Declared license: MIT
-Source: https://github.com/shengyusi-SYS/iroh-h3/tree/c2c7a13ee5576675dc8e4748bdb5479be0b29d11
+Source: https://github.com/shengyusi-SYS/iroh-h3/tree/edbcc3b45c2a53b81c681062ed13cb0fec24355f
 Modifications: The linked repository includes the adapted source and vendor/h3/LOCAL_CHANGES.md.
 Authors (package metadata): Sean McArthur <sean@seanmonstar.com>, Jean-Christophe BEGUE <jc.begue@pm.me>
 Texts: LICENSE -> a0d039cdafe68f36; repository/LICENSE -> 056c8c981bc42cf3
@@ -3668,21 +3699,21 @@ Selected Apache-2.0 terms: 62c7a1e35f564068
 iroh-h3 0.3.0
 Targets: android, headless, ios, linux, macos, windows
 Declared license: MIT
-Source: https://github.com/shengyusi-SYS/iroh-h3/tree/c2c7a13ee5576675dc8e4748bdb5479be0b29d11
+Source: https://github.com/shengyusi-SYS/iroh-h3/tree/edbcc3b45c2a53b81c681062ed13cb0fec24355f
 Authors (package metadata):
 Texts: repository/LICENSE -> 056c8c981bc42cf3
 
 iroh-h3-axum 0.4.0
 Targets: android, headless, ios, linux, macos, windows
 Declared license: MIT
-Source: https://github.com/shengyusi-SYS/iroh-h3/tree/c2c7a13ee5576675dc8e4748bdb5479be0b29d11
+Source: https://github.com/shengyusi-SYS/iroh-h3/tree/edbcc3b45c2a53b81c681062ed13cb0fec24355f
 Authors (package metadata):
 Texts: repository/LICENSE -> 056c8c981bc42cf3
 
 iroh-h3-client 0.5.0
 Targets: android, headless, ios, linux, macos, windows
 Declared license: MIT
-Source: https://github.com/shengyusi-SYS/iroh-h3/tree/c2c7a13ee5576675dc8e4748bdb5479be0b29d11
+Source: https://github.com/shengyusi-SYS/iroh-h3/tree/edbcc3b45c2a53b81c681062ed13cb0fec24355f
 Authors (package metadata):
 Texts: repository/LICENSE -> 056c8c981bc42cf3
 
@@ -4121,6 +4152,22 @@ Authors (package metadata): Amanieu d'Antras <amanieu@gmail.com>
 Texts: LICENSE-APACHE -> a60eea8175145316; LICENSE-MIT -> c9a75f18b9ab2927
 Selected Apache-2.0 terms: 62c7a1e35f564068
 
+lofty 0.25.3
+Targets: android, headless, ios, linux, macos, windows
+Declared license: MIT OR Apache-2.0
+Selected license option: Apache-2.0
+Source: https://static.crates.io/crates/lofty/lofty-0.25.3.crate
+Authors (package metadata): Serial <69764315+Serial-ATA@users.noreply.github.com>
+Texts: Apache-2.0 -> 62c7a1e35f564068
+
+lofty_attr 0.13.0
+Targets: android, headless, ios, linux, macos, windows
+Declared license: MIT OR Apache-2.0
+Selected license option: Apache-2.0
+Source: https://static.crates.io/crates/lofty_attr/lofty_attr-0.13.0.crate
+Authors (package metadata): Serial <69764315+Serial-ATA@users.noreply.github.com>
+Texts: Apache-2.0 -> 62c7a1e35f564068
+
 log 0.4.33
 Targets: android, headless, ios, linux, macos, windows
 Declared license: MIT OR Apache-2.0
@@ -4241,6 +4288,14 @@ Authors (package metadata):
 Texts: LICENSE-APACHE -> 6c88ea1821c879e7; LICENSE-MIT -> ad1bfb3dd530cb28
 Selected Apache-2.0 terms: 62c7a1e35f564068
 
+md-5 0.10.6
+Targets: android, headless, ios, linux, macos, windows
+Declared license: MIT OR Apache-2.0
+Selected license option: Apache-2.0
+Source: https://static.crates.io/crates/md-5/md-5-0.10.6.crate
+Authors (package metadata): RustCrypto Developers
+Texts: Apache-2.0 -> 62c7a1e35f564068
+
 md5 0.8.1
 Targets: android, headless, ios, linux, macos, windows
 Declared license: Apache-2.0 OR MIT
@@ -4282,6 +4337,14 @@ Source: https://static.crates.io/crates/mime/mime-0.3.17.crate
 Authors (package metadata): Sean McArthur <sean@seanmonstar.com>
 Texts: LICENSE-APACHE -> a60eea8175145316; LICENSE-MIT -> df9cfd06d8a44d9a
 Selected Apache-2.0 terms: 62c7a1e35f564068
+
+minimal-lexical 0.2.1
+Targets: android, headless, ios, linux, macos, windows
+Declared license: MIT/Apache-2.0
+Selected license option: Apache-2.0
+Source: https://static.crates.io/crates/minimal-lexical/minimal-lexical-0.2.1.crate
+Authors (package metadata): Alex Huszagh <ahuszagh@gmail.com>
+Texts: Apache-2.0 -> 62c7a1e35f564068
 
 miniz_oxide 0.8.9
 Targets: android, headless, ios, linux, macos, windows
@@ -4597,6 +4660,13 @@ Authors (package metadata):
 Texts: LICENSE-APACHE -> c6596eb7be8581c1; LICENSE-MIT -> f21c3bfdc47749b5
 Selected Apache-2.0 terms: 62c7a1e35f564068
 
+nom 7.1.3
+Targets: android, headless, ios, linux, macos, windows
+Declared license: MIT
+Source: https://static.crates.io/crates/nom/nom-7.1.3.crate
+Authors (package metadata): contact@geoffroycouprie.com
+Texts: LICENSE -> 4dbda04344456f09
+
 nom 8.0.0
 Targets: linux
 Declared license: MIT
@@ -4862,6 +4932,16 @@ License source: https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2caca
 Texts: upstream/LICENSE.md -> 7f976f7e9cb2d87d
 Selected Apache-2.0 terms: 62c7a1e35f564068
 
+objc2-core-services 0.3.2
+Targets: ios, macos
+Declared license: Zlib OR Apache-2.0 OR MIT
+Selected license option: Apache-2.0
+Source: https://static.crates.io/crates/objc2-core-services/objc2-core-services-0.3.2.crate
+Authors (package metadata):
+License source: https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md
+Texts: upstream/LICENSE.md -> 7f976f7e9cb2d87d
+Selected Apache-2.0 terms: 62c7a1e35f564068
+
 objc2-core-graphics 0.3.2
 Targets: ios, macos
 Declared license: Zlib OR Apache-2.0 OR MIT
@@ -5008,6 +5088,14 @@ Declared license: MIT
 Source: https://static.crates.io/crates/offset-allocator/offset-allocator-0.2.0.crate
 Authors (package metadata): Patrick Walton <pcwalton@mimiga.net>
 Texts: LICENSE-MIT -> cb57b4b2f2bf339c
+
+ogg_pager 0.7.2
+Targets: android, headless, ios, linux, macos, windows
+Declared license: MIT OR Apache-2.0
+Selected license option: Apache-2.0
+Source: https://static.crates.io/crates/ogg_pager/ogg_pager-0.7.2.crate
+Authors (package metadata): Serial <69764315+Serial-ATA@users.noreply.github.com>
+Texts: Apache-2.0 -> 62c7a1e35f564068
 
 once_cell 1.21.4
 Targets: android, headless, ios, linux, macos, windows
@@ -5156,7 +5244,7 @@ Texts: LICENSE-APACHE -> a60eea8175145316; LICENSE-MIT -> 285111f788d3856f
 Selected Apache-2.0 terms: 62c7a1e35f564068
 
 paste 1.0.15
-Targets: android, headless, linux
+Targets: android, headless, ios, linux, macos, windows
 Declared license: MIT OR Apache-2.0
 Selected license option: Apache-2.0
 Source: https://static.crates.io/crates/paste/paste-1.0.15.crate
@@ -6153,7 +6241,7 @@ sendspin 0.3.6
 Targets: android, headless, ios, linux, macos, windows
 Declared license: MIT OR Apache-2.0
 Selected license option: Apache-2.0
-Source: https://github.com/shengyusi-SYS/sendspin-rs/tree/1b5b0d20edbf3a481c30db25b4ba53c46e0d9324
+Source: https://github.com/shengyusi-SYS/sendspin-rs/tree/8a348de26e8a629290c4eed44daa47ec5c3de185
 Authors (package metadata): Sendspin Contributors
 Texts: LICENSE -> c71d239df91726fc; repository/LICENSE -> c71d239df91726fc
 Selected Apache-2.0 terms: 62c7a1e35f564068
@@ -46290,6 +46378,31 @@ DEALINGS IN THE SOFTWARE.
 The MIT License (MIT)
 
 Copyright (c) 2018 Yevhenii Reizner
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+--- 0dac930abee2c028 ---
+
+MIT License
+
+Copyright (c) 2020 snylonue
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

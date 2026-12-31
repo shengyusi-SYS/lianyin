@@ -454,10 +454,6 @@ fn emit_handler_system(
                 commands.trigger(SharingSettingsUpdated(settings));
             }
             // 访问请求相关
-            Emt::AccessRequestReceived(msg) => {
-                info!(request_id = %msg.request_id, requester = %msg.requester_name, "access request received");
-                commands.trigger(AccessRequestReceived(msg));
-            }
             Emt::AccessResponseReceived(msg) => {
                 info!(request_id = %msg.request_id, accepted = msg.accepted, "access response received");
                 if !msg.accepted {

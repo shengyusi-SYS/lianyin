@@ -1,10 +1,8 @@
 //! Current remote source: retain ordinary cards and their live action owners.
 use super::*;
+use crate::plugin::svg_icon::SvgIconsArc;
 use crate::ui::view::musiclists::card::patch_musiclist_card;
-use crate::ui::widget::card_grid::CardGrid;
-
-#[derive(Component)]
-pub(in crate::ui::view::musiclists) struct RemoteMusiclistSource(pub(super) String);
+use crate::ui::{view::browse_refresh, widget::empty_state};
 
 #[derive(Component, PartialEq, Eq)]
 struct RemoteCard {
@@ -73,125 +71,50 @@ fn open_detail(
 pub(super) fn update(
     world: &mut World,
     content: Entity,
-    endpoint_id: String,
-    display_name: String,
-    lists: Vec<MusicListDisplayMeta>,
-    i18n: crate::i18n::I18n,
+    endpoint_id: &str,
+    display_name: &str,
+    lists: &[MusicListDisplayMeta],
+    i18n: &crate::i18n::I18n,
     icons: SvgIconsArc,
     mobile: bool,
 ) {
-    if world.get_entity(content).is_err() {
-        return;
-    }
-    let source = world.get::<Children>(content).and_then(|children| {
-        children.iter().find(|child| {
-            world
-                .get::<RemoteMusiclistSource>(*child)
-                .is_some_and(|source| source.0 == endpoint_id)
-        })
-    });
-    let viewport = source.filter(|source| world.get::<CardGrid>(*source).is_some());
     if lists.is_empty() {
-        let unread = world.get::<ChildOf>(content).is_some_and(|parent| {
-            world
-                .get::<super::super::super::browse_refresh::RefreshOwner>(parent.parent())
-                .is_some()
-        });
         let mut args = FluentArgs::new();
         args.set("name", display_name);
         let caption = i18n.t_args("musiclist-no-remote", &args);
-        if let Some(empty) = source.filter(|_| viewport.is_none()) {
-            let text = world
-                .get::<Children>(empty)
-                .and_then(|children| children.iter().find(|child| world.get::<Text>(*child).is_some()));
-            if let Some(text) = text {
-                super::super::super::browse_refresh::patch_remote_empty_caption(world, text, caption);
-            }
+        if let Some(panel) = empty_state::current(world, content) {
+            browse_refresh::patch_remote_empty_caption(world, panel, caption);
         } else {
-            world.entity_mut(content).despawn_children();
-            world.spawn((
-                ChildOf(content),
-                RemoteMusiclistSource(endpoint_id.clone()),
-                Node {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Column,
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::Center,
-                    padding: UiRect::axes(Val::Px(20.0), Val::Px(36.0)),
-                    border: UiRect::vertical(Val::Px(1.0)),
-                    min_height: Val::Px(224.0),
-                    row_gap: Val::Px(8.0),
-                    ..default()
-                },
-                ThemeBackgroundColor(tokens::TRANSPARENT),
-                ThemeBorderColor(tokens::BORDER),
-                children![
-                    (
-                        icons.list(),
-                        bevy::ui::Node {
-                            width: bevy::ui::Val::Px(24.0),
-                            height: bevy::ui::Val::Px(24.0),
-                            ..Default::default()
-                        },
-                        ThemeTextColor(tokens::TEXT_MUTED)
-                    ),
-                    (
-                        super::super::super::browse_refresh::remote_empty_caption(
-                            super::super::super::browse_refresh::BrowseKind::Musiclists,
-                            endpoint_id,
-                            caption,
-                            &i18n,
-                            unread,
-                        ),
-                        bevy::text::TextFont {
-                            font_size: bevy::text::FontSize::Px(14.0),
-                            ..Default::default()
-                        },
-                        ThemeTextColor(tokens::TEXT_SECONDARY)
-                    ),
-                ],
-            ));
+            let unread = world
+                .get::<ChildOf>(content)
+                .is_some_and(|parent| world.get::<browse_refresh::RefreshOwner>(parent.parent()).is_some());
+            let label = browse_refresh::remote_empty_caption(
+                browse_refresh::BrowseKind::Musiclists,
+                endpoint_id.to_owned(),
+                caption,
+                i18n,
+                unread,
+            );
+            let panel = world.spawn(empty_state::catalog_status(label, None)).id();
+            empty_state::show(world, content, panel);
         }
         return;
     }
-    let viewport = viewport.unwrap_or_else(|| {
-        world.entity_mut(content).despawn_children();
-        let viewport = world
-            .spawn((
-                ChildOf(content),
-                RemoteMusiclistSource(endpoint_id.clone()),
-                musiclist_grid(mobile),
-            ))
-            .id();
-        viewport
-    });
-    let grid = viewport;
-    let old_order: Vec<_> = world
-        .get::<Children>(grid)
-        .into_iter()
-        .flat_map(|children| children.iter())
-        .collect();
-    let mut old: HashMap<_, _> = old_order
-        .iter()
-        .filter_map(|entity| {
-            world
-                .get::<RemoteCard>(*entity)
-                .map(|card| (card.musiclist_id.clone(), *entity))
-        })
-        .collect();
+    let grid = super::super::retained_cards::grid(world, content, mobile);
+    let mut old = ui_widget::retained::by_key(world, grid, |card: &RemoteCard| card.musiclist_id.clone());
     let mut order = Vec::with_capacity(lists.len());
     for list in lists {
         let body = musiclist_card_display_data_with_remote_context(
-            &list,
+            list,
             Some(RemoteCoverContext {
-                endpoint_id: endpoint_id.clone(),
+                endpoint_id: endpoint_id.to_owned(),
                 remote_library_id: list.music_list.id.clone(),
             }),
-            &i18n,
+            i18n,
         );
         let data = RemoteCard {
-            endpoint_id: endpoint_id.clone(),
-            display_name: display_name.clone(),
+            endpoint_id: endpoint_id.to_owned(),
+            display_name: display_name.to_owned(),
             musiclist_id: body.musiclist_id.clone(),
             name: body.name.clone(),
         };
@@ -224,7 +147,7 @@ pub(super) fn update(
                 .id();
             world.spawn((
                 ChildOf(row),
-                remote_musiclist_card_bundle(body, endpoint_id.clone(), mobile, icons.clone()),
+                remote_musiclist_card_bundle(body, endpoint_id.to_owned(), mobile, icons.clone()),
             ));
             let controls = world
                 .spawn((
@@ -260,11 +183,11 @@ pub(super) fn update(
                 world.spawn((
                     ChildOf(actions),
                     RemoteActionButton { owner: row, action },
-                    ui_widget::design_system::icon_button_root(
+                    ui_widget::design_system::icon_button_bundle(
                         i18n.t(label),
+                        icon,
                         ui_widget::design_system::ButtonKind::Ghost,
                     ),
-                    children![ui_widget::design_system::button_icon(icon)],
                     bevy::ui_widgets::observe(run_card_action),
                 ));
             }
@@ -281,21 +204,16 @@ pub(super) fn update(
             world.spawn((
                 ChildOf(detail),
                 RemoteDetailButton(row),
-                ui_widget::design_system::icon_button_root(
+                ui_widget::design_system::icon_button_bundle(
                     i18n.t("musiclist-detail"),
+                    icons.more(),
                     ui_widget::design_system::ButtonKind::Ghost,
                 ),
-                children![ui_widget::design_system::button_icon(icons.more())],
                 bevy::ui_widgets::observe(open_detail),
             ));
             row
         };
         order.push(row);
     }
-    for (_, row) in old {
-        world.despawn(row);
-    }
-    if old_order != order {
-        world.entity_mut(grid).replace_children(&order);
-    }
+    ui_widget::retained::sync(world, grid, &order, grid);
 }

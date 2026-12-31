@@ -20,7 +20,7 @@ nav-playlists = Queues
 nav-musiclists = Collections
 nav-settings = Settings
 nav-queue = Queue
-nav-connection = Connection
+nav-connection = Link
 music-index-songs = My Music
 music-index-track-count = { $count ->
     [one] { $count } track
@@ -38,7 +38,6 @@ connection-output-count = { $count ->
    *[other] { $count } outputs
 }
 connection-network-unavailable = Network unavailable
-connection-some-outputs-unavailable = Some outputs unavailable
 connection-outputs-unavailable = Outputs unavailable
 connection-devices = Devices
 connection-back = Back to Connection
@@ -174,7 +173,6 @@ library-device-count = { $count ->
 library-favorites-empty-title = No subscriptions yet
 library-favorites-empty-hint = Subscribe from a remote library’s details.
 library-empty-title = No libraries added yet
-library-empty-hint = Click "Add" in the top right to add a library
 library-default-path = Internal path
 music-song-unavailable = This track is unavailable
 music-song-read-failed = Could not load track information
@@ -188,7 +186,6 @@ library-detail-info = Library details
 library-detail-tracks = Tracks
 library-detail-play-current = Play current folder
 library-detail-empty-folder = This folder is empty
-library-detail-play-all = Play all
 library-actions-title = Library actions
 library-root-stat-total = All songs
 library-root-stat-direct = This folder
@@ -221,7 +218,6 @@ album-detail-no-description = No album description
 album-detail-play-all = Play all
 album-detail-shuffle = Shuffle
 album-detail-all-songs = All songs
-album-detail-play-current = Play
 
 # Artists
 artists-title = Artists
@@ -231,7 +227,6 @@ artist-detail-no-description = No artist description
 artist-detail-play-all = Play all
 artist-detail-shuffle = Shuffle
 artist-detail-all-songs = All songs
-artist-detail-play-current = Play
 
 library-default-name = Main library
 
@@ -245,6 +240,20 @@ catalog-window-load-failed = Unable to load catalog items. Please try again.
 
 # External source connection and repair
 external-source-add = Add library
+library-import-cue = Split CUE tracks
+library-import-cue-hint = Save individual tracks from a FLAC image and keep the original.
+library-import-cue-confirm = Import to main library
+library-cue-view = View main library
+library-cue-manage = Manage library
+library-cue-scan-busy = Tracks saved. The main library is already scanning.
+library-cue-importing = Splitting tracks…
+library-cue-imported = Tracks saved to the main library
+library-cue-reused = These tracks are already in the main library
+library-cue-rescan = Tracks saved. Rescan the main library.
+library-cue-invalid = Could not split tracks. Check that the CUE sheet references a single FLAC in the same folder.
+library-cue-main-unavailable = Main library unavailable
+library-cue-conflict = Some tracks are missing. Existing files were left unchanged.
+library-cue-failed = Could not split tracks. Check the source and available space in the main library.
 external-source-folder = Local folder
 external-source-network-folder = Network folder
 external-source-directory = Folder
@@ -257,6 +266,8 @@ external-source-webdav = WebDAV
 external-source-auth = Update connection password
 external-source-password = Password
 external-source-name = Display name
+external-source-name-hint = Defaults to the server name
+external-source-optional = Optional
 external-source-url = Server URL
 external-source-username = Username
 external-source-check = Check connection
@@ -264,6 +275,7 @@ external-source-save = Save
 external-source-connect = Add source
 external-source-bound = Added
 external-source-all = All music libraries
+external-source-all-hint = Combine into one library named after the connection
 external-source-ready = Connected
 external-source-saved = Credentials saved.
 external-source-failed = Request failed

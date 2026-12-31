@@ -112,7 +112,6 @@ fn theme_for(id: ThemeId, accent: Option<[u8; 3]>) -> UiTheme {
                 (tokens::BUTTON_PRIMARY_TEXT, on_accent),
                 (tokens::BUTTON_PRIMARY_BG_HOVER, accent.darker(0.04)),
                 (tokens::BUTTON_PRIMARY_BG_PRESSED, accent.darker(0.08)),
-                (tokens::INPUT_BORDER_FOCUS, accent),
             ]
             .into_iter()
             .collect(),
@@ -177,7 +176,7 @@ pub(crate) fn theme_tab_content(i18n: I18n, icons: SvgIconsArc, active: Choice) 
                             children![
                                 (
                                     ThemeAccentInput,
-                                    ui_widget::text_input_with_props(TextInputProps {
+                                    ui_widget::dialog_input(TextInputProps {
                                         initial_value: initial_accent,
                                         placeholder: "#RRGGBB".into(),
                                         width: Val::Px(132.0),

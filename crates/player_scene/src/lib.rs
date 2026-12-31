@@ -94,7 +94,6 @@ pub struct SceneInput {
     /// Hide only the clear sleeve/contact while retaining its content and reflection.
     pub cover_visible: bool,
     pub palette: Palette,
-    pub playing: bool,
     pub visible: bool,
     pub geometry: Geometry,
     pub reflection_size: UVec2,
@@ -111,7 +110,6 @@ impl Default for SceneInput {
             cover: None,
             cover_visible: true,
             palette: Palette::default(),
-            playing: false,
             visible: true,
             geometry: Geometry::default(),
             reflection_size: UVec2::new(2048, 1024),
@@ -163,7 +161,6 @@ pub struct SceneStats {
     pub captures: Vec<CaptureStats>,
     pub words: Vec<String>,
     pub settled: bool,
-    pub activity: f32,
     pub cover_mix: f32,
     pub text_alpha: f32,
     pub clock: f32,

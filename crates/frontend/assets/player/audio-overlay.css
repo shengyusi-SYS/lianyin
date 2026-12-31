@@ -8,8 +8,7 @@
 .overlay-state { display:flex; flex-shrink:0; font-size:13px; line-height:1.4; font-weight:500; color:var(--ly-ink); }
 .audio-overlay.compact .overlay-state { font-size:12px; }
 .overlay-name { display:flex; min-width:0px; overflow:clip; margin-left:9px; padding-left:9px; border-left-width:1px; border-color:rgb(from var(--ly-ink) r g b / 20%); align-items:center; color:var(--ly-ink); font-size:13px; }
-.audio-overlay > .button.icon-button { display:none; width:44px; height:44px; min-width:44px; flex-shrink:0; padding:0px; border-radius:999px; }
-.audio-overlay.can-stop > .button.icon-button { display:flex; }
+.audio-overlay > .button.icon-button { width:44px; height:44px; min-width:44px; flex-shrink:0; padding:0px; border-radius:999px; }
 .audio-overlay.compact > .button.icon-button { width:36px; height:36px; min-width:36px; }
 .overlay-stop-disc { width:26px; height:26px; flex-shrink:0; align-items:center; justify-content:center; border-radius:999px; background-color:var(--ly-ink); }
 .overlay-stop-mark { width:9px; height:9px; border-radius:2px; background-color:var(--ly-paper); }

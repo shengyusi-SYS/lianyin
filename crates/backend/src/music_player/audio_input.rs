@@ -2,12 +2,17 @@
 //! Blocking decoders hand PCM to independent, bounded input feeds.
 
 mod adapted;
+mod ape;
 pub(crate) mod buffered;
 mod caf;
 pub(crate) mod capture;
 pub(crate) mod decode;
+mod direct;
+mod dsd;
 mod fanout;
+mod file_probe;
 mod file_source;
+pub(crate) use file_source::FileSource;
 pub(crate) use lianyin_playback_audio::format;
 #[cfg(any(
     target_os = "linux",
@@ -64,7 +69,7 @@ enum SampleReader {
         samples: Option<Vec<f32>>,
         terminal: PlaybackSourceOutcome,
     },
-    Caf(Box<caf::CafFile>),
+    Direct(Box<direct::DirectFile>),
     #[cfg(any(
         target_os = "linux",
         target_os = "windows",
@@ -107,8 +112,8 @@ impl AudioInput {
         )
     }
 
-    fn caf(file: caf::CafFile, format: SyncSampleFormat) -> Self {
-        Self::new(SampleReader::Caf(Box::new(file)), format)
+    fn direct(file: direct::DirectFile, format: SyncSampleFormat) -> Self {
+        Self::new(SampleReader::Direct(Box::new(file)), format)
     }
 
     #[cfg(any(
@@ -153,7 +158,7 @@ impl AudioInput {
         match &mut self.reader {
             #[cfg(test)]
             SampleReader::Memory { .. } => Ok(()),
-            SampleReader::Caf(_) => Ok(()),
+            SampleReader::Direct(_) => Ok(()),
             #[cfg(any(
                 target_os = "linux",
                 target_os = "windows",
@@ -185,7 +190,7 @@ impl AudioInput {
             let next = match &mut self.reader {
                 #[cfg(test)]
                 SampleReader::Memory { samples, terminal } => samples.take().map(Some).ok_or(*terminal),
-                SampleReader::Caf(file) => file.next_samples().map_err(PlaybackSourceOutcome::Failed),
+                SampleReader::Direct(file) => file.next_samples().map_err(PlaybackSourceOutcome::Failed),
                 #[cfg(any(
                     target_os = "linux",
                     target_os = "windows",

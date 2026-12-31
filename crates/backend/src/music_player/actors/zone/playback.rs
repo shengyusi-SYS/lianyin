@@ -22,6 +22,31 @@ use crate::music_player::types::{
     PreciseOperationGrant, PreciseOperationKind, TrackInfo, ZoneMessage,
 };
 
+/// One reading for the persisted file cursor, the progress event and the controls.
+/// Display-only overrides never feed back into the cursor used for resume.
+#[derive(Default)]
+pub(super) struct PlaybackSample {
+    pub(super) position: PlaybackPosition,
+    pub(super) progress: Option<PrecisePlaybackProgress>,
+    pub(super) file_wait: bool,
+}
+
+impl PlaybackSample {
+    pub(super) fn for_display(mut self, state: &ZoneState) -> Self {
+        if let Some(target) = state.source_preparation.seek_target() {
+            self.file_wait = false;
+            self.position.current_ms = target;
+            if let Some(progress) = &mut self.progress {
+                progress.advancing = false;
+            }
+        }
+        state
+            .audio_inputs
+            .project_track_position(&mut self.position, &mut self.progress);
+        self
+    }
+}
+
 impl Zone {
     pub(super) fn set_runtime_playback_loop_mode(state: &mut ZoneState, loop_mode: PlaybackLoopMode) {
         state.loop_mode = loop_mode;
@@ -66,26 +91,29 @@ impl Zone {
             && state.source_preparation.finish_presented_seek(execution.execution_id)
     }
 
-    pub(super) fn refresh_position_from_clock(state: &mut ZoneState) {
-        if let Some(execution) = Self::precise_presentation_execution(state) {
-            state.position.current_ms = Self::sample_precise_position(
-                execution,
-                &state.audio_inputs,
-                state.position.total_ms,
-                monotonic_usec(),
-            )
-            .0;
-            return;
-        }
-        let Some(anchor_started_at) = state.position_anchor_started_at else {
-            return;
-        };
+    pub(super) fn refresh_position_from_clock(state: &mut ZoneState) -> PlaybackSample {
+        let sample = Self::sample_playback_clock(state);
+        state.position.current_ms = sample.position.current_ms;
+        sample
+    }
 
-        let elapsed_ms = anchor_started_at.elapsed().as_millis() as u64;
-        state.position.current_ms = Self::clamp_position(
-            state.position.total_ms,
-            state.position_anchor_ms.saturating_add(elapsed_ms),
-        );
+    fn sample_playback_clock(state: &ZoneState) -> PlaybackSample {
+        let mut position = state.position.clone();
+        if let Some(execution) = Self::precise_presentation_execution(state) {
+            return Self::sample_precise_position(execution, &state.audio_inputs, position, monotonic_usec());
+        }
+        if let Some(anchor) = state.position_anchor_started_at {
+            position.current_ms = Self::clamp_position(
+                position.total_ms,
+                state
+                    .position_anchor_ms
+                    .saturating_add(anchor.elapsed().as_millis() as u64),
+            );
+        }
+        PlaybackSample {
+            position,
+            ..Default::default()
+        }
     }
 
     /// A committed Precise Playing execution needs both position advancement
@@ -105,49 +133,29 @@ impl Zone {
     fn sample_precise_position(
         execution: &CommittedPreciseExecution,
         inputs: &super::audio_inputs::AudioInputs,
-        total_ms: u64,
+        mut position: PlaybackPosition,
         now_zone_us: i64,
-    ) -> (u64, PrecisePlaybackProgress) {
+    ) -> PlaybackSample {
         let mapping = &execution.mapping;
         let origin = mapping.timeline_origin_zone_us;
-        let duration_limit = if total_ms == 0 { u64::MAX } else { total_ms };
-        let position_ms = inputs
-            .position_ms(now_zone_us)
-            .or_else(|| mapping.position_ms(now_zone_us.max(origin), duration_limit))
-            .unwrap_or(mapping.track_origin_position_ms)
-            .min(duration_limit);
-        (
-            position_ms,
-            PrecisePlaybackProgress {
-                execution_id: execution.execution_id,
-                advancing: now_zone_us >= origin,
-            },
-        )
-    }
-
-    pub(super) fn project_playback_position(
-        state: &ZoneState,
-        playback_state: PlaybackState,
-    ) -> (PlaybackPosition, Option<PrecisePlaybackProgress>) {
-        let mut position = state.position.clone();
-        let mut progress = if playback_state == PlaybackState::Playing {
-            Self::precise_presentation_execution(state).map(|execution| {
-                let (current_ms, progress) =
-                    Self::sample_precise_position(execution, &state.audio_inputs, position.total_ms, monotonic_usec());
-                position.current_ms = current_ms;
-                progress
-            })
+        let duration_limit = if position.total_ms == 0 {
+            u64::MAX
         } else {
-            None
+            position.total_ms
         };
-        if let Some(target) = state.source_preparation.seek_target() {
-            position.current_ms = target;
-            if let Some(progress) = &mut progress {
-                progress.advancing = false;
-            }
+        let (current_ms, file_wait) = inputs.cursor_at(now_zone_us).unwrap_or_else(|| {
+            let at = mapping.position_ms(now_zone_us.max(origin), duration_limit);
+            (at.unwrap_or(mapping.track_origin_position_ms), false)
+        });
+        position.current_ms = current_ms.min(duration_limit);
+        PlaybackSample {
+            position,
+            file_wait,
+            progress: Some(PrecisePlaybackProgress {
+                execution_id: execution.execution_id,
+                advancing: now_zone_us >= origin && !file_wait,
+            }),
         }
-        state.audio_inputs.project_track_position(&mut position, &mut progress);
-        (position, progress)
     }
 
     pub(super) fn stop_position_clock(state: &mut ZoneState) {
@@ -172,12 +180,9 @@ impl Zone {
         Self::warn_if_output_loss_paused(state, previous_playback_state).await;
     }
 
-    pub(super) async fn pause_due_to_missing_active_devices(state: &mut ZoneState) {
-        Self::pause_due_to_missing_active_devices_for_revision(state, Self::current_control_authority_revision()).await;
-    }
-
-    pub(super) async fn pause_due_to_missing_active_devices_for_revision(
+    pub(super) async fn pause_due_to_missing_active_devices(
         state: &mut ZoneState,
+        reason: PauseReason,
         control_authority_revision: u64,
     ) {
         if !matches!(state.playback_state, PlaybackState::Playing | PlaybackState::Buffering)
@@ -187,23 +192,20 @@ impl Zone {
         }
 
         let previous_playback_state = state.playback_state;
+        state.zone_audio_hub.cancel_source_continuation();
         Self::stop_position_clock(state);
         state.playback_state = PlaybackState::Paused;
-        state.pause_reason = Some(PauseReason::NoActiveOutputDevice);
+        state.pause_reason = Some(reason);
+        if reason == PauseReason::User {
+            state.playback_intent = PlaybackState::Paused;
+        }
         state.playback_loop.stop();
 
+        Self::record_player_control(state);
         Self::publish_shared_state(state);
-        if let Some(emit_sender) = &state.emit_sender {
-            emit_sender
-                .player_state_changed(Self::stamp_player_state_control_authority_revision_for_revision(
-                    PlayerState::new()
-                        .with_zone_id(state.zone_id.clone())
-                        .with_playback_state(PlaybackState::Paused)
-                        .with_playback_control(Self::playback_control_projection(state))
-                        .with_playback_position(state.position.clone()),
-                    control_authority_revision,
-                ))
-                .await;
+        if let Some(emit_sender) = state.emit_sender.clone() {
+            let player_state = Self::build_player_state_snapshot_for_revision(state, None, control_authority_revision);
+            emit_sender.player_state_changed(player_state).await;
         }
         Self::warn_if_output_loss_paused(state, previous_playback_state).await;
     }
@@ -450,6 +452,45 @@ impl Zone {
         false
     }
 
+    fn project_track_metadata(state: &ZoneState, mut snapshot: PlayerState) -> PlayerState {
+        if let Some(music_id) = Self::playing_queue_music_id(state) {
+            let selected = state
+                .precise_source
+                .as_ref()
+                .filter(|_| state.precise_source_candidate == Self::current_queue_candidate(state));
+            let actual = selected
+                .and_then(|source| source.catalog_id())
+                .filter(|id| *id != &music_id);
+            let source_id = music_id.as_uuid();
+            let music = crate::db::AppDb::get()
+                .playback_music(&music_id, snapshot.play_cursor.as_ref(), None, actual)
+                .ok()
+                .flatten();
+            snapshot = snapshot.with_music_id(music_id);
+            snapshot.source_format = state.source_format_for(source_id);
+            snapshot.host_file = selected.and_then(|source| source.host_file());
+            if let Some(music) = music {
+                snapshot = snapshot.with_music(&music.meta);
+                // A restored queue can be paused before the decoder ever opens.
+                // The requested item's catalog cannot describe an alternate file.
+                if selected.is_none() && snapshot.source_format.is_none() && music.meta.quality.is_empty() {
+                    let detail = &music.detail;
+                    let codec = if detail.codec.is_empty() {
+                        &detail.format
+                    } else {
+                        &detail.codec
+                    };
+                    snapshot.quality = Some(codec.to_ascii_uppercase());
+                }
+                return snapshot;
+            }
+        }
+        if let Some(track) = &state.current_track {
+            Self::apply_track_metadata_fallback(&mut snapshot, track);
+        }
+        snapshot
+    }
+
     fn apply_track_metadata_fallback(player_state: &mut PlayerState, track: &TrackInfo) {
         if player_state.title.as_deref().is_none_or(str::is_empty) && !track.title.is_empty() {
             player_state.title = Some(track.title.clone());
@@ -496,13 +537,11 @@ impl Zone {
 
     /// Source policy consumes the original presentation/retirement facts. It
     /// never supplies ACKs or gives an abnormal source AutoNext permission.
-    pub(super) async fn settle_failed_precise_source(state: &mut ZoneState) -> bool {
-        let Some(track_id) = Self::current_producer_id(state) else {
-            return false;
-        };
-        let Some(failure) = state.zone_audio_hub.source_failure(track_id) else {
-            return false;
-        };
+    pub(super) async fn settle_failed_precise_source(
+        state: &mut ZoneState,
+        track_id: uuid::Uuid,
+        failure: lianyin_share::structs::request::PlaybackSourceFailure,
+    ) -> bool {
         if Self::has_pending_precise_control(state) {
             // The accepted command still owns preparation/retirement. Retain
             // failure truth in the Hub, but do not cancel its successor or ACKs.
@@ -617,7 +656,6 @@ impl Zone {
                     ZoneMessage::Pause
                     | ZoneMessage::Stop
                     | ZoneMessage::PrepareDelete { .. }
-                    | ZoneMessage::CompletePreciseMemberRemoval
                     | ZoneMessage::CompletePreciseFailureCleanup { recoverable: false, .. },
                 ) => false,
                 Some(_) => state.playback_intent == PlaybackState::Playing,
@@ -726,18 +764,32 @@ impl Zone {
         let playback_state = state
             .audio_inputs
             .background_state(playback_state_override.unwrap_or(state.playback_state));
-        let (position, precise_progress) = Self::project_playback_position(state, playback_state);
-        let current_music_id = Self::playing_queue_music_id(state);
+        let sample = if playback_state == PlaybackState::Playing {
+            Self::sample_playback_clock(state)
+        } else {
+            PlaybackSample {
+                position: state.position.clone(),
+                ..Default::default()
+            }
+        }
+        .for_display(state);
+        let mut control = Self::playback_control_projection(state);
+        let playback_state = if sample.file_wait && control.next_action == PlaybackControlAction::Pause {
+            control.waiting_for_playback = true;
+            PlaybackState::Buffering
+        } else {
+            playback_state
+        };
         let mut player_state = PlayerState::new()
             .with_zone_id(state.zone_id.clone())
             .with_control_authority_revision(control_authority_revision)
             .with_playback_state(playback_state)
-            .with_playback_control(Self::playback_control_projection(state))
+            .with_playback_control(control)
             .with_loop_mode(state.loop_mode)
             .with_playback_order_mode(state.playback_order_mode)
-            .with_playback_position(position)
+            .with_playback_position(sample.position)
             .with_volume(state.volume);
-        player_state.precise_progress = precise_progress;
+        player_state.precise_progress = sample.progress;
         player_state.playback_input_id = Some(state.source_preparation.latest_input_id);
         player_state.playback_entry_revision = Some(state.source_preparation.entry_revision);
         player_state.lyrics_revision = Some(state.lyrics_revision);
@@ -761,28 +813,7 @@ impl Zone {
             }
         }
 
-        let mut db_music = None;
-        if let Some(music_id) = current_music_id {
-            player_state = player_state.with_music_id(music_id.clone());
-            let selected = state
-                .precise_source
-                .as_ref()
-                .filter(|_| state.precise_source_candidate == Self::current_queue_candidate(state));
-            player_state.host_file = selected.and_then(|source| source.host_file());
-            let actual = selected
-                .and_then(|source| source.catalog_id())
-                .filter(|id| *id != &music_id);
-            db_music = crate::db::AppDb::get()
-                .playback_music(&music_id, player_state.play_cursor.as_ref(), None, actual)
-                .ok()
-                .flatten();
-        }
-
-        if let Some(music) = db_music {
-            player_state = player_state.with_music(&music.meta);
-        } else if let Some(track) = state.current_track.as_ref() {
-            Self::apply_track_metadata_fallback(&mut player_state, track);
-        }
+        player_state = Self::project_track_metadata(state, player_state);
 
         if let Some(projection) = state
             .accepted_order_projection
@@ -806,10 +837,7 @@ impl Zone {
         player_state
     }
 
-    pub(super) async fn emit_player_state_snapshot(
-        state: &mut ZoneState,
-        playback_state_override: Option<PlaybackState>,
-    ) {
+    pub(super) fn record_player_control(state: &mut ZoneState) {
         if let Some(program) = &mut state.audio_inputs.live_program {
             program.mark_unchanged();
         }
@@ -831,12 +859,22 @@ impl Zone {
                 false,
             );
         }
+    }
+
+    pub(super) async fn emit_player_state_snapshot(
+        state: &mut ZoneState,
+        playback_state_override: Option<PlaybackState>,
+    ) {
+        Self::record_player_control(state);
         Self::publish_shared_state(state);
         let Some(control_authority_revision) = Self::current_authority_revision_for_player_publication(state) else {
             return;
         };
         let player_state =
             Self::build_player_state_snapshot_for_revision(state, playback_state_override, control_authority_revision);
+        // A full update between ticks may already have shown a wait to the local controls.
+        state.audio_inputs.reported_file_wait = state.playback_state == PlaybackState::Playing
+            && player_state.playback_state == Some(PlaybackState::Buffering);
         if let Some(emit_sender) = &state.emit_sender {
             emit_sender.player_state_changed(player_state).await;
         }
@@ -962,6 +1000,7 @@ impl Zone {
         } else {
             ZoneConfig {
                 output_levels: Default::default(),
+                output_channels: Default::default(),
                 output_device_names: Default::default(),
                 id: state.zone_id.clone(),
                 name: state.name.clone(),
@@ -1137,10 +1176,28 @@ mod source_outcome_tests {
             continuation_proof: None,
         };
         let inputs = Default::default();
-        let (before, before_progress) = Zone::sample_precise_position(&execution, &inputs, 10_000, 1_999_999);
-        let (start, start_progress) = Zone::sample_precise_position(&execution, &inputs, 10_000, 2_000_000);
-        let (after, _) = Zone::sample_precise_position(&execution, &inputs, 10_000, 2_250_000);
-        assert_eq!((before, start, after), (4_000, 4_000, 4_250));
-        assert!(!before_progress.advancing && start_progress.advancing);
+        let sample = |now| {
+            Zone::sample_precise_position(
+                &execution,
+                &inputs,
+                PlaybackPosition {
+                    total_ms: 10_000,
+                    ..Default::default()
+                },
+                now,
+            )
+        };
+        let before = sample(1_999_999);
+        let start = sample(2_000_000);
+        let after = sample(2_250_000);
+        assert_eq!(
+            (
+                before.position.current_ms,
+                start.position.current_ms,
+                after.position.current_ms
+            ),
+            (4_000, 4_000, 4_250)
+        );
+        assert!(!before.file_wait && !before.progress.unwrap().advancing && start.progress.unwrap().advancing);
     }
 }

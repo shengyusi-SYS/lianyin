@@ -128,6 +128,12 @@ struct DesktopWakeBusInner {
     callback_registered: bool,
 }
 
+impl DesktopWakeBusInner {
+    fn can_deliver(&self) -> bool {
+        self.callback_registered && !self.in_flight && self.requested_generation > self.delivered_generation
+    }
+}
+
 #[derive(Resource, Clone, Debug)]
 pub(crate) struct DesktopWakeBus {
     frontend_wake: FrontendWakeHandle,
@@ -166,9 +172,10 @@ impl DesktopWakeBus {
         match self.inner.lock() {
             Ok(mut inner) => {
                 inner.callback_registered = true;
-                if inner.requested_generation > inner.drained_generation && !inner.in_flight {
-                    record_wake_source(&mut inner, DesktopWakeSource::CallbackRegisteredFlush);
+                if !inner.can_deliver() {
+                    return;
                 }
+                record_wake_source(&mut inner, DesktopWakeSource::CallbackRegisteredFlush);
             }
             Err(error) => {
                 warn!(reason = %error, "desktop wake bus lock poisoned during callback registration");
@@ -207,6 +214,9 @@ impl DesktopWakeBus {
                 inner.delivered_generation = inner.delivered_generation.max(inner.drained_generation);
                 if inner.delivered_generation <= inner.drained_generation {
                     inner.in_flight = false;
+                }
+                if !inner.can_deliver() {
+                    return;
                 }
                 inner
                     .last_sources
@@ -254,18 +264,17 @@ impl DesktopWakeBusHandle {
         };
         inner.requested_generation = inner.requested_generation.saturating_add(1);
         record_wake_source(&mut inner, source);
-        let should_deliver = !inner.in_flight;
-        drop(inner);
-
-        if should_deliver {
-            self.deliver_pending(source);
+        if !inner.can_deliver() {
+            return;
         }
+        drop(inner);
+        self.deliver_pending(source);
     }
 
     fn deliver_pending(&self, source: DesktopWakeSource) -> bool {
         let delivery = match self.inner.lock() {
             Ok(mut inner) => {
-                if inner.in_flight || inner.requested_generation <= inner.delivered_generation {
+                if !inner.can_deliver() {
                     return false;
                 }
                 inner.in_flight = true;
@@ -273,7 +282,6 @@ impl DesktopWakeBusHandle {
                     requested_generation: inner.requested_generation,
                     drained_generation: inner.drained_generation,
                     coalesced_count: inner.requested_generation.saturating_sub(inner.drained_generation),
-                    callback_registered: inner.callback_registered,
                 }
             }
             Err(error) => {
@@ -324,7 +332,6 @@ impl DesktopWakeBusHandle {
                     drained_generation = delivery.drained_generation,
                     coalesced_count = delivery.coalesced_count,
                     reason = %reason,
-                    callback_registered = delivery.callback_registered,
                     "desktop wake delivery failed; request remains retryable"
                 );
                 if should_retry {
@@ -341,7 +348,6 @@ struct WakeDeliveryAttempt {
     requested_generation: u64,
     drained_generation: u64,
     coalesced_count: u64,
-    callback_registered: bool,
 }
 
 fn record_wake_source(inner: &mut DesktopWakeBusInner, source: DesktopWakeSource) {

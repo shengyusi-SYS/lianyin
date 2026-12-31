@@ -4,7 +4,7 @@ use crate::{
     ui::{
         catalog_refresh::{self, CatalogQueryState, CatalogQueryToken, RefreshCatalogView},
         catalog_source::{CatalogSource, DetailKind},
-        widget::pooled_music_list::{MusicListDataSource, replace_music_list_source},
+        widget::pooled_music_list::MusicListDataSource,
     },
 };
 use anyhow::{Result, ensure};
@@ -129,35 +129,6 @@ struct Read {
     load_count: usize,
     related_count: usize,
     related_revision: Option<String>,
-}
-
-pub(super) fn hero_cover(
-    hash: String,
-    endpoint: Option<String>,
-    radius: BorderRadius,
-    icon: bevy_resvg::prelude::UiSvg,
-) -> impl Bundle {
-    use crate::ui::widget::catalog_cover::{CatalogCover, CatalogCoverFallback};
-    use ui_widget::{ThemeBackgroundColor, ThemeTextColor, tokens};
-    (
-        CatalogCover::new(hash, endpoint),
-        Node {
-            border_radius: radius,
-            ..default()
-        },
-        bevy_flair::prelude::ClassList::new("ordinary-catalog-hero-cover"),
-        ThemeBackgroundColor(tokens::BG_TERTIARY),
-        children![(
-            CatalogCoverFallback,
-            icon,
-            Node {
-                width: Val::Px(36.0),
-                height: Val::Px(36.0),
-                ..default()
-            },
-            ThemeTextColor(tokens::TEXT_MUTED),
-        )],
-    )
 }
 
 pub(super) fn track_statistics(endpoint: Option<&str>, text: String) -> impl Bundle + use<> {
@@ -449,36 +420,14 @@ impl Read {
                 }
             }
             if let Some((tracks, total, has_more)) = append {
-                let children = catalog_refresh::descendants(world, entity);
+                let children = catalog_refresh::layout_nodes(world, entity);
                 if let Some(ms) = duration
                     && let Some(&stats) = children.iter().find(|&&e| world.get::<TrackStatistics>(e).is_some())
                 {
                     let text = statistics(world.resource::<crate::i18n::I18n>(), total, ms, has_more);
                     super::music::set_catalog_text(world, stats, text);
                 }
-                let Some(list) = children
-                    .into_iter()
-                    .find(|&child| world.get::<ui_widget::PooledList>(child).is_some())
-                else {
-                    return;
-                };
-                let mut source = MusicListDataSource::from_metas(tracks);
-                let mut previous = std::mem::take(
-                    &mut world
-                        .get_mut::<MusicListDataSource>(entity)
-                        .expect("mounted catalog owns source")
-                        .items,
-                );
-                previous.append(&mut source.items);
-                source.items = previous;
-                source.layout_loaded_only = true;
-                source.total_count = total;
-                source.fully_loaded = !has_more;
-                world.entity_mut(entity).insert(catalog_refresh::CatalogBrowse {
-                    loaded: source.len(),
-                    has_more,
-                });
-                replace_music_list_source(world, list, source);
+                super::catalog_tracks::append(world, entity, &children, tracks, total, has_more);
             } else {
                 world.entity_mut(entity).insert(related);
             }

@@ -330,11 +330,11 @@ impl HermeticPlaybackFixture {
     }
 
     pub(crate) async fn shutdown(self) -> Result<()> {
-        let zones = self.zone_manager.get_cell().get_children();
         let mut failures = Vec::new();
         // A parent's exit kills linked children without their post_stop cleanup.
         // Keep DeviceManager and AppDb alive until each Zone has stopped normally.
-        for zone in &zones {
+        // Ractor notifies stop_and_wait after post_stop, just before publishing Stopped.
+        for zone in self.zone_manager.get_cell().get_children() {
             if let Err(error) = zone.stop_and_wait(None, Some(Self::CLEANUP_TIMEOUT)).await {
                 failures.push(format!("stop hermetic Zone {}: {error}", zone.get_id()));
             }
@@ -352,12 +352,6 @@ impl HermeticPlaybackFixture {
             if let Err(error) = Self::join_actor(handle, actor).await {
                 failures.push(error.to_string());
             }
-        }
-        if zones
-            .iter()
-            .any(|zone| zone.get_status() != ractor::ActorStatus::Stopped)
-        {
-            failures.push("hermetic Zone remained active after shutdown".to_string());
         }
         anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
         Ok(())
@@ -1514,10 +1508,16 @@ impl MusicPlayerController {
 
     // ============ 播放控制 ============
 
-    pub(crate) async fn resume_added_output(&self, zone_id: ZoneId, device_id: DeviceId) -> Result<()> {
+    pub(crate) async fn resume_zone_output(
+        &self,
+        zone_id: ZoneId,
+        device_id: DeviceId,
+        observed_version: Option<u64>,
+    ) -> Result<bool> {
         let zone = self.get_zone(zone_id).await?;
-        Ok(call!(zone, |reply| ZoneMessage::ResumeAddedOutput {
+        Ok(call!(zone, |reply| ZoneMessage::ResumeZoneOutput {
             device_id,
+            observed_version,
             reply
         })??)
     }

@@ -1,6 +1,15 @@
 //! Shared label, description, and control layout for ordinary preferences.
 
-use bevy::prelude::*;
+mod saved;
+pub(crate) use saved::{
+    apply_select_snapshot, apply_switch_snapshot, save_select_on_change, save_select_with_result,
+    save_switch_on_change, save_switch_with_result,
+};
+
+use bevy::{
+    ecs::spawn::{Spawn, SpawnableList, WithOneRelated},
+    prelude::*,
+};
 use bevy_flair::prelude::ClassList;
 use ui_widget::{ThemeBorderColor, ThemeTextColor, tokens};
 
@@ -33,27 +42,16 @@ pub(crate) fn settings_row_with_initial_switch(
     checked: bool,
     overrides: impl Bundle,
 ) -> impl Bundle {
-    settings_row_with_initial_switch_description(label, settings_row_description(description), checked, overrides)
-}
-
-pub(crate) fn settings_row_with_initial_switch_description(
-    label: String,
-    description: impl Bundle,
-    checked: bool,
-    overrides: impl Bundle,
-) -> impl Bundle {
+    let description = settings_row_description(description);
     let control_label = label.clone();
-    settings_row_with_copy(
+    settings_row_slots(
         settings_row_copy(settings_row_title(label), description),
-        (
-            Node::default(),
-            Children::spawn(SpawnWith(move |row: &mut ChildSpawner| {
-                let mut switch = row.spawn(ui_widget::design_system::switch_control(control_label, overrides));
-                if checked {
-                    switch.insert(bevy::ui::Checked);
-                }
-            })),
-        ),
+        SpawnWith(move |row: &mut ChildSpawner| {
+            let mut switch = row.spawn(ui_widget::design_system::switch_control(control_label, overrides));
+            if checked {
+                switch.insert(bevy::ui::Checked);
+            }
+        }),
         false,
     )
 }
@@ -73,6 +71,44 @@ pub(crate) fn settings_row(
 }
 
 pub(crate) fn settings_row_with_copy(copy: impl Bundle, control: impl Bundle, is_last: bool) -> impl Bundle {
+    settings_row_slots(copy, Spawn(control), is_last)
+}
+
+/// 挂载需要后续回填的控件，调用方保留它的实体，不必从行结构反查。
+pub(crate) fn mount_settings_row(
+    world: &mut World,
+    parent: Entity,
+    label: String,
+    description: impl Into<String>,
+    control: impl Bundle,
+) -> Entity {
+    mount_settings_row_with_copy(
+        world,
+        parent,
+        settings_row_copy(settings_row_title(label), settings_row_description(description)),
+        control,
+    )
+}
+
+pub(crate) fn mount_settings_row_with_copy(
+    world: &mut World,
+    parent: Entity,
+    copy: impl Bundle,
+    control: impl Bundle,
+) -> Entity {
+    let control = world.spawn(control).id();
+    world.spawn((
+        ChildOf(parent),
+        settings_row_slots(copy, WithOneRelated(control), false),
+    ));
+    control
+}
+
+fn settings_row_slots(
+    copy: impl Bundle,
+    control: impl SpawnableList<ChildOf> + Send + Sync + 'static,
+    is_last: bool,
+) -> impl Bundle {
     (
         ClassList::new("ly-setting-row"),
         Node {
@@ -88,6 +124,7 @@ pub(crate) fn settings_row_with_copy(copy: impl Bundle, control: impl Bundle, is
         children![
             copy,
             (
+                ClassList::new("ly-setting-control"),
                 Node {
                     align_items: AlignItems::Center,
                     justify_content: JustifyContent::FlexEnd,
@@ -95,7 +132,7 @@ pub(crate) fn settings_row_with_copy(copy: impl Bundle, control: impl Bundle, is
                     max_width: Val::Percent(56.0),
                     ..default()
                 },
-                children![control],
+                Children::spawn(control),
             ),
         ],
     )
@@ -119,7 +156,7 @@ pub(crate) fn settings_row_title(title: impl Into<String>) -> impl Bundle {
     (
         Text::new(title.into()),
         ui_widget::ui_text_font(14.0).with_font_weight(bevy::text::FontWeight::MEDIUM),
-        bevy::text::LineHeight::RelativeToFont(1.45),
+        bevy::text::LineHeight::Px(20.0),
         TextLayout::linebreak(bevy::text::LineBreak::WordOrCharacter),
         ThemeTextColor(tokens::TEXT_PRIMARY),
     )

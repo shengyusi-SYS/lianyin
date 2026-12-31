@@ -13,7 +13,6 @@ use bevy::{
     ecs::world::CommandQueue,
     input_focus::{FocusCause, InputFocus},
     prelude::*,
-    text::{EditableText, TextEditChange},
     ui::InteractionDisabled,
     ui_widgets::{Activate, observe},
 };
@@ -25,19 +24,20 @@ use lianyin_share::structs::{
         FoundDevice, InvokeSenderTrait,
     },
 };
-use ui_widget::{ThemeTextColor, design_system as ds, tokens};
+use ui_widget::design_system as ds;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use ui_widget::{ThemeTextColor, tokens};
 use uuid::Uuid;
 
-use super::super::{commercial_authorization::CommercialAuthorizationUiState, dialog_form::DialogForm};
+use super::super::commercial_authorization::CommercialAuthorizationUiState;
 use super::connection_feedback::{StatusKind, show_connecting_status, show_result_status};
 use super::pairing_scan::PairingDraft;
-use super::remote_card::{
-    RemoteClientCardSource, RemoteClientCardView, patch_remote_client_card, remote_client_card_from_view,
-};
+use super::remote_card::{RemoteClientCardView, patch_remote_client_card, remote_client_card_from_view};
 use super::{
     CachedClientsData, CachedCommercialAccess, CachedDiscoveryCandidates, CachedPendingActionLocks,
     OpenAddDeviceDialog, apply_discovery_candidate_change,
 };
+use ui_widget::DialogForm;
 
 #[cfg(any(test, target_os = "android", target_os = "ios"))]
 mod scan_ui;
@@ -103,7 +103,7 @@ fn on_open_add_device_dialog(
             ..default()
         },
         children![(
-            ds::labelled_button(i18n.t("cancel"), ds::ButtonKind::Secondary, None),
+            ds::labelled_button(i18n.t("cancel"), ds::ButtonKind::Ghost, None),
             observe(request_find_dialog_close),
         )],
     ));
@@ -161,23 +161,18 @@ fn on_open_add_device_dialog(
 
     commands.spawn((
         ChildOf(slots.body),
-        ui_widget::dialog_field(
-            &i18n.t("pairing-target-label"),
+        ui_widget::dialog_field_with_hint(
+            i18n.t("pairing-target-label"),
+            i18n.t("pairing-address-help"),
+            ui_widget::TextInputProps {
+                placeholder: i18n.t("pairing-target-placeholder"),
+                ..crate::ui::widget::user_text_input::direct_address()
+            },
             (
-                ui_widget::dialog_input(ui_widget::TextInputProps {
-                    placeholder: i18n.t("pairing-target-placeholder"),
-                    ..crate::ui::widget::user_text_input::direct_address()
-                }),
                 observe(on_find_device_input_edited),
                 observe(submit_form_on_enter(submit)),
             ),
         ),
-    ));
-    commands.spawn((
-        ChildOf(slots.body),
-        Text::new(i18n.t("pairing-address-help")),
-        ui_widget::ui_text_font(13.0),
-        ThemeTextColor(tokens::TEXT_SECONDARY),
     ));
     let status = commands
         .spawn((
@@ -244,9 +239,9 @@ fn on_close_find_device(
 }
 
 fn on_find_device_input_edited(
-    ev: On<TextEditChange>,
+    ev: On<ui_widget::TextInputEdited>,
     form: DialogForm,
-    edited: Query<&EditableText>,
+    edited: Query<&ui_widget::TextInputValue>,
     dialogs: Query<&FindDeviceDialog>,
     mut drafts: Query<&mut PairingDraft>,
     mut commands: Commands,
@@ -256,7 +251,7 @@ fn on_find_device_input_edited(
     let (Ok(dialog), Ok(mut draft), Ok(text)) = (dialogs.get(root), drafts.get_mut(root), edited.get(input)) else {
         return;
     };
-    if draft.edit_address(&text.value().to_string()) {
+    if draft.edit_address(&text.0) {
         commands.entity(dialog.status).despawn_children();
     }
 }
@@ -270,7 +265,7 @@ fn on_submit_find_device(
     mut commands: Commands,
 ) {
     let button = ev.entity;
-    let (Some(value), Some(root)) = (form.text(button), form.overlay(button)) else {
+    let (Some((input, value)), Some(root)) = (form.text_input(button), form.overlay(button)) else {
         return;
     };
     let (Ok(dialog), Ok(mut draft)) = (dialogs.get(root), drafts.get_mut(root)) else {
@@ -283,7 +278,8 @@ fn on_submit_find_device(
         Ok(Some(request)) => request,
         Ok(None) => return,
         Err(_) => {
-            show_find_error(&mut commands, dialog.status, i18n.t("find-device-invalid"));
+            commands.entity(dialog.status).despawn_children();
+            commands.queue(ui_widget::reject_input(input, i18n.t("find-device-invalid")));
             return;
         }
     };
@@ -322,7 +318,7 @@ fn apply_find_device_result(
         return;
     };
     let status = dialog.status;
-    let slots = dialog.slots.clone();
+    let slots = dialog.slots;
     let key = match result {
         Ok(Ok(found)) => {
             if let Some(mut dialog) = world.get_mut::<FindDeviceDialog>(root) {
@@ -486,26 +482,26 @@ fn refresh_find_device_card(world: &mut World, root: Entity) {
     let pairing_request = cached
         .and_then(|(_, _, _, locks)| locks.0.pairing(&endpoint))
         .map(|card| card.session.request_id);
-    let peer_source = |client: &DiscoveredClientInfo| RemoteClientCardSource::Peer {
-        relation_kind: client
+    let i18n = world.resource::<I18n>().clone();
+    let peer_view = |client: &DiscoveredClientInfo| {
+        let kind = client
             .relationship_view
             .facts
             .kinds
             .first()
             .copied()
-            .unwrap_or(PeerRelationViewKind::Unknown),
-        client: client.clone(),
+            .unwrap_or(PeerRelationViewKind::Unknown);
+        RemoteClientCardView::peer(client, kind, locked, super::network_running_from_world(world), &i18n)
     };
-    let candidate_source = |candidate: &DiscoveryCandidateInfo| RemoteClientCardSource::Candidate {
-        candidate: candidate.clone(),
-        commercial_access,
-    };
-    let source = match (client, candidate, found) {
-        (Some(client), _, _) => peer_source(client),
-        (None, Some(candidate), FoundDevice::Peer(_)) if dialog.clients.is_some() => candidate_source(candidate),
-        (None, _, FoundDevice::Peer(client)) => peer_source(client),
-        (None, candidate, FoundDevice::Candidate(receipt)) => candidate_source(candidate.unwrap_or(receipt)),
-    };
+    let candidate_view = |candidate| RemoteClientCardView::candidate(candidate, commercial_access, locked);
+    let view = match (client, candidate, found) {
+        (Some(client), _, _) => peer_view(client),
+        (None, Some(candidate), FoundDevice::Peer(_)) if dialog.clients.is_some() => candidate_view(candidate),
+        (None, _, FoundDevice::Peer(client)) => peer_view(client),
+        (None, candidate, FoundDevice::Candidate(receipt)) => candidate_view(candidate.unwrap_or(receipt)),
+    }
+    .with_pairing(pairing_request.is_some())
+    .with_activation_only(onboarding && commercial_access != CommercialAccessView::Active);
     // Keep the lookup usable if qualification fails before a request exists.
     // Once the authoritative row is visible, it takes over this interaction.
     if let Some(request_id) = pairing_request
@@ -516,10 +512,6 @@ fn refresh_find_device_card(world: &mut World, root: Entity) {
         world.trigger(ui_widget::RequestDialogClose { entity: root });
         return;
     }
-    let i18n = world.resource::<I18n>().clone();
-    let view = RemoteClientCardView::new(source, locked, super::network_running_from_world(world), &i18n)
-        .with_pairing(pairing_request.is_some())
-        .with_activation_only(onboarding && commercial_access != CommercialAccessView::Active);
     let icons = world.resource::<ResSvgIcons>().icons.clone();
     let card = if let Some(card) = card {
         let focus_fallback = world
@@ -547,10 +539,4 @@ pub(super) fn find_result_card_dialog(world: &World, root: Entity) -> bool {
     world
         .get::<FindDeviceDialog>(root)
         .is_some_and(|dialog| !dialog.closed && dialog.card.is_some())
-}
-
-fn show_find_error(commands: &mut Commands, status: Entity, message: String) {
-    commands.queue(move |world: &mut World| {
-        show_result_status(world, status, StatusKind::Error, &message, "", "");
-    });
 }

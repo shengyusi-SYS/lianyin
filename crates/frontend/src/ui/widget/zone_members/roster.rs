@@ -50,32 +50,25 @@ fn render_joined_sections(world: &mut World, viewer: Option<EndpointId>) {
     let Some(mut joined) = world.resource::<ZoneClientUiState>().joined.clone() else {
         return;
     };
-    let mut active = HashMap::new();
+    // The overview can keep a stopped observation for its name. Quick
+    // controls separately require a current publication.
     let mut retained = HashMap::new();
     if let Some(cache) = world.get_resource::<crate::ui::player_state_cache::PlayerStateCache>() {
         let state = world.resource::<ZoneClientUiState>();
         for entry in &joined {
             let target = &entry.target;
-            if let Some(snapshot) = cache.current_observed_snapshot(target)
-                && cache.shared_target_available(target)
+            if let Some(snapshot) = cache.observed_snapshot_handle(target)
+                && (cache.current_shared_observation_generation(target).is_some()
+                    || cache.shared_observation_stopped(target)
+                        && state
+                            .name_publications
+                            .get(target)
+                            .is_none_or(|previous| previous.accepts_observation(cache.view_publication(snapshot))))
             {
-                active.insert(target.clone(), snapshot.clone());
-            } else if cache.shared_observation_stopped(target)
-                && let Some(snapshot) = cache.observed_snapshot(target)
-                && state
-                    .name_publications
-                    .get(target)
-                    .is_none_or(|previous| previous.accepts_observation(cache.view_publication(snapshot)))
-            {
-                retained.insert(target.clone(), snapshot.clone());
+                retained.insert(target.clone(), Arc::clone(snapshot));
             }
         }
     }
-    retained.extend(
-        active
-            .iter()
-            .map(|(target, snapshot)| (target.clone(), snapshot.clone())),
-    );
     update_joined_names(world, &mut joined, &retained);
 
     let icons = world.resource::<ResSvgIcons>().icons.clone();
@@ -85,7 +78,6 @@ fn render_joined_sections(world: &mut World, viewer: Option<EndpointId>) {
         .query_filtered::<(Entity, Has<JoinedZoneManagement>), Or<(With<ZoneClientMembersSection>, With<JoinedZoneManagement>)>>()
         .iter(world)
         .collect::<Vec<_>>();
-    clear_joined_roster_status(world);
     let quick_visible = viewer.is_some() && quick_joined_surface_visible(world);
     for (entity, management) in sections {
         if management {
@@ -96,7 +88,7 @@ fn render_joined_sections(world: &mut World, viewer: Option<EndpointId>) {
                 .get::<zone_popup::native::ZoneListOwner>(entity)
                 .is_none_or(|owner| zone_popup::surface::shown(world, owner.0))
         {
-            presentation::reconcile_quick(world, entity, viewer, &joined, &names, &active, &icons);
+            presentation::reconcile_quick(world, entity, viewer, &joined, &names, &icons);
         }
     }
 }
@@ -108,44 +100,43 @@ fn quick_joined_surface_visible(world: &mut World) -> bool {
         .any(|visibility| *visibility != Visibility::Hidden)
 }
 
-fn clear_joined_roster_status(world: &mut World) {
-    let rows = world
-        .query_filtered::<Entity, With<JoinedRosterStatus>>()
-        .iter(world)
-        .collect::<Vec<_>>();
-    for row in rows {
-        world.despawn(row);
-    }
-}
+#[derive(Component)]
+struct RosterRetry;
 
+// Keep known rows during a refresh. An initial error needs a visible action
+// even though the empty "joined" group normally stays hidden.
 fn update_joined_roster_status(world: &mut World, failed: bool) {
-    let rows = world
-        .query_filtered::<Entity, With<JoinedRosterStatus>>()
+    use crate::ui::view::connection::{action_row_with_status, update_action_row};
+    let sections: Vec<_> = world
+        .query_filtered::<Entity, With<JoinedZoneManagement>>()
         .iter(world)
-        .collect::<Vec<_>>();
-    let i18n = world.resource::<I18n>();
-    let message = i18n.t(if failed {
-        "zone-clients-unavailable"
-    } else {
-        "zone-clients-loading"
-    });
-    let retry = i18n.t("zone-clients-refresh");
-    for row in rows {
-        world.entity_mut(row).despawn_children().with_children(|children| {
-            children.spawn(caption(message.clone()));
-            if failed {
-                children.spawn((
-                    ui_widget::design_system::labelled_button(
-                        (retry.clone()).into(),
-                        ui_widget::design_system::ButtonKind::Ghost,
-                        None,
-                    ),
-                    observe(|_: On<TapActivate>, mut commands: Commands| {
-                        commands.trigger(RefreshZoneClientMembers);
-                    }),
-                ));
+        .collect();
+    for section in sections {
+        let existing = world.get::<Children>(section).and_then(|rows| rows.first().copied());
+        let i18n = world.resource::<I18n>();
+        if let Some(row) = existing {
+            if world.get::<RosterRetry>(row).is_some() {
+                let label = i18n.t(if failed {
+                    "zone-clients-refresh"
+                } else {
+                    "zone-clients-loading"
+                });
+                let status = failed.then(|| i18n.t("zone-clients-unavailable"));
+                update_action_row(world, row, label, status);
+                ui_widget::design_system::set_disabled(world, row, !failed);
             }
-        });
+        } else if failed {
+            let icons = &world.resource::<ResSvgIcons>().icons;
+            let row = action_row_with_status(
+                i18n.t("zone-clients-refresh"),
+                Some(i18n.t("zone-clients-unavailable")),
+                icons.refresh_cw(),
+                icons,
+                observe(|_: On<TapActivate>, mut commands: Commands| commands.trigger(RefreshZoneClientMembers)),
+            );
+            world.spawn((ChildOf(section), RosterRetry, row));
+            presentation::set_group_visible(world, section, true);
+        }
     }
 }
 
@@ -247,28 +238,21 @@ fn load_joined_section_details(world: &mut World, generation: Uuid, joined: Vec<
                 if state.generation != generation || state.pending_read != request {
                     return;
                 }
-                let sections = world
-                    .query::<(Entity, &JoinedZoneManagement)>()
-                    .iter(world)
-                    .map(|(_, management)| (management.progress, management.incoming_requests))
-                    .collect::<Vec<_>>();
+                let sections: Vec<_> = world.query::<&JoinedZoneManagement>().iter(world).copied().collect();
                 let viewer = joined_viewer(world);
-                for (section, list) in sections {
+                let (incoming, outgoing): (Vec<_>, Vec<_>) = requests
+                    .into_iter()
+                    .filter(ZoneJoinRequest::is_pending)
+                    .partition(|request| viewer.is_some_and(|viewer| request.needs_decision(viewer)));
+                for management in sections {
                     if let Some(viewer) = viewer {
-                        let (incoming, outgoing): (Vec<_>, Vec<_>) = requests
-                            .iter()
-                            .filter(|request| request.is_pending())
-                            .cloned()
-                            .partition(|request| request.needs_decision(viewer));
-                        presentation::reconcile_pending(world, list, &incoming, Some(&viewer), &i18n);
-                        presentation::reconcile_pending(world, section, &outgoing, None, &i18n);
+                        presentation::reconcile_pending(world, management, &incoming, Some(&viewer), &i18n);
                         world.trigger(IncomingZoneRequestsChanged {
-                            list,
+                            list: management.incoming_requests,
                             count: incoming.len(),
                         });
-                    } else {
-                        presentation::reconcile_pending(world, section, &requests, None, &i18n);
                     }
+                    presentation::reconcile_pending(world, management, &outgoing, None, &i18n);
                 }
             });
             Ok(cq)
@@ -291,7 +275,9 @@ fn load_joined_section_details(world: &mut World, generation: Uuid, joined: Vec<
                 if world.resource::<ZoneClientUiState>().generation != generation {
                     return;
                 }
-                presentation::apply_read(world, &entry, snapshot.as_ref().ok(), read_start, &i18n);
+                if let Ok(snapshot) = snapshot {
+                    presentation::apply_read(world, &entry, Arc::new(snapshot), read_start, &i18n);
+                }
             });
             Ok(cq)
         }));

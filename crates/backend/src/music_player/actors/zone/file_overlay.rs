@@ -63,7 +63,14 @@ impl OverlayCursor {
         drop(inputs);
         let mut chunk = SyncPcmChunk::from_samples(SyncTimeval::from_usec(at), rendered.samples.clone(), format);
         chunk.overlay_gain = Some(gain);
-        send_pcm_chunk(chunk, timeline, &[], |part| bus.publish(part, Some(now_us)));
+        send_pcm_chunk(chunk, timeline, self.frame, |part| {
+            timeline.lock().unwrap_or_else(|e| e.into_inner()).record_chunk(
+                part.start_usec(),
+                (part.data.len() / usize::from(format.frame_size_bytes())) as u64,
+                now_us,
+            );
+            bus.publish(part, Some(now_us));
+        });
         self.frame += count as u64;
         self.mixer_frame += count as u64;
         count
@@ -181,7 +188,8 @@ impl Zone {
                 let presenting = producer_timeline
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .output_presenting;
+                    .timing
+                    .presenting;
                 mixer.set_presenting(presenting);
                 let mut rendered = match mixer.render_block(&mut pcm, frames) {
                     Ok(rendered) => rendered,
@@ -247,7 +255,7 @@ mod tests {
         let format = SyncSampleFormat::new(RATE, 32, 1);
         let bus = FileOverlayBus::new(format);
         let timeline = std::sync::Mutex::new(InputTimeline::new(RATE));
-        timeline.lock().unwrap().carry_source_time = true;
+        timeline.lock().unwrap().timing.carry_source_time = true;
         let mut cursor = OverlayCursor::default();
         cursor.start_at(1_080_000, ORIGIN, RATE);
         let (feed, source) = LiveInput::clocked(format).unwrap();
@@ -313,7 +321,7 @@ mod tests {
         .with_canonical_test_player(output.player());
         let mut file_mixer = FileOutputMixer::new(bus.clone(), None);
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let mut delivery = runtime.file_delivery(&stop).unwrap();
+        let mut delivery = runtime.output_delivery(Some(&stop)).unwrap();
         let background_marker = |frame: usize| 0.15 + frame as f32 / 1_000_000.0;
         for block in 0..35 {
             let stamp = ORIGIN + block as i64 * 20_000;

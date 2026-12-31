@@ -106,13 +106,13 @@ impl PreciseAdmissionCleanup {
 }
 
 impl Zone {
-    pub(in crate::music_player::actors::zone) fn defer_unconfirmed_member_preparations(
+    pub(in crate::music_player::actors::zone) fn defer_member_preparations(
         state: &mut ZoneState,
         outputs: &mut PreciseAdmissionOutputs,
     ) {
         state.precise_admission_cleanup.extend(
             outputs
-                .take_unconfirmed_remote_preparations()
+                .take_deferred_preparations()
                 .into_iter()
                 .map(PreciseAdmissionCleanup::Retained),
         );
@@ -138,14 +138,14 @@ impl Zone {
                     && state.participant_runtime_binding_identities.get(&target.id) == Some(&target.identity)
                     && state.device_ids.contains(&target.id);
                 if current {
-                    if target.recovery_observed && !target.unconfirmed_remote_preparation {
+                    if target.wake.is_some() && !target.deferred() {
                         state.precise_cleanup_reassessment.insert(target.id.clone());
                     }
                 } else {
-                    target.unconfirmed_remote_preparation = false;
+                    target.abandon_preparation();
                 }
             }
-            Self::defer_unconfirmed_member_preparations(state, &mut skipped);
+            Self::defer_member_preparations(state, &mut skipped);
         }
         Self::retain_precise_admission_cleanup(state, skipped);
     }
@@ -155,10 +155,7 @@ impl Zone {
             .into_iter()
             .map(|batch| match batch {
                 PreciseAdmissionCleanup::Retained(outputs)
-                    if outputs
-                        .targets
-                        .iter()
-                        .any(|target| target.unconfirmed_remote_preparation) =>
+                    if outputs.targets.iter().any(|target| target.deferred()) =>
                 {
                     PreciseAdmissionCleanup::start(outputs, None)
                 }
@@ -171,25 +168,21 @@ impl Zone {
         if !Self::precise_member_execution_available(state) {
             return;
         }
-        let ready = state
-            .precise_admission_cleanup
-            .iter()
-            .filter_map(|batch| match batch {
-                PreciseAdmissionCleanup::Retained(outputs) => match outputs.targets.as_slice() {
-                    [target] if target.unconfirmed_remote_preparation && target.recovery_observed => {
-                        Some((target.id.clone(), target.actor.get_id()))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        for (device_id, actor_id) in ready {
-            Self::replace_recovered_member_preparation(state, &device_id, actor_id);
+        let ready = state.precise_admission_cleanup.extract_if(.., |batch| {
+            matches!(batch, PreciseAdmissionCleanup::Retained(outputs)
+                if matches!(outputs.targets.as_slice(), [target]
+                    if target.deferred() && target.wake.is_some()
+                        && state.active_devices.get(&target.id).is_some_and(|actor| actor.get_id() == target.actor.get_id())))
+        }).collect::<Vec<_>>();
+        for batch in ready {
+            if let PreciseAdmissionCleanup::Retained(outputs) = batch {
+                let device_id = outputs.targets[0].id.clone();
+                let _ = Self::begin_precise_member_admission(state, device_id, Some(outputs));
+            }
         }
     }
 
-    pub(in crate::music_player::actors::zone) fn replace_recovered_member_preparation(
+    pub(in crate::music_player::actors::zone) fn recover_member_preparation(
         state: &mut ZoneState,
         device_id: &DeviceId,
         actor_id: ractor::ActorId,
@@ -201,32 +194,23 @@ impl Zone {
         {
             return false;
         }
-        let Some(index) = state.precise_admission_cleanup.iter().position(|batch| {
-            matches!(batch, PreciseAdmissionCleanup::Retained(outputs)
-                if matches!(outputs.targets.as_slice(), [target]
-                    if target.id == *device_id && target.actor.get_id() == actor_id && target.unconfirmed_remote_preparation))
-        }) else {
-            return false;
-        };
-        if !Self::precise_member_execution_available(state) {
-            if let PreciseAdmissionCleanup::Retained(outputs) = &mut state.precise_admission_cleanup[index] {
-                outputs.targets[0].recovery_observed = true;
+        let recovered = state.precise_admission_cleanup.iter_mut().any(|batch| {
+            let PreciseAdmissionCleanup::Retained(outputs) = batch else {
+                return false;
+            };
+            let [target] = outputs.targets.as_mut_slice() else {
+                return false;
+            };
+            if target.id != *device_id || target.actor.get_id() != actor_id || !target.deferred() {
+                return false;
             }
-            return true;
+            target.wake = Some(outputs::PreparationWake::BindingRecovered);
+            true
+        });
+        if recovered {
+            Self::wake_recovered_member_preparations(state);
         }
-        let PreciseAdmissionCleanup::Retained(previous) = state.precise_admission_cleanup.remove(index) else {
-            unreachable!("only a retained preparation can be replaced");
-        };
-        if matches!(Self::start_precise_member_admission(state, device_id.clone()), Ok(true)) {
-            state
-                .precise_member_admissions
-                .get_mut(device_id)
-                .expect("member admission just started")
-                .previous_preparation = Some(previous);
-        } else {
-            Self::retain_precise_admission_cleanup(state, previous);
-        }
-        true
+        recovered
     }
 
     /// Recovery is input to the original cleanup, not permission to stop its
@@ -284,9 +268,7 @@ impl Zone {
                 PreciseAdmissionCleanup::Retained(outputs)
                     if !outputs.schedule_sent()
                         && outputs.targets.iter().any(|target| {
-                            target.id == *device_id
-                                && target.actor.get_id() == actor_id
-                                && !target.unconfirmed_remote_preparation
+                            target.id == *device_id && target.actor.get_id() == actor_id && !target.deferred()
                         }) =>
                 {
                     handled = true;
@@ -442,7 +424,7 @@ impl Zone {
             Self::recover_unusable_precise_session(state, &binding);
         }
         for (device_id, actor_id) in reentry_after_cleanup {
-            Self::reassess_proven_remote_member(state, &device_id, actor_id);
+            Self::reassess_released_member(state, &device_id, actor_id);
         }
         Self::wake_precise_cleanup_reassessment(state);
     }
@@ -462,10 +444,10 @@ impl Zone {
                 PreciseAdmissionCleanup::Running {
                     bindings, terminated, ..
                 } => {
-                    if bindings.iter().any(|binding| {
-                        binding.actor.get_id() == fact.actor_id
-                            && fact.scope.as_ref().is_none_or(|scope| &binding.scope == scope)
-                    }) && !terminated.contains(fact)
+                    if bindings
+                        .iter()
+                        .any(|binding| fact.matches(binding.actor.get_id(), &binding.scope))
+                        && !terminated.contains(fact)
                     {
                         terminated.push(fact.clone());
                     }

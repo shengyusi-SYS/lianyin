@@ -170,12 +170,7 @@ pub(crate) fn sync_pending_section(world: &mut World, area: Entity) {
     });
     let fallback = world.get::<ChildOf>(area).map_or(area, ChildOf::parent);
     super::sync_local_activation(world, fallback);
-    ui_widget::focus::set_display(
-        world,
-        area,
-        if visible { Display::Flex } else { Display::None },
-        fallback,
-    );
+    ui_widget::focus::set_flex(world, area, visible, fallback);
 }
 
 fn pending_notice(world: &World, area: Entity) -> Option<Entity> {
@@ -917,19 +912,7 @@ pub(super) fn apply_pending_rows(
     order.extend(old_entities.iter().copied().filter(|&entity| {
         world.get::<PendingActivation>(entity).is_some() || world.get::<HeldPairingCard>(entity).is_some()
     }));
-    let keep: std::collections::HashSet<_> = order.iter().copied().collect();
-    for entity in old_entities {
-        if !keep.contains(&entity) {
-            ui_widget::focus::leave_subtree(world, entity, pending_area_entity);
-            world.despawn(entity);
-        }
-    }
-    if world
-        .get::<Children>(pending_area_entity)
-        .is_none_or(|children| children.as_ref() != order.as_slice())
-    {
-        world.entity_mut(pending_area_entity).replace_children(&order);
-    }
+    ui_widget::retained::sync(world, pending_area_entity, &order, pending_area_entity);
     world
         .entity_mut(pending_area_entity)
         .insert(super::ConfirmedPendingRequests(pending));
@@ -941,9 +924,7 @@ fn refresh_remote_client_cards(
     devices: RemoteClientQueries,
     mut commands: Commands,
 ) {
-    let clients = devices.clients.single().map_or(&[][..], |data| data.0.as_slice());
-    let candidates = devices.candidates.single().map_or(&[][..], |data| data.0.as_slice());
-    devices.project(&mut commands, &icons, &i18n, devices.running(), clients, candidates);
+    devices.refresh(&mut commands, &icons, &i18n, devices.running());
 }
 
 #[cfg(test)]

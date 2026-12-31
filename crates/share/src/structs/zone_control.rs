@@ -51,6 +51,9 @@ pub struct ZoneMemberDetails {
     pub output_device_names: HashMap<DeviceId, String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub output_levels: HashMap<DeviceId, u8>,
+    /// Only included for the host editing its own outputs.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub output_channels: super::player_state::ZoneOutputChannels,
     pub members: Vec<ZoneClientMembership>,
     /// Host can manage requests; a remote viewer sees only their own requests.
     pub joins: Vec<ZoneJoinRequest>,

@@ -199,6 +199,8 @@ impl Theme {
             ("--ly-ink", ink),
             ("--ly-muted", muted),
             ("--ly-accent", accent),
+            ("--ly-accent-soft", current),
+            ("--ly-control-pressed", pressed),
             ("--ly-on-accent", self.on_accent()),
             ("--ly-border", border),
             ("--ly-switch-off", muted.mix(&self.surface(), 0.33)),
@@ -282,6 +284,10 @@ impl Theme {
             (28.0, 16.0)
         };
         style.set("--player-reading-unit", format!("{reading:.6}px"));
+        // The link and the plain format label occupy the same line. In a
+        // short landscape window the reading scale can exceed the layout unit.
+        let meta_height = (24.0 * unit).max(21.0 * reading);
+        style.set("--player-meta-height", format!("{meta_height:.6}px"));
         style.set(
             "--player-artist-limit",
             format!("{:.2}px", reading * if compact { 28.0 } else { 56.0 }),

@@ -7,8 +7,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{AudioSourceError, FileMedia, GstFile, gst};
-use crate::music_player::types::FileSupplyInput;
+use super::{AudioSourceError, GstFile, gst};
 use gst::prelude::ElementExt;
 
 type DecoderSlot = Arc<Mutex<Option<GstFile>>>;
@@ -17,7 +16,6 @@ type DecoderLease = OwnedMutexGuard<Option<GstFile>>;
 #[derive(Clone, Default)]
 pub(in crate::music_player::audio_input) struct FileSession {
     selected: Arc<parking_lot::Mutex<Selection>>,
-    inspected: Arc<parking_lot::Mutex<Option<(FileSupplyInput, FileMedia)>>>,
 }
 
 #[derive(Default)]
@@ -29,18 +27,6 @@ enum Selection {
 }
 
 impl FileSession {
-    pub(in crate::music_player::audio_input) fn inspected_media(&self, input: &FileSupplyInput) -> Option<FileMedia> {
-        self.inspected
-            .lock()
-            .as_ref()
-            .filter(|(identity, _)| identity.same_reader(input))
-            .map(|(_, media)| *media)
-    }
-
-    pub(in crate::music_player::audio_input) fn remember_media(&self, input: FileSupplyInput, media: FileMedia) {
-        *self.inspected.lock() = Some((input, media));
-    }
-
     pub(super) async fn claim(
         &self,
         track: Uuid,
@@ -71,7 +57,6 @@ impl FileSession {
     }
 
     pub(in crate::music_player::audio_input) fn clear(&self) {
-        self.inspected.lock().take();
         let previous = {
             let mut selected = self.selected.lock();
             if matches!(*selected, Selection::Closed) {
@@ -83,7 +68,6 @@ impl FileSession {
     }
 
     pub(in crate::music_player::audio_input) fn close(&self) {
-        self.inspected.lock().take();
         let previous = std::mem::replace(&mut *self.selected.lock(), Selection::Closed);
         drop(previous);
     }

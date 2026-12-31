@@ -324,11 +324,9 @@ async fn remote_musiclist_snapshot_drives_playback_refresh_and_history_reuse() {
     let _ = task.await.unwrap().unwrap();
     let play_all = app
         .world_mut()
-        .query::<(Entity, &Name)>()
-        .iter(app.world())
-        .find(|(_, name)| name.as_str() == "musiclist_play_all_btn")
-        .unwrap()
-        .0;
+        .query_filtered::<Entity, With<crate::ui::view::music::CatalogPlayAll>>()
+        .single(app.world())
+        .unwrap();
     app.world_mut().trigger(TapActivate { entity: play_all });
     app.world_mut().flush();
     let (task, mut rx) = run_task(&mut app);

@@ -32,6 +32,11 @@ pub(crate) const FILE_RENDER_LEAD_US: i64 = 2 * BLOCK_US;
 const OVERLAY_SEND_LEAD_US: i64 = 4 * BLOCK_US;
 const OVERLAY_BUFFER_CHUNKS: usize = 256;
 
+/// Give the next file interval two blocks beyond the render window for delivery.
+pub(crate) fn file_send_lead_us(mix_lead_us: i64) -> i64 {
+    mix_lead_us.saturating_add(2 * BLOCK_US).max(OVERLAY_SEND_LEAD_US)
+}
+
 pub(crate) fn render_lead_us(
     callback: Option<sendspin::audio::CallbackWindow>,
     period: std::time::Duration,
@@ -83,9 +88,7 @@ impl FileOverlayBus {
     }
 
     pub(crate) fn send_lead_us(&self, now_us: i64) -> i64 {
-        self.mixed_ahead_us(now_us)
-            .saturating_add(2 * BLOCK_US)
-            .max(OVERLAY_SEND_LEAD_US)
+        file_send_lead_us(self.mixed_ahead_us(now_us))
     }
 
     pub(crate) fn mixed_ahead_us(&self, now_us: i64) -> i64 {
@@ -325,14 +328,14 @@ mod tests {
         let start = now + DEVICE_DELAY_US as i64;
         receiver_mix.next_segment(start, now, &background, 0..FRAMES).unwrap();
 
-        let feedback = runtime.output_latency_feedback(None);
+        let (feedback, _) = runtime.observe_output(None);
         let participants = ["peer-output".to_owned()];
         let mut latency = ZoneOutputLatency::default();
         let attempt = Uuid::new_v4();
         latency.bind(Uuid::new_v4(), &participants, None, |_| Some(attempt));
         latency.acknowledge(&participants[0], Some(feedback), now, |_| None);
         let host_bus = FileOverlayBus::new(format);
-        host_bus.update_participant_mix_lead(latency.file_mix_lead_us(&participants));
+        host_bus.update_participant_mix_lead(latency.producer_timing(&participants, None, now).file.mix_lead_us);
         let overlay_start = host_bus.start_boundary_us(now, now);
         assert!(
             overlay_start >= start + BLOCK_US,
@@ -474,7 +477,7 @@ mod tests {
             }
             let background: Arc<[f32]> = (block * BLOCK..(block + 1) * BLOCK).map(marker).collect();
             for (output, runtime, mixer, latency_us) in &mut outputs {
-                let mut delivery = runtime.file_delivery(&stop).unwrap();
+                let mut delivery = runtime.output_delivery(Some(&stop)).unwrap();
                 let mut offset = 0;
                 while offset < BLOCK {
                     let at = stamp(block) + offset as i64 * 1_000_000 / i64::from(RATE);

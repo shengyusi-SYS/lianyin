@@ -1,6 +1,7 @@
 //! 歌单详情与曲目共用滚动视口，拖动指示器保持在虚拟列表内。
 
 use super::catalog_detail;
+use super::catalog_header;
 use crate::router_setup::*;
 use crate::ui::{source_label::SourceLabel, widget::catalog_cover::CatalogCover};
 use crate::{
@@ -703,102 +704,65 @@ async fn build_musiclist(
         }
         world.entity_mut(container_id).insert(data_source);
 
-        let toolbar = (
-            Name::new("musiclist_toolbar"),
-            Node {
-                flex_direction: FlexDirection::Column,
-                align_items: AlignItems::Start,
-                width: Val::Percent(100.0),
-                flex_shrink: 0.0,
-                row_gap: Val::Px(8.0),
-                ..default()
-            },
+        let toolbar = catalog_header::build(
+            catalog_header::back(&i18n, &icons_arc),
+            (
+                MusiclistArtwork,
+                catalog_header::cover(
+                    artwork,
+                    cover_endpoint,
+                    BorderRadius::all(Val::Px(12.0)),
+                    if liked {
+                        icons_arc.heart_filled()
+                    } else {
+                        icons_arc.list()
+                    },
+                ),
+            ),
             children![
-                super::music::catalog_back(&i18n, &icons_arc),
+                (MusiclistTitle, catalog_header::title(musiclist_name)),
                 (
+                    MusiclistCredit,
                     Node {
-                        width: Val::Percent(100.0),
+                        display: credit_display,
                         ..default()
                     },
-                    bevy_flair::prelude::ClassList::new("ordinary-catalog-hero"),
-                    children![
-                        (
-                            MusiclistArtwork,
-                            catalog_detail::hero_cover(
-                                artwork,
-                                cover_endpoint,
-                                BorderRadius::all(Val::Px(12.0)),
-                                if liked {
-                                    icons_arc.heart_filled()
-                                } else {
-                                    icons_arc.list()
-                                }
-                            ),
-                        ),
-                        (
-                            Node::default(),
-                            bevy_flair::prelude::ClassList::new("ordinary-catalog-hero-copy"),
-                            children![
-                                (MusiclistTitle, super::music::catalog_hero_title(musiclist_name)),
-                                (
-                                    MusiclistCredit,
-                                    Node {
-                                        display: credit_display,
-                                        ..default()
-                                    },
-                                    credit,
-                                    Text::new(credit_text),
-                                    catalog_detail::stat_style()
-                                ),
-                                (
-                                    MusiclistStatisticsOwner(container_id),
-                                    MusiclistStatistics {
-                                        count: music_count,
-                                        duration_ms: total_duration_ms
-                                    },
-                                    Text::new(super::music::catalog_track_summary(
-                                        &i18n,
-                                        music_count,
-                                        total_duration_ms
-                                    )),
-                                    catalog_detail::stat_style(),
-                                ),
-                                (
-                                    Node {
-                                        align_items: AlignItems::Center,
-                                        column_gap: Val::Px(4.0),
-                                        ..default()
-                                    },
-                                    children![
-                                        (
-                                            ds::labelled_button(
-                                                i18n.t("play-all"),
-                                                ButtonKind::Primary,
-                                                Some(play_icon)
-                                            ),
-                                            Name::new("musiclist_play_all_btn"),
-                                            super::music::CatalogPlayAll(container_id),
-                                            MusiclistPlayAllBtn {
-                                                musiclist_id: musiclist_id.clone()
-                                            },
-                                            if action_policy.allow_play {
-                                                Visibility::Inherited
-                                            } else {
-                                                Visibility::Hidden
-                                            },
-                                        ),
-                                        musiclist_detail_management_actions(
-                                            musiclist_meta,
-                                            resolved_cover_hash,
-                                            icons_arc,
-                                            i18n.t("musiclist-detail")
-                                        ),
-                                    ],
-                                ),
-                            ],
-                        ),
-                    ],
+                    credit,
+                    Text::new(credit_text),
+                    catalog_detail::stat_style()
                 ),
+                (
+                    MusiclistStatisticsOwner(container_id),
+                    MusiclistStatistics {
+                        count: music_count,
+                        duration_ms: total_duration_ms
+                    },
+                    Text::new(super::music::catalog_track_summary(
+                        &i18n,
+                        music_count,
+                        total_duration_ms
+                    )),
+                    catalog_detail::stat_style(),
+                ),
+                catalog_header::actions(children![
+                    (
+                        catalog_header::play(container_id, i18n.t("play-all"), play_icon),
+                        MusiclistPlayAllBtn {
+                            musiclist_id: musiclist_id.clone()
+                        },
+                        if action_policy.allow_play {
+                            Visibility::Inherited
+                        } else {
+                            Visibility::Hidden
+                        },
+                    ),
+                    musiclist_detail_management_actions(
+                        musiclist_meta,
+                        resolved_cover_hash,
+                        icons_arc,
+                        i18n.t("musiclist-detail")
+                    ),
+                ]),
             ],
         );
 
@@ -944,7 +908,7 @@ mod tests {
     use bevy::{ui::InteractionDisabled, ui_widgets::Activate};
     use bevy_resvg::prelude::{SvgAsset, SvgPlugin};
     use lianyin_share::structs::{
-        emit::{FavoriteContentUpdateKind, FavoritedContentUpdatedMsg, RemoteEndpointContent},
+        emit::{FavoriteContentUpdateKind, FavoritedContentUpdatedMsg},
         identity::{DeviceType, LocalIdentityInfo},
         invoke::{GetMusiclistEntriesInvoke, GetMusiclistEntriesReturn, GetMusiclistReturn, Ivk, PlaylistTrackEntry},
         music::{MusicId, MusicListEntryId},
@@ -967,17 +931,13 @@ mod tests {
     };
     use lianyin_share::structs::music_list::SourceType;
 
-    use crate::ui::{
-        ui_event::RemoteSharedMusiclistsChanged,
-        view::musiclists::MusiclistsPlugin,
-        widget::{
-            music_item_menu::{
-                MusicItemMenuButton, MusicItemMenuPlugin, MusicItemMenuTarget, MusicItemRemoveTarget,
-                MusiclistRefreshRequested, RemoveMusicItemAction, RemoveMusicItemRequested, music_item_menu_target,
-            },
-            pooled_music_list::{
-                MusicListDataSource, MusicListItem, MusiclistTrackBinding, PooledMusicData, PooledPlaylistDragHandle,
-            },
+    use crate::ui::widget::{
+        music_item_menu::{
+            MusicItemMenuButton, MusicItemMenuPlugin, MusicItemMenuTarget, MusicItemRemoveTarget,
+            MusiclistRefreshRequested, RemoveMusicItemAction, RemoveMusicItemRequested, music_item_menu_target,
+        },
+        pooled_music_list::{
+            MusicListDataSource, MusicListItem, MusiclistTrackBinding, PooledMusicData, PooledPlaylistDragHandle,
         },
     };
     use crate::{
@@ -1549,15 +1509,6 @@ mod tests {
     async fn remote_musiclist_snapshot_page_shows_read_only_origin_without_revision() {
         let generation = 71;
         let (mut app, container) = musiclist_build_test_app("remote-snapshot", generation);
-        app.add_plugins(MusiclistsPlugin);
-        app.update();
-        app.world_mut()
-            .trigger(RemoteSharedMusiclistsChanged(vec![RemoteEndpointContent {
-                endpoint_id: "endpoint-a".to_string(),
-                display_name: "Living Room".to_string(),
-                items: Vec::new(),
-            }]));
-        app.update();
         let remote = MusicList {
             id: "remote-snapshot".to_string(),
             name: "Remote Mix".to_string(),
@@ -1691,16 +1642,6 @@ mod tests {
         };
         for (list, generation) in [(favorite, 91), (remote, 92)] {
             let (mut app, container) = musiclist_build_test_app(&list.id, generation);
-            if list.source_type == SourceType::RemoteMusiclistSnapshot {
-                app.add_plugins(MusiclistsPlugin);
-                app.world_mut()
-                    .trigger(RemoteSharedMusiclistsChanged(vec![RemoteEndpointContent {
-                        endpoint_id: "endpoint-a".into(),
-                        display_name: "Remote".into(),
-                        items: Vec::new(),
-                    }]));
-                app.update();
-            }
             let entry_id = test_entry_id(generation as u128);
             let i18n = app.world().resource::<crate::i18n::I18n>().clone();
             let (mut cq, _) = complete_musiclist_build(list, container, generation, entry_id.clone(), i18n).await;

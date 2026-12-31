@@ -137,6 +137,8 @@ fn play_action(projection: &CurrentZonePlaybackProjection) -> &'static str {
         "home-retry-play"
     } else if control.next_action == PlaybackControlAction::Pause {
         "home-pause"
+    } else if crate::ui::playback_projection::common_source_problem(state).is_some() {
+        "home-play"
     } else if state
         .playback_position
         .as_ref()
@@ -170,6 +172,10 @@ fn current<'a>(
     let retry = crate::ui::playback_projection::can_retry_source(state);
     let caption = if retry {
         Owned(i18n.t("home-interrupted"))
+    } else if let Some(problem) = crate::ui::playback_projection::common_source_problem(state)
+        && !problem.retryable
+    {
+        Owned(i18n.t(problem.message))
     } else if layout.preparing_source && !layout.retain_track_details {
         Owned(i18n.t("loading"))
     } else {
@@ -471,7 +477,9 @@ pub(super) fn sync(
                 old.entry.target == new.entry.target && old.entry.queue_id == new.entry.queue_id
             });
         if !same_queue {
-            commands.entity(following).despawn_children();
+            commands.queue(move |world: &mut World| {
+                ui_widget::retained::sync(world, following, &[], entity);
+            });
             if let Ok(mut node) = panel.nodes.get_mut(following) {
                 show(&mut node, false);
             }

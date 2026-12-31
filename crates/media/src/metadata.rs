@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File},
-    io::{Cursor, Read, Seek},
+    io::{Cursor, Read},
     path::Path,
 };
 
@@ -15,16 +15,21 @@ use lianyin_share::structs::{
     resource::ResourceFileVersion,
 };
 use symphonia::core::{
-    codecs::{CODEC_TYPE_MP3, CODEC_TYPE_NULL, DecoderOptions},
-    formats::FormatOptions,
-    io::{MediaSource, MediaSourceStream},
-    meta::{MetadataOptions, MetadataRevision, StandardTagKey},
-    probe::{Hint, ProbeResult},
+    codecs::CODEC_TYPE_MP3,
+    io::MediaSource,
+    meta::{MetadataRevision, StandardTagKey},
 };
 
-/// 默认支持的音频扩展名（小写），后续可通过配置扩展
-pub const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "aac", "m4a", "ogg", "aiff", "aif"];
+mod collection;
+pub mod dsd;
+mod format;
+pub use format::{
+    AudioStream, FileFormat, audio_content_type, audio_file_format, audio_track, can_open_audio_file, codec_name,
+    is_audio_file, normalize_audio_format, probe_preferred_audio_extension,
+};
+use format::{Probe, probe_source, source_bit_depth, track_duration_ms};
 
+const MAX_STAGED_COVER_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_COVER_MAX_DIMENSION: u32 = 1024;
 const MUSICLIST_COVER_MAX_DIMENSION: u32 = 4096;
 
@@ -32,127 +37,6 @@ const MUSICLIST_COVER_MAX_DIMENSION: u32 = 4096;
 pub struct MusiclistCoverAsset {
     pub cover_hash: String,
     pub webp_bytes: Vec<u8>,
-}
-
-pub fn normalize_audio_format(raw: &str) -> Option<&'static str> {
-    let normalized = raw.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "mp3" | "mpeg" | "mpeg3" => Some("mp3"),
-        "flac" => Some("flac"),
-        "m4a" | "mp4" | "mp4a" | "isom" => Some("m4a"),
-        "aac" | "adts" => Some("aac"),
-        "ogg" | "vorbis" => Some("ogg"),
-        "opus" => Some("opus"),
-        "wav" | "wave" => Some("wav"),
-        "aiff" | "aif" => Some("aiff"),
-        _ => None,
-    }
-}
-
-pub fn audio_content_type(format: &str) -> &'static str {
-    match normalize_audio_format(format) {
-        Some("mp3") => "audio/mpeg",
-        Some("flac") => "audio/flac",
-        Some("m4a") => "audio/mp4",
-        Some("aac") => "audio/aac",
-        Some("ogg") => "audio/ogg",
-        Some("opus") => "audio/opus",
-        Some("wav") => "audio/wav",
-        Some("aiff") => "audio/aiff",
-        _ => "application/octet-stream",
-    }
-}
-
-/// Probe file content and return the extension preferred for an app-generated path.
-///
-/// This is deliberately not a persisted container/codec/MIME observation. Those
-/// labels may be inputs to the probe, but the return value has only path semantics.
-pub fn probe_preferred_audio_extension(path: &Path) -> Result<Option<&'static str>> {
-    let file = File::open(path).map_err(|e| anyhow!("Failed to open audio file {}: {}", path.display(), e))?;
-    let (_, extension) = probe_local_file(file)?;
-    Ok(extension)
-}
-
-fn probe_source(source: Box<dyn MediaSource>) -> Result<ProbeResult> {
-    Ok(probe_audio_format(source, FormatOptions::default())?)
-}
-
-/// Inspect the container and its tracks without creating a sample decoder.
-pub fn probe_audio_format(
-    source: Box<dyn MediaSource>,
-    options: FormatOptions,
-) -> std::result::Result<ProbeResult, symphonia::core::errors::Error> {
-    let stream = MediaSourceStream::new(source, Default::default());
-    symphonia::default::get_probe().format(&Hint::new(), stream, &options, &MetadataOptions::default())
-}
-
-fn probe_local_file(mut file: File) -> Result<(ProbeResult, Option<&'static str>)> {
-    let mut header = [0_u8; 64];
-    let size = file.read(&mut header)?;
-    file.rewind()?;
-    let probed = probe_source(Box::new(file))?;
-    let extension = sniff_audio_format(&header[..size]).or_else(|| probe_codec_extension(&probed));
-    Ok((probed, extension))
-}
-
-fn probe_codec_extension(probed: &ProbeResult) -> Option<&'static str> {
-    let track = probed
-        .format
-        .tracks()
-        .iter()
-        .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
-        .or_else(|| probed.format.default_track())?;
-
-    let codec_name = symphonia::default::get_codecs()
-        .get_codec(track.codec_params.codec)?
-        .short_name;
-    normalize_audio_format(codec_name)
-}
-
-fn sniff_audio_format(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-        return Some("wav");
-    }
-
-    if bytes.len() >= 12 && &bytes[0..4] == b"FORM" && &bytes[8..12] == b"AIFF" {
-        return Some("aiff");
-    }
-
-    if bytes.starts_with(b"fLaC") {
-        return Some("flac");
-    }
-
-    if bytes.starts_with(b"OggS") {
-        if bytes.windows(b"OpusHead".len()).any(|window| window == b"OpusHead") {
-            return Some("opus");
-        }
-        return Some("ogg");
-    }
-
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        return Some("m4a");
-    }
-
-    if bytes.len() >= 2 && bytes[0] == 0xff && (bytes[1] & 0xf0) == 0xf0 {
-        let layer_bits = (bytes[1] >> 1) & 0x03;
-        if layer_bits == 0 {
-            return Some("aac");
-        }
-        return Some("mp3");
-    }
-
-    if bytes.starts_with(b"ID3") {
-        return Some("mp3");
-    }
-
-    None
-}
-
-/// 检查文件路径是否为支持的音频文件（仅通过扩展名判断）
-pub fn is_audio_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| AUDIO_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
 }
 
 /// Phase 1: 从文件路径和 fs::metadata 生成最小可用的 Music 记录
@@ -320,7 +204,7 @@ fn scrape_music_metadata_requested(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let (probed, extension) = probe_local_file(src)?;
+    let (probed, extension) = probe_source(Box::new(src), request.cover)?;
     let mut result = scrape_probed_metadata(probed, filename, metadata.len(), depth, request, save_cover)?;
     result.music.private.last_modified = metadata
         .modified()
@@ -350,7 +234,7 @@ pub fn scrape_local_move_metadata(path: &Path) -> Result<Music> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let (probed, extension) = probe_local_file(file)?;
+    let (probed, extension) = probe_source(Box::new(file), false)?;
     let mut music = scrape_probed_metadata(
         probed,
         name,
@@ -377,7 +261,7 @@ pub fn scrape_external_music_metadata(
     size: u64,
     capture_cover: bool,
 ) -> Result<ExternalMusicMetadata> {
-    let mut probed = probe_source(source)?;
+    let (mut probed, extension) = probe_source(source, capture_cover)?;
     let embedded_cover = capture_cover.then(|| existing_embedded_cover(&mut probed)).flatten();
     let mut result = scrape_probed_metadata(
         probed,
@@ -387,12 +271,15 @@ pub fn scrape_external_music_metadata(
         AuxiliaryRequest::default(),
         |_, _| std::io::Result::Ok(()),
     )?;
-    result.music.detail.format = result
-        .music
-        .meta
-        .file_name
-        .rsplit_once('.')
-        .and_then(|(_, extension)| normalize_audio_format(extension))
+    result.music.detail.format = extension
+        .or_else(|| {
+            result
+                .music
+                .meta
+                .file_name
+                .rsplit_once('.')
+                .and_then(|(_, extension)| normalize_audio_format(extension))
+        })
         .unwrap_or("")
         .to_owned();
     result.music.meta.cover_hash.clear();
@@ -403,9 +290,7 @@ pub fn scrape_external_music_metadata(
     })
 }
 
-fn existing_embedded_cover(probed: &mut ProbeResult) -> Option<Box<[u8]>> {
-    // Keep optional scan work bounded. Larger images remain available to on-demand extraction.
-    const MAX_STAGED_COVER_BYTES: usize = 8 * 1024 * 1024;
+fn existing_embedded_cover(probed: &mut Probe) -> Option<Box<[u8]>> {
     fn picture(metadata: &MetadataRevision) -> Option<Box<[u8]>> {
         metadata
             .visuals()
@@ -413,6 +298,10 @@ fn existing_embedded_cover(probed: &mut ProbeResult) -> Option<Box<[u8]>> {
             .find(|visual| !visual.data.is_empty() && visual.data.len() <= MAX_STAGED_COVER_BYTES)
             .map(|visual| visual.data.clone())
     }
+    let probed = match probed {
+        Probe::Collection(info) => return picture(&info.tags),
+        Probe::Demuxed(probed) => probed,
+    };
     probed
         .metadata
         .get()
@@ -439,11 +328,18 @@ fn scrape_source_metadata(
     request: AuxiliaryRequest,
     save_cover: impl Fn(&str, &[u8]) -> std::io::Result<()>,
 ) -> Result<ScrapedMusicMetadata> {
-    scrape_probed_metadata(probe_source(source)?, file_name, size, depth, request, save_cover)
+    scrape_probed_metadata(
+        probe_source(source, request.cover)?.0,
+        file_name,
+        size,
+        depth,
+        request,
+        save_cover,
+    )
 }
 
 fn scrape_probed_metadata(
-    mut probed: ProbeResult,
+    probe: Probe,
     file_name: String,
     size: u64,
     depth: MetadataReadDepth,
@@ -462,67 +358,52 @@ fn scrape_probed_metadata(
             cover_data.get_or_insert(data);
         }
     };
-    let header = probed.metadata.get();
-    if let Some(revision) = header.as_ref().and_then(|m| m.current()) {
-        merge(revision);
-    }
-    if let Some(revision) = probed.format.metadata().current() {
-        merge(revision);
-    }
-
-    // 获取 track 信息
-    let track = probed
-        .format
-        .default_track()
-        .ok_or_else(|| anyhow!("No default audio track found"))?;
-    let codec_params = track.codec_params.clone();
-    let track_id = track.id;
-    let time_base = track.codec_params.time_base;
-    music.detail.bits_per_sample = codec_params.bits_per_sample.unwrap_or_default();
-    music.detail.codec = symphonia::default::get_codecs()
-        .get_codec(codec_params.codec)
-        .map(|codec| codec.short_name.to_ascii_lowercase())
-        .unwrap_or_default();
-
-    // 提取 duration 和采样率
-    if let (Some(n_frames), Some(sample_rate)) = (codec_params.n_frames, codec_params.sample_rate) {
-        music.meta.duration_ms = ((n_frames as f64 / sample_rate as f64) * 1000.0) as u32;
-    }
-    if let Some(sample_rate) = codec_params.sample_rate {
-        music.detail.sample_rate = sample_rate;
-    }
-
-    // 从同一个 FormatReader 估算 duration（仅在 n_frames 缺失时）
-    // 追踪最后 packet 时间戳，用于 n_frames 缺失时的 duration 估算
-    let mut last_packet_ts: u64 = 0;
-    let mut last_packet_dur: u64 = 0;
-
-    // 仅在需要估算 duration 时才遍历 packets
-    if depth == MetadataReadDepth::Complete && music.meta.duration_ms == 0 {
-        let mut decoder = symphonia::default::get_codecs().make(&codec_params, &DecoderOptions::default())?;
-        loop {
-            let packet = match probed.format.next_packet() {
-                std::result::Result::Ok(packet) => packet,
-                Err(_) => break,
-            };
-            if packet.track_id() != track_id {
-                continue;
-            }
-            last_packet_ts = packet.ts;
-            last_packet_dur = packet.dur;
-            // 尝试解码以推进流（某些格式需要）
-            let _ = decoder.decode(&packet);
+    match probe {
+        Probe::Collection(info) => {
+            merge(&info.tags);
+            music.detail.codec = info.codec.into();
+            music.detail.sample_rate = info.rate;
+            music.detail.bits_per_sample = info.bits;
+            music.meta.duration_ms = info.duration_ms;
         }
+        Probe::Demuxed(mut probed) => {
+            let header = probed.metadata.get();
+            let has_header = header.is_some();
+            if let Some(revision) = header.as_ref().and_then(|m| m.current()) {
+                merge(revision);
+            }
+            if let Some(revision) = probed.format.metadata().current() {
+                merge(revision);
+            }
 
-        if let Some(tb) = time_base {
-            let end_time = tb.calc_time(last_packet_ts.saturating_add(last_packet_dur));
-            let duration_ms = (end_time.seconds as f64 + end_time.frac) * 1000.0;
-            if duration_ms > 0.0 {
-                music.meta.duration_ms = duration_ms as u32;
+            let track = audio_track(&probed).ok_or_else(|| anyhow!("No audio track found"))?;
+            let codec_params = track.codec_params.clone();
+            let track_id = track.id;
+            music.detail.codec = codec_name(&codec_params).unwrap_or_default().to_ascii_lowercase();
+            music.detail.sample_rate = format::sample_rate(&codec_params).unwrap_or_default();
+            music.detail.bits_per_sample = source_bit_depth(&codec_params).unwrap_or_default();
+
+            let mut ticks = codec_params.n_frames.unwrap_or_default();
+            if ticks == 0 && depth == MetadataReadDepth::Complete {
+                // Demuxing already advances the clock. Avoid decoding samples for a duration estimate.
+                while let std::result::Result::Ok(packet) = probed.format.next_packet() {
+                    if packet.track_id() == track_id {
+                        ticks = packet.ts.saturating_add(packet.dur);
+                    }
+                }
+            }
+            music.meta.duration_ms = track_duration_ms(&codec_params, ticks)
+                .and_then(|ms| ms.try_into().ok())
+                .unwrap_or_default();
+
+            if let Some(tags) = &mut lyrics
+                && codec_params.codec == CODEC_TYPE_MP3
+                && has_header
+            {
+                tags.read_id3(probed.format.into_inner());
             }
         }
     }
-
     // 文件大小和 bitrate（hash 计算需要 size）
     music.meta.size = size;
     if music.meta.duration_ms > 0 {
@@ -563,12 +444,6 @@ fn scrape_probed_metadata(
     } else {
         AuxiliaryResult::Empty
     };
-    if let Some(tags) = &mut lyrics
-        && codec_params.codec == CODEC_TYPE_MP3
-        && header.is_some()
-    {
-        tags.read_id3(probed.format.into_inner());
-    }
     music.private.scrape_status = ScrapeStatus::Completed;
     Ok(ScrapedMusicMetadata {
         music,

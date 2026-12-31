@@ -46,7 +46,6 @@ optional = true
 [dependencies.ui_widget]
 workspace = true
 optional = true
-features = ["design-system"]
 
 [dependencies.serde]
 workspace = true

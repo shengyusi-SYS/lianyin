@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::EndpointId;
 use crate::structs::{
-    audio_format::VolumeSettings,
+    audio_format::{OutputChannelMap, VolumeSettings},
     music::{MusicListEntryId, MusicMeta},
     music_list::MusicListId,
 };
@@ -48,11 +48,36 @@ pub enum ZoneSourcePreference {
     QualityFirst,
 }
 
-/// A single setting change. Updating one field cannot restore a stale value of the other.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A missing output uses automatic conversion. An empty custom map is silent.
+pub type ZoneOutputChannels = HashMap<DeviceId, OutputChannelMap>;
+/// An edit replaces the wiring of the named outputs only. None restores automatic output.
+pub type ZoneChannelChanges = HashMap<DeviceId, Option<OutputChannelMap>>;
+
+pub fn apply_channel_changes(outputs: &mut ZoneOutputChannels, changes: &ZoneChannelChanges) -> bool {
+    let mut changed = false;
+    for (id, wiring) in changes {
+        if outputs.get(id) == wiring.as_ref() {
+            continue;
+        }
+        changed = true;
+        match wiring {
+            Some(map) => {
+                outputs.insert(id.clone(), map.clone());
+            }
+            None => {
+                outputs.remove(id);
+            }
+        }
+    }
+    changed
+}
+
+/// One setting change leaves all other settings intact.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZonePreference {
     Transport(ZoneTransportPreference),
     Source(ZoneSourcePreference),
+    Channels(ZoneChannelChanges),
 }
 
 #[derive(Deserialize)]
@@ -91,10 +116,68 @@ pub enum ExclusionReason {
     RemoteDefaultOutputUnavailable,
 }
 
+/// Current observations for the device row. These never grant or block admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutputFeedback {
+    HeadphonesDisconnected,
+    Preparing,
+    Recovering,
+}
+
+/// Read-only interpretation of a sync snapshot for human-facing output.
+/// Idle snapshots may still list eligible devices as participants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoneOutputStatus {
+    Inactive,
+    Active,
+    Stabilizing,
+    Failed(PreciseSyncFailure),
+}
+
+impl ZoneOutputStatus {
+    pub fn from_execution(
+        execution_active: bool,
+        failure: Option<PreciseSyncFailure>,
+        sync: ZoneSyncState,
+        excluded_count: usize,
+    ) -> Self {
+        match failure {
+            Some(reason) => Self::Failed(reason),
+            None if !execution_active => Self::Inactive,
+            None if sync == ZoneSyncState::Degraded && excluded_count == 0 => Self::Stabilizing,
+            None => Self::Active,
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Active | Self::Stabilizing)
+    }
+
+    pub fn feedback(self, feedback: Option<OutputFeedback>) -> Option<OutputFeedback> {
+        feedback.filter(|value| *value == OutputFeedback::HeadphonesDisconnected || self.is_active())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ExcludedDeviceInfo {
     pub device_id: DeviceId,
     pub reason: ExclusionReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<OutputFeedback>,
+    /// Route policy seen with this restriction, independently of Zone revisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_version: Option<u64>,
+}
+
+impl ExcludedDeviceInfo {
+    pub fn new(device_id: DeviceId, reason: ExclusionReason) -> Self {
+        Self {
+            device_id,
+            reason,
+            feedback: None,
+            resume_version: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -123,6 +206,12 @@ pub struct AudioPath {
     pub source_id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<AudioPathSource>,
+    /// Endpoint providing the selected file. External URLs have no known device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_endpoint_id: Option<EndpointId>,
+    /// PCM clock directly after decoding, before transport conversion (e.g. Opus).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoded_rate_hz: Option<u32>,
     pub mixing: bool,
     pub supply: ZoneTransportPreference,
     pub rate_hz: Option<u32>,
@@ -413,6 +502,10 @@ pub struct TrackInfo {
     pub sample_rate: u32,
     pub bit_depth: BitDepth,
     pub channels: u8,
+    /// Original source evidence belongs to the loaded track, not the output
+    /// session. Only the current playback snapshot publishes it.
+    #[serde(skip)]
+    pub source_format: Option<AudioPathSource>,
 }
 
 impl Default for TrackInfo {
@@ -426,6 +519,7 @@ impl Default for TrackInfo {
             sample_rate: 44100,
             bit_depth: BitDepth::Bit16,
             channels: 2,
+            source_format: None,
         }
     }
 }
@@ -509,6 +603,8 @@ pub struct ZoneConfig {
     /// Per-Zone mix levels by configured output ID. Missing entries play at 100%.
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub output_levels: HashMap<DeviceId, u8>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub output_channels: ZoneOutputChannels,
     /// 已证明的远端成员关系；启动时仅作为 inactive 持久事实装载。
     #[serde(default)]
     pub remote_device_relations: Vec<RemoteZoneDeviceRelation>,
@@ -538,6 +634,12 @@ pub struct ZoneConfig {
 }
 
 impl ZoneConfig {
+    pub fn remove_output_metadata(&mut self, device_id: &str) {
+        self.output_device_names.remove(device_id);
+        self.output_levels.remove(device_id);
+        self.output_channels.remove(device_id);
+    }
+
     /// Configured membership, including remote relations that are not connected.
     /// This roster grants neither runtime admission nor permission to play.
     pub fn member_device_ids(&self) -> Vec<DeviceId> {
@@ -563,6 +665,8 @@ struct ZoneConfigSerde {
     output_device_names: HashMap<DeviceId, String>,
     #[serde(default)]
     output_levels: HashMap<DeviceId, u8>,
+    #[serde(default)]
+    output_channels: ZoneOutputChannels,
     #[serde(default)]
     remote_device_relations: Vec<RemoteZoneDeviceRelation>,
     #[serde(default)]
@@ -635,6 +739,7 @@ impl<'de> Deserialize<'de> for ZoneConfig {
             device_ids: raw.device_ids,
             output_device_names: raw.output_device_names,
             output_levels: raw.output_levels,
+            output_channels: raw.output_channels,
             remote_device_relations: raw.remote_device_relations,
             collaboration: raw.collaboration,
             transport_preference,
@@ -1387,6 +1492,7 @@ mod tests {
         let config = ZoneConfig {
             mixing: Default::default(),
             output_levels: Default::default(),
+            output_channels: Default::default(),
             output_device_names: Default::default(),
             id: "zone-a".to_string(),
             name: "Zone A".to_string(),
@@ -1524,7 +1630,9 @@ mod tests {
             participants: vec!["device-a".to_string()],
             excluded_devices: vec![ExcludedDeviceInfo {
                 device_id: "device-b".to_string(),
-                reason: ExclusionReason::CapabilityMismatch,
+                reason: ExclusionReason::Unavailable,
+                feedback: Some(super::OutputFeedback::HeadphonesDisconnected),
+                resume_version: Some(10),
             }],
             capability: ZoneCapabilitySnapshot {
                 eligible_device_ids: vec!["device-a".to_string()],
@@ -1539,7 +1647,7 @@ mod tests {
 
         assert_eq!(roundtrip.capability.eligible_device_ids, vec!["device-a".to_string()]);
         assert!(roundtrip.capability.supports_precise_sync);
-        assert_eq!(roundtrip.excluded_devices.len(), 1);
+        assert_eq!(roundtrip.excluded_devices, snapshot.excluded_devices);
     }
 
     #[test]
@@ -1790,6 +1898,9 @@ pub struct PlayerState {
     pub album: Option<String>,
     /// 音质标记 (如 "FLAC", "HQ", "SQ" 等)
     pub quality: Option<String>,
+    /// 当前曲目的源格式。暂停释放输出后仍有效，不代表存在实时音频链路。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_format: Option<AudioPathSource>,
 }
 impl PlayerState {
     pub fn has_input_background(&self) -> bool {
@@ -1861,7 +1972,7 @@ impl PlayerState {
     }
     /// 从 MusicMeta 设置所有音乐相关属性
     pub fn with_music(mut self, music: &MusicMeta) -> Self {
-        self.music_id = Some(music.id.clone());
+        self = self.with_music_id(music.id.clone());
         self.track_selection = music.selection.clone();
         self.cover_hash = Some(music.cover_hash.clone());
         self.title = Some(music.title.clone());
@@ -1876,6 +1987,7 @@ impl PlayerState {
         if self.music_id.as_ref() != Some(&music_id) {
             self.track_selection = None;
             self.host_file = None;
+            self.source_format = None;
         }
         self.music_id = Some(music_id);
         self

@@ -1,7 +1,7 @@
 //! The ordinary file detail stays mounted across observation and metadata replies.
 use super::*;
-use crate::ui::observer::cache_actions::{self, FilePlayButton};
-use crate::{i18n::I18n, plugin::svg_icon::ResSvgIcons, ui::layout::OrdinarySkinScope};
+use crate::ui::observer::file_actions::{self, FilePlayButton};
+use crate::{i18n::I18n, plugin::svg_icon::ResSvgIcons};
 use bevy::{
     a11y::AccessibilityNode, input_focus::AutoFocus, text::LineBreak, ui::InteractionDisabled, ui_widgets::observe,
 };
@@ -79,61 +79,30 @@ pub(super) fn mount(
     let title = i18n.t("music-detail-title");
     let close_label = i18n.t("close");
     let close_icon = icons.x();
-    let root = match world.spawn_scene(ds::modal(
-        "track-file".into(),
+    let ds::MountedDialog { root, slots: shell, .. } = crate::ui::popup::mount_standard_dialog(
+        world,
+        layer,
         opener,
-        bsn_list! { @ds::dialog_shell((), (), ()) },
-    )) {
-        Ok(root) => root.id(),
-        Err(error) => {
-            tracing::error!(?error, "could not mount track file details");
-            return None;
-        }
-    };
-    let panel = world.get::<ds::ModalParts>(root).expect("track file panel").dialog;
-    let shell = world
-        .get::<Children>(panel)
-        .and_then(|children| children.iter().find_map(|child| world.get::<ds::DialogShell>(child)))
-        .cloned()
-        .expect("track file slots");
-    if let Some(mut accessibility) = world.get_mut::<AccessibilityNode>(panel) {
-        accessibility.set_label(title);
-    }
-    world
-        .entity_mut(panel)
-        .insert(ClassList::new("dialog ly-standard-dialog ordinary-track-file"));
-    world
-        .entity_mut(shell.header)
-        .insert(ClassList::new("ly-dialog-header ly-standard-dialog-header"));
-    world.spawn((
-        ChildOf(shell.header),
-        Text::new(i18n.t("music-detail-title")),
-        ClassList::new("ly-dialog-title"),
-    ));
+        "track-file",
+        title.clone(),
+        "ordinary-track-file",
+        bsn_list! { Text(title) ClassList::new("ly-dialog-title") },
+    )?;
     let close = world
         .spawn((
             ChildOf(shell.header),
             Name::new("track_file_close"),
             Node::default(),
             AutoFocus,
-            ds::icon_button_root(close_label, ButtonKind::Ghost),
-            children![ds::button_icon(close_icon)],
+            ds::icon_button_bundle(close_label, close_icon, ButtonKind::Ghost),
             observe(|event: On<TapActivate>, mut commands: Commands| {
                 commands.trigger(ds::RequestClose { source: event.entity });
             }),
         ))
         .id();
-    world.entity_mut(shell.body).insert((
-        Name::new("track_file_body"),
-        ClassList::new("ly-dialog-body ly-standard-dialog-body ordinary-track-file-body"),
-    ));
+    crate::ui::popup::dialog_slot(world, shell.body, "ordinary-track-file-body").insert(Name::new("track_file_body"));
     ui_widget::focus::set_display(world, shell.footer, Display::None, close);
     let view = mount_content(world, root, shell.body, close, false, row, can_like, cache_entry);
-    world.entity_mut(root).insert((
-        ChildOf(layer),
-        OrdinarySkinScope,
-        ClassList::new("barrier ly-standard-dialog-overlay"),
-    ));
     Some((root, view))
 }
 
@@ -190,12 +159,9 @@ fn mount_content(
             Visibility::Inherited,
         ))
         .id();
-    world.entity_mut(cover).insert(PooledCardCover {
-        cover_hash: String::new(),
-        entity: cover,
-        loaded: true,
-        remote_context: None,
-    });
+    world
+        .entity_mut(cover)
+        .insert(PooledCardCover::new(String::new(), None));
     let fetch = artwork::mount(world, root, cover, row.as_ref().and_then(|row| row.2.clone()));
     let copy = world
         .spawn((
@@ -252,17 +218,17 @@ fn mount_content(
                           i18n: Res<I18n>,
                           mut commands: Commands| {
                         let Ok(state) = states.get(root) else { return };
-                        if !cache_actions::can_play(cache.as_deref()) {
+                        if !file_actions::can_play(cache.as_deref()) {
                             return;
                         }
                         if cache_entry {
                             if let Some(file) = state.playback_file()
-                                && cache_actions::play(
+                                && file_actions::play(
                                     &mut commands,
                                     cache.as_deref(),
                                     &i18n,
                                     file,
-                                    state.detail.display_music().meta.clone(),
+                                    Some(&state.detail.display_music().meta),
                                 )
                                 && !linked
                             {
@@ -443,12 +409,12 @@ fn mount_content(
                             return;
                         };
                         let Some(target) = state.playback_file() else { return };
-                        if cache_actions::play(
+                        if file_actions::play(
                             &mut commands,
                             cache.as_deref(),
                             &i18n,
                             target,
-                            state.detail.display_music().meta.clone(),
+                            Some(&state.detail.display_music().meta),
                         ) && !linked
                         {
                             commands.trigger(ds::RequestClose { source: event.entity });
@@ -652,16 +618,6 @@ fn notice_text(world: &mut World, entity: Entity, value: Option<String>) {
     text(world, entity, value.unwrap_or_default());
 }
 
-pub(super) fn set_disabled(world: &mut World, entity: Entity, disabled: bool) {
-    if world.get::<InteractionDisabled>(entity).is_some() != disabled {
-        if disabled {
-            world.entity_mut(entity).insert(InteractionDisabled);
-        } else {
-            world.entity_mut(entity).remove::<InteractionDisabled>();
-        }
-    }
-}
-
 pub(super) fn sync_controls(world: &mut World, root: Entity) {
     let Some(state) = live_detail(world, root) else { return };
     let view = state.view;
@@ -682,13 +638,13 @@ pub(super) fn sync_controls(world: &mut World, root: Entity) {
     } else {
         state.detail.catalog_music_id != MusicId::default() && !(busy && state.explicit_file.is_some())
     };
-    let allowed = cache_actions::can_play(world.get_resource());
+    let allowed = file_actions::can_play(world.get_resource());
     for (button, eligible) in [(view.play, can_play), (view.file_play, can_play_file)] {
         if let Some(button) = button {
             if world.get::<FilePlayButton>(button) != Some(&FilePlayButton(eligible)) {
                 world.entity_mut(button).insert(FilePlayButton(eligible));
             }
-            set_disabled(world, button, !allowed || !eligible);
+            ds::set_disabled(world, button, !allowed || !eligible);
         }
     }
     let i18n = world.resource::<I18n>().clone();
@@ -733,10 +689,10 @@ pub(super) fn sync_controls(world: &mut World, root: Entity) {
             text(world, label, i18n.t(key));
         }
     }
-    set_disabled(world, view.save, !can_save || busy);
-    set_disabled(world, view.refresh, !refresh);
-    set_disabled(world, view.delete, !can_delete);
-    set_disabled(world, view.selector, busy);
+    ds::set_disabled(world, view.save, !can_save || busy);
+    ds::set_disabled(world, view.refresh, !refresh);
+    ds::set_disabled(world, view.delete, !can_delete);
+    ds::set_disabled(world, view.selector, busy);
     positions::sync_controls(world, root, busy);
     artwork::sync(world, root);
 }

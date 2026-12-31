@@ -32,6 +32,7 @@ mod t45_scrape_progress_tests;
 #[cfg(test)]
 mod webdav_tree_tests;
 
+mod cue_import;
 mod scan;
 #[cfg(any(
     target_os = "linux",
@@ -1511,7 +1512,7 @@ mod remove_library_tests {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RootScanTrigger {
-    AddLibraryAuto,
+    AddedContent,
     RescanAll,
     LegacyRescan,
     StartupRecovery,
@@ -1638,8 +1639,7 @@ impl Handler {
                 warn!(%error, "Root scan did not settle");
             }
         }
-        let is_local_recheck = paths.is_some() && trigger == RootScanTrigger::AutoWatch;
-        let (reserved, existing_activity) = if is_local_recheck {
+        let (reserved, existing_activity) = if paths.is_some() {
             self.scrape_scheduler.reserve_local_recheck(root_library_id)?
         } else {
             (self.db.try_mark_root_observation_started(root_library_id, false)?, None)
@@ -1918,21 +1918,31 @@ impl Handler {
         debug!(folder_path, "Library folder added successfully");
         self.scrape_scheduler.notify_library_watchers();
 
-        let (initial_scan, scan) = match self.start_root_scan_cycle(&library_id, RootScanTrigger::AddLibraryAuto) {
-            Ok(RootScanStartOutcome::Started(scan)) => (LibraryInitialScan::Started, Some(scan)),
-            Ok(RootScanStartOutcome::Busy) => (LibraryInitialScan::AlreadyRunning, None),
-            Err(error) => {
-                error!(library_id, error = %error, "Failed to start automatic root scan after add_library");
-                (LibraryInitialScan::StartFailed, None)
-            }
-        };
-
+        let (initial_scan, scan) = self.scan_added_content(&library_id, None);
         Ok(AddLibraryReturn {
             msg: "Library folder added successfully".to_string(),
             library_id,
             initial_scan,
             scan,
         })
+    }
+
+    fn scan_added_content(
+        &self,
+        library_id: &str,
+        paths: Option<scan::ScanHints>,
+    ) -> (
+        LibraryInitialScan,
+        Option<lianyin_share::structs::invoke::LibraryScanSubmission>,
+    ) {
+        match self.start_root_scan_cycle_scoped(library_id, RootScanTrigger::AddedContent, paths) {
+            Ok(RootScanStartOutcome::Started(scan)) => (LibraryInitialScan::Started, Some(scan)),
+            Ok(RootScanStartOutcome::Busy) => (LibraryInitialScan::AlreadyRunning, None),
+            Err(error) => {
+                error!(library_id, %error, "Failed to schedule discovery after adding content");
+                (LibraryInitialScan::StartFailed, None)
+            }
+        }
     }
 
     /// 移除音乐库

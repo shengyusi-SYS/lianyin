@@ -1091,7 +1091,7 @@ async fn native_queue_playback_publication_preserves_menu_items() {
         workspace: ZoneQueues {
             target: target.clone(),
             revision: directory.revision,
-            queues: directory.queues.clone(),
+            queues: directory.queues.to_vec(),
         },
         target: target.clone(),
         host_runtime_epoch: uuid::Uuid::from_u128(700),
@@ -6208,6 +6208,25 @@ fn playlist_drag_response_accepts_advanced_authority_for_owned_mutation() {
     assert_eq!(signals.refreshes[0].operation_warning_key, None);
 }
 
+fn save_queue_form(world: &mut World) -> (Entity, Entity) {
+    let root = world
+        .query_filtered::<Entity, With<save_dialog::SavePlaylistAsMusiclistDialogOverlay>>()
+        .single(world)
+        .unwrap();
+    let label = world.resource::<crate::i18n::I18n>().t("musiclist-save-from-playlist");
+    let mut children = world.query::<&Children>();
+    let tree = children.query(world);
+    let input = tree
+        .iter_descendants(root)
+        .find(|&entity| world.get::<ui_widget::TextInputValue>(entity).is_some())
+        .unwrap();
+    let confirm = tree
+        .iter_descendants(root)
+        .find(|&entity| world.get::<Text>(entity).is_some_and(|text| text.0 == label))
+        .unwrap();
+    (world.get::<ChildOf>(confirm).unwrap().parent(), input)
+}
+
 #[tokio::test]
 async fn playlist_save_dialog_rejects_submit_after_write_gate_closes() {
     for remote in [false, true] {
@@ -6261,22 +6280,7 @@ async fn playlist_save_dialog_rejects_submit_after_write_gate_closes() {
         };
         app.world_mut().trigger(open());
         app.world_mut().flush();
-        let confirm_label = app
-            .world()
-            .resource::<crate::i18n::I18n>()
-            .t("musiclist-save-from-playlist");
-        let label_entity = app
-            .world_mut()
-            .query::<(Entity, &Text)>()
-            .iter(app.world())
-            .find_map(|(entity, text)| (text.to_string() == confirm_label).then_some(entity))
-            .unwrap();
-        let confirm = app.world().get::<ChildOf>(label_entity).unwrap().parent();
-        let input = app
-            .world_mut()
-            .query_filtered::<Entity, With<save_dialog::SavePlaylistAsMusiclistNameInput>>()
-            .single(app.world())
-            .unwrap();
+        let (confirm, input) = save_queue_form(app.world_mut());
         app.world_mut().get_mut::<ui_widget::TextInputValue>(input).unwrap().0 = "My draft".into();
         app.world_mut()
             .get_mut::<PlaylistCurrentSort>(container)
@@ -6394,18 +6398,7 @@ async fn playlist_save_dialog_rejects_submit_after_write_gate_closes() {
         );
         app.world_mut().trigger(open());
         app.world_mut().flush();
-        let label_entity = app
-            .world_mut()
-            .query::<(Entity, &Text)>()
-            .iter(app.world())
-            .find_map(|(entity, text)| (text.to_string() == confirm_label).then_some(entity))
-            .unwrap();
-        let confirm = app.world().get::<ChildOf>(label_entity).unwrap().parent();
-        let input = app
-            .world_mut()
-            .query_filtered::<Entity, With<save_dialog::SavePlaylistAsMusiclistNameInput>>()
-            .single(app.world())
-            .unwrap();
+        let (confirm, input) = save_queue_form(app.world_mut());
         app.world_mut().get_mut::<ui_widget::TextInputValue>(input).unwrap().0 = "Another draft".into();
         app.world_mut().trigger(Activate { entity: confirm });
         app.world_mut().flush();
@@ -8747,11 +8740,7 @@ async fn queue_management_rename_retry_and_closed_dialog_committed_move() {
     let rename = queue_management_control(app.world_mut(), "queue-b", "queue_rename");
     app.world_mut().trigger(ui_widget::TapActivate { entity: rename });
     app.world_mut().flush();
-    let input = app
-        .world_mut()
-        .query_filtered::<Entity, With<management_dialog::NameInput>>()
-        .single(app.world())
-        .unwrap();
+    let input = queue_management_control(app.world_mut(), "queue-b", "TextInput");
     app.world_mut().get_mut::<ui_widget::TextInputValue>(input).unwrap().0 = "Evening queue".into();
     app.world_mut().trigger(crate::ui::ui_event::SetLeftPlaylists(vec![
         playlist("queue-a"),
@@ -9022,11 +9011,7 @@ async fn queue_management_rename_retry_and_closed_dialog_committed_move() {
     let rename = queue_management_control(app.world_mut(), "queue-b", "queue_rename");
     app.world_mut().trigger(ui_widget::TapActivate { entity: rename });
     app.world_mut().flush();
-    let removed_input = app
-        .world_mut()
-        .query_filtered::<Entity, With<management_dialog::NameInput>>()
-        .single(app.world())
-        .unwrap();
+    let removed_input = queue_management_control(app.world_mut(), "queue-b", "TextInput");
     app.world_mut()
         .get_mut::<ui_widget::TextInputValue>(removed_input)
         .unwrap()
@@ -9044,11 +9029,7 @@ async fn queue_management_rename_retry_and_closed_dialog_committed_move() {
     let rename = queue_management_control(app.world_mut(), "queue-a", "queue_rename");
     app.world_mut().trigger(ui_widget::TapActivate { entity: rename });
     app.world_mut().flush();
-    let input = app
-        .world_mut()
-        .query_filtered::<Entity, With<management_dialog::NameInput>>()
-        .single(app.world())
-        .expect("deleting the draft's Queue must release editing for surviving rows");
+    let input = queue_management_control(app.world_mut(), "queue-a", "TextInput");
     app.world_mut().get_mut::<ui_widget::TextInputValue>(input).unwrap().0 = "Surviving queue".into();
     let save = queue_management_control(app.world_mut(), "queue-a", "queue_rename_save");
     app.world_mut().trigger(ui_widget::TapActivate { entity: save });
@@ -9522,14 +9503,7 @@ async fn zone_shared_queue_page_browses_and_selects_exact_entry_without_host_ali
         2,
         "semantic rejection must not remove queues optimistically"
     );
-    let choice = playlist_selector_option_entities(app.world_mut())
-        .into_iter()
-        .find(|entity| {
-            app.world()
-                .get::<selector::SelectionButtonBinding>(*entity)
-                .is_some_and(|binding| binding.meta_id == "queue-a")
-        })
-        .expect("directory exposes both Queues");
+    let choice = queue_management_control(app.world_mut(), "queue-a", "queue_select");
     app.world_mut().trigger(ui_widget::TapActivate { entity: choice });
     app.world_mut().flush();
     apply_single_captured_playlist_task(&mut app, |request| {

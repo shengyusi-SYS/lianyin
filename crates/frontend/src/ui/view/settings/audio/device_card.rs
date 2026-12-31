@@ -38,7 +38,9 @@ use lianyin_share::{
 };
 use ui_widget::{TapActivate, ThemeBackgroundColor, ThemeBorderColor, ThemeTextColor, tokens};
 
-use super::{audio_device_display_name, audio_occupancy_label, audio_source_label, audio_status_label};
+use super::{
+    audio_device_display_name, audio_occupancy_label, audio_source_label, audio_status_label, matches_zone_output,
+};
 
 // 当前启用/禁用合同不会立即停播或解绑，远端设备也没有完整 mutation 链；上线前隐藏该入口。
 const SHOW_DEVICE_STATUS_TOGGLE: bool = false;
@@ -239,7 +241,7 @@ fn owner_dangerous_revoke_visible(device: &AudioDeviceInfoSerializable) -> bool 
 //   ┌───────────────────────────────────┐
 //   │  [●]  设备名  [✎]        [⚙] ←  │  右上角：设备设置按钮（绝对定位）
 //   │       原始名称                    │  （有昵称时显示）
-//   │  [本地]  播放中  已独占           │  元信息标签行
+//   │  [本地]  播放中  本机占用         │  元信息标签行
 //   └───────────────────────────────────┘
 //
 // 点击 ⚙ 弹出设备设置对话框，包含：启用/禁用开关、占用控制按钮
@@ -663,12 +665,11 @@ fn output_status_color(status: DeviceStatus) -> ThemeBackgroundColor {
 
 /// 设备设置按钮。
 fn device_settings_btn(owner: Entity, icons: SvgIconsArc, label: String) -> impl Bundle {
-    use ui_widget::design_system::{ButtonKind, button_icon, icon_button_root};
+    use ui_widget::design_system::{ButtonKind, icon_button_bundle};
     (
         Name::new("Device Settings Btn"),
         Node::default(),
-        icon_button_root(label, ButtonKind::Ghost),
-        children![button_icon(icons.settings_2())],
+        icon_button_bundle(label, icons.settings_2(), ButtonKind::Ghost),
         observe(
             move |_: On<TapActivate>,
                   cards: Query<&DeviceProjectionView, (With<DeviceCardState>, Without<RetiredDeviceProjection>)>,
@@ -734,8 +735,6 @@ fn spawn_device_settings_dialog(
     active_tab: usize,
     above: Option<i32>,
 ) {
-    use crate::ui::widget::section_tabs::{SectionTabPanel, SectionTabs};
-    let active_tab = active_tab.min(1);
     let title = super::audio_device_name(&device).to_owned();
     let close = icons.x();
     let subtitle = format!(
@@ -767,9 +766,10 @@ fn spawn_device_settings_dialog(
             .id();
         // The settings tab controls sharing and recovery of remote relationships.
         let local_preview = crate::local_preview(body.world_mut());
+        let active_tab = if local_preview { 0 } else { active_tab.min(1) };
         if !local_preview {
             body.spawn((
-                SectionTabs(owner),
+                ui_widget::TabPanels(owner),
                 ClassList::new("ly-tabs"),
                 ui_widget::underline_tab_bar(
                     vec![
@@ -780,21 +780,21 @@ fn spawn_device_settings_dialog(
                 ),
             ));
         }
-        body.spawn((
-            SectionTabPanel { owner, index: 0 },
-            ClassList::new("output-details-content"),
-            Node {
-                display: if local_preview || active_tab == 0 {
-                    Display::Flex
-                } else {
-                    Display::None
+        let panel = |index| {
+            ui_widget::tab_panel(
+                index,
+                active_tab,
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    width: percent(100),
+                    min_width: px(0),
+                    ..default()
                 },
-                flex_direction: FlexDirection::Column,
-                width: percent(100),
-                min_width: px(0),
-                row_gap: px(0),
-                ..default()
-            },
+            )
+        };
+        body.spawn((
+            ClassList::new("output-details-content"),
+            panel(0),
             device_usage_contents(
                 viewer,
                 device.clone(),
@@ -808,16 +808,8 @@ fn spawn_device_settings_dialog(
             return;
         }
         body.spawn((
-            SectionTabPanel { owner, index: 1 },
             ClassList::new("output-settings-group"),
-            Node {
-                display: if active_tab == 1 { Display::Flex } else { Display::None },
-                flex_direction: FlexDirection::Column,
-                width: percent(100),
-                min_width: px(0),
-                row_gap: px(0),
-                ..default()
-            },
+            panel(1),
             device_settings_contents(viewer, device, force_revoke_retryable, i18n),
         ));
     });
@@ -830,10 +822,10 @@ fn spawn_device_settings_dialog(
     }
     commands.entity(slots.header).with_children(move |header| {
         if let Some((icon, label)) = back {
-            header.spawn(ui_widget::design_system::dialog_close_button(Some(label), icon));
+            header.spawn(ui_widget::design_system::dialog_close_button(label, icon));
         }
         header.spawn(ui_widget::dialog_heading_copy(title, Some(subtitle)));
-        header.spawn(ui_widget::design_system::dialog_close_button(Some(close_label), close));
+        header.spawn(ui_widget::design_system::dialog_close_button(close_label, close));
     });
     commands.entity(slots.body).insert(Children::spawn(body));
     commands.entity(slots.footer).with_child((
@@ -1107,22 +1099,6 @@ fn find_dialog_overlay_for_entity(world: &mut World, dialog_entity: Entity) -> O
         current_entity = parent_entity;
     }
     None
-}
-
-fn matches_zone_output(device: &AudioDeviceInfoSerializable, viewer: EndpointId, requested: &str) -> bool {
-    if device.id == requested {
-        return true;
-    }
-    if !device.is_default {
-        return false;
-    }
-    // Default Zones reference the provider's virtual default output, while
-    // the existing settings dialog operates on the current physical output.
-    let default_id = lianyin_share::structs::player_state::DEFAULT_DEVICE_ID;
-    match device.endpoint_id {
-        Some(provider) if provider != viewer => requested == format!("remote:{provider}:{default_id}"),
-        _ => requested == default_id,
-    }
 }
 
 fn present_linked_output(world: &mut World, source: Entity, mut event: OpenDeviceSettingsDialog) {
@@ -1772,14 +1748,10 @@ mod tests {
             dialogs.single(app.world()).expect("initial dialog")
         };
         let owner = app.world().get::<ChildOf>(old_dialog).expect("dialog body").parent();
-        let mut bars = app
-            .world_mut()
-            .query::<(&crate::ui::widget::section_tabs::SectionTabs, &mut ui_widget::TabBar)>();
-        for (tabs, mut bar) in bars.iter_mut(app.world_mut()) {
-            if tabs.0 == owner {
-                bar.active_index = 1;
-            }
-        }
+        let (bar, _) = ui_widget::retained::rows::<ui_widget::TabBar>(app.world(), owner)
+            .next()
+            .unwrap();
+        app.world_mut().get_mut::<ui_widget::TabBar>(bar).unwrap().active_index = 1;
         let scope = DeviceRestoreChangeScope::LocalDevice {
             stable_device_id: initial.id.clone(),
         };
@@ -1823,15 +1795,10 @@ mod tests {
             .get::<ChildOf>(replacement)
             .expect("replacement body")
             .parent();
-        let mut panels = app
-            .world_mut()
-            .query::<(&crate::ui::widget::section_tabs::SectionTabPanel, &Node)>();
-        for (panel, node) in panels.iter(app.world()).filter(|(panel, _)| panel.owner == owner) {
-            assert_eq!(
-                node.display,
-                if panel.index == 1 { Display::Flex } else { Display::None }
-            );
-        }
+        let displays = ui_widget::retained::rows::<ui_widget::TabPanel>(app.world(), owner)
+            .map(|(panel, _)| app.world().get::<Node>(panel).unwrap().display)
+            .collect::<Vec<_>>();
+        assert_eq!(displays, [Display::None, Display::Flex]);
     }
 
     #[test]
@@ -2559,7 +2526,7 @@ fn patch_device_card(
             }
             DeviceCardPart::OriginalName => {
                 patch_card_component(world, entity, Text::new(device.name.clone()));
-                set_card_part_display(world, entity, has_output_alias(device));
+                ui_widget::design_system::set_flex_visible(world, entity, has_output_alias(device));
             }
             DeviceCardPart::StatusLabel => {
                 patch_card_component(world, entity, Text::new(audio_status_label(i18n, device.status)));
@@ -2586,15 +2553,6 @@ fn patch_card_component<T: Component + PartialEq>(world: &mut World, entity: Ent
         && let Ok(mut target) = world.get_entity_mut(entity)
     {
         target.insert(value);
-    }
-}
-
-fn set_card_part_display(world: &mut World, entity: Entity, visible: bool) {
-    let display = if visible { Display::Flex } else { Display::None };
-    if let Some(mut node) = world.get_mut::<Node>(entity)
-        && node.display != display
-    {
-        node.display = display;
     }
 }
 
@@ -2723,7 +2681,7 @@ pub(crate) fn replace_audio_device_list_projection(
         .iter()
         .map(|device| (device.id.clone(), audio_device_display_name(device)))
         .collect();
-    let mut directories = world.query::<&mut crate::ui::widget::zone_members::ZoneOutputNames>();
+    let mut directories = world.query::<&mut crate::ui::playback_projection::output_names::ZoneOutputNames>();
     for mut directory in directories.iter_mut(world) {
         if directory.viewer == viewer && directory.names != names {
             directory.names = names.clone();
@@ -2946,16 +2904,13 @@ fn refresh_device_settings_dialog(world: &mut World) {
     }));
 }
 
-fn device_dialog_active_tab(world: &mut World, state: Entity) -> usize {
+fn device_dialog_active_tab(world: &World, state: Entity) -> usize {
     let Some(owner) = world.get::<ChildOf>(state).map(ChildOf::parent) else {
         return 0;
     };
-    world
-        .query::<(&crate::ui::widget::section_tabs::SectionTabs, &ui_widget::TabBar)>()
-        .iter(world)
-        .find(|(tabs, _)| tabs.0 == owner)
-        .map(|(_, bar)| bar.active_index)
-        .unwrap_or(0)
+    ui_widget::retained::rows::<ui_widget::TabBar>(world, owner)
+        .next()
+        .map_or(0, |(_, bar)| bar.active_index)
 }
 
 fn retire_device_projection(world: &mut World, entity: Entity, root: bool) -> bool {
@@ -3323,7 +3278,7 @@ pub(crate) fn on_open_remote_claim_pending_dialog(
         popup_layer,
         &title,
         360.0,
-        icons.icons.x(),
+        (i18n.t("close"), icons.icons.x()),
         SpawnWith(move |body: &mut ChildSpawner| {
             body.spawn((
                 RemoteClaimPending {
@@ -3475,8 +3430,11 @@ pub(crate) fn on_open_force_release_dialog(
         header.spawn(ui_widget::dialog_heading_copy(title, None));
         header.spawn((
             Node::default(),
-            ui_widget::design_system::icon_button_root(close_label, ui_widget::design_system::ButtonKind::Ghost),
-            children![ui_widget::design_system::button_icon(close_icon)],
+            ui_widget::design_system::icon_button_bundle(
+                close_label,
+                close_icon,
+                ui_widget::design_system::ButtonKind::Ghost,
+            ),
             OwnerStrongActionCloseControl::CloseButton,
             observe(move |_: On<Activate>, mut commands: Commands| {
                 queue_retire_owner_strong_action(&mut commands, overlay_entity);
@@ -3701,7 +3659,7 @@ fn device_auto_restore_toggle_widget(
 
 pub(crate) fn output_add_to_zone_button(owner: Entity, i18n: &crate::i18n::I18n) -> impl Bundle {
     use ui_widget::design_system::{self as ds, ButtonKind};
-    let (button, hovered, tab, mut classes) = ds::button_root(ButtonKind::Secondary);
+    let (button, hovered, tab, mut classes) = ds::labelled_button_root(ButtonKind::Secondary);
     classes.add("ordinary-output-add");
     (
         button,

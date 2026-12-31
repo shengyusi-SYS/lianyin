@@ -117,15 +117,12 @@ fn review_page(world: &mut World, owner: Entity, focus: Entity) -> Option<ds::Di
     let root = world.get::<Editing>(owner)?.0;
     let panel = world.get::<ds::ModalParts>(root)?.dialog;
     let previous = world.get::<Children>(panel)?.first().copied()?;
-    let page = match world.spawn_scene(ds::dialog_shell((), (), ())) {
-        Ok(mut page) => page.insert(ChildOf(panel)).id(),
-        Err(error) => {
-            error!(?error, "could not mount version review");
-            warn_user(world, "catalog-position-failed");
-            return None;
-        }
+    let Some((page, slots)) = ds::mount_dialog_page(world) else {
+        warn_user(world, "catalog-position-failed");
+        return None;
     };
-    let slots = world.get::<ds::DialogShell>(page)?.clone();
+    world.entity_mut(page).insert(ChildOf(panel));
+    popup::style_standard_page(world, slots);
     let i18n = world.resource::<I18n>();
     let label = i18n.t("musiclist-detail-back");
     let title = i18n.t("catalog-position-merge-title");
@@ -147,11 +144,10 @@ fn review_page(world: &mut World, owner: Entity, focus: Entity) -> Option<ds::Di
                 current: page,
                 focus,
             },
-            ds::icon_button_root(label, ButtonKind::Ghost),
-            children![ds::button_icon(icon)],
+            ds::icon_button_bundle(label, icon, ButtonKind::Ghost),
         ))
         .id();
-    popup::style_dialog_page(world, &slots, title, None);
+    world.spawn((ChildOf(slots.header), ui_widget::dialog_heading_copy(title, None)));
     ui_widget::focus::set_display(world, previous, Display::None, back);
     if let Some(mut input) = world.get_resource_mut::<InputFocus>() {
         input.set(back, FocusCause::Navigated);

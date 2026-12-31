@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use super::*;
+use crate::music_player::sync::lifecycle_clock::PreciseLifecycleInstant;
 use crate::music_player::types::{ExecutionLivenessScope, PipelineData, PreciseExecutionMapping, SessionId};
+use lianyin_share::structs::request::ExecutionLivenessAck;
 
 /// LocalDevice 启动参数
 pub struct LocalDeviceArguments {
@@ -15,7 +17,7 @@ pub struct LocalDeviceArguments {
     /// Shared lease authority for every stream targeting this physical output.
     #[cfg(feature = "sync-kernel")]
     pub output_route: super::output_slot::SharedOutputRoute,
-    /// DeviceManager 引用（用于 RuntimeError 回传；None 时 RuntimeError 仅日志）
+    /// 设备路由与输出保留的管理者
     pub device_manager: Option<ActorRef<DeviceManagerMessage>>,
     pub lifecycle_clock: Arc<dyn crate::music_player::sync::lifecycle_clock::PreciseLifecycleClock>,
 }
@@ -38,8 +40,6 @@ pub struct PerSessionPipeline {
     pub(super) seek_output_deadline: Option<crate::music_player::sync::lifecycle_clock::PreciseLifecycleInstant>,
 
     // 共享字段（两种模式都使用）
-    pub current_track: Option<TrackInfo>,
-    pub zone_ref: Option<ActorRef<ZoneMessage>>,
     pub execution_liveness: Option<ExecutionLivenessGrant>,
     pub execution_liveness_watchdog: Option<tokio::task::JoinHandle<()>>,
 }
@@ -63,30 +63,56 @@ impl PerSessionPipeline {
             .and_then(|(_, _, runtime)| runtime.output_termination(scope))
     }
 
-    pub fn execution_liveness_ack(
-        &self,
+    /// Only an exact, still-live binding can change its budget or extend its lease.
+    pub(super) fn renew_execution(
+        &mut self,
         scope: ExecutionLivenessScope,
-    ) -> Option<lianyin_share::structs::request::ExecutionLivenessAck> {
-        let PipelineData {
-            attached_pcm_runtime, ..
-        } = &self.data;
-        let runtime = attached_pcm_runtime.as_ref()?;
-        let (installed_scope, mapping) = runtime.installed_execution()?;
-        if installed_scope != scope {
+        now: PreciseLifecycleInstant,
+        budget: Option<OutputPlaybackBudget>,
+    ) -> Option<RenewZoneExecutionLivenessResponse> {
+        if self.current_binding() != Some(scope.stream())
+            || self.cleanup_binding().is_some()
+            || self.seek_output_deadline.is_some_and(|deadline| now >= deadline)
+            || self
+                .execution_liveness
+                .as_ref()
+                .is_some_and(|grant| grant.scope() != scope || !grant.is_alive(now))
+        {
+            return None;
+        }
+        let runtime = self.data.attached_pcm_runtime.as_ref()?;
+        let (installed, mapping) = runtime.installed_execution()?;
+        if installed != scope {
             return None;
         }
         let boundary_zone_us = mapping.project_media_boundary(runtime.execution_media_boundary(&mapping).ok()?)?;
-        Some(lianyin_share::structs::request::ExecutionLivenessAck {
+        let (feedback, pending) = runtime.observe_output(budget);
+        let due = pending.filter(|_| {
+            runtime
+                .output_zone_now_us()
+                .is_some_and(|time| time >= boundary_zone_us)
+        });
+        let grant = self
+            .execution_liveness
+            .get_or_insert_with(|| ExecutionLivenessGrant::new(scope, now));
+        if !grant.renew(now, due) {
+            let failure = runtime.record_stream_failure(PlaybackOutputFailure::StreamInterrupted);
+            return Some(RenewZoneExecutionLivenessResponse::OutputTerminated(
+                scope.output_termination(failure),
+            ));
+        }
+        Some(RenewZoneExecutionLivenessResponse::Accepted(ExecutionLivenessAck {
             rendered_media: runtime.rendered_media(),
             file_end: runtime.file_end(),
-            latency: None,
+            latency: (budget.is_some() || feedback.file_mix_lead_us.is_some() || feedback.delivery.is_some())
+                .then_some(feedback),
             stream_id: scope.stream_id,
             generation: scope.generation,
             participant_epoch: scope.participant_epoch,
             execution_id: scope.execution_id,
             authority_revision: scope.authority_revision,
             boundary_zone_us,
-        })
+        }))
     }
 
     pub fn new(session_id: SessionId, device_id: DeviceId) -> Self {
@@ -101,8 +127,6 @@ impl PerSessionPipeline {
                 cleanup_pending_execution: None,
                 backend_session_revision: 1,
                 transport_metadata: None,
-                device_delay: None,
-                target_queue_depth_ms: None,
                 attached_pcm_runtime: None,
                 precise_output_open: false,
                 broadcast_sender: None,
@@ -113,8 +137,6 @@ impl PerSessionPipeline {
             retiring_precise_output: None,
             retained_seek_output: None,
             seek_output_deadline: None,
-            current_track: None,
-            zone_ref: None,
             execution_liveness: None,
             execution_liveness_watchdog: None,
         }
@@ -191,7 +213,7 @@ pub struct LocalDeviceState {
     pub(super) device_id: DeviceId,
     /// 当前 actor 实例标识。
     pub(super) actor_instance_id: u64,
-    /// DeviceManager 引用（RuntimeError 回传）
+    /// 设备路由与输出保留的管理者
     pub(super) device_manager: Option<ActorRef<DeviceManagerMessage>>,
     pub(super) lifecycle_clock: Arc<dyn crate::music_player::sync::lifecycle_clock::PreciseLifecycleClock>,
     /// cpal 设备句柄（probe 阶段存储，避免重复查询）

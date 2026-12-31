@@ -46,9 +46,7 @@ pub(super) fn mount(world: &mut World, parent: Entity, page: Entity, state: &Sea
         ))
         .id();
     if state.target != SearchTarget::Music {
-        if let Some(mut node) = world.get_mut::<Node>(exact) {
-            node.display = Display::None;
-        }
+        ui_widget::focus::set_flex(world, exact, false, tabs);
     } else if state.match_mode == SearchMatchMode::Exact {
         world.entity_mut(exact).insert(Checked);
     }
@@ -121,7 +119,10 @@ pub(super) fn initialize(world: &World, state: &mut SearchState, i18n: &crate::i
     }
 }
 
-pub(super) fn update_sources<'a>(state: &mut SearchState, clients: impl Iterator<Item = &'a DiscoveredClientInfo>) {
+pub(super) fn update_sources<'a>(
+    state: &mut SearchState,
+    clients: impl Iterator<Item = &'a DiscoveredClientInfo>,
+) -> bool {
     let selected = state
         .active_tab
         .checked_sub(1)
@@ -149,16 +150,24 @@ pub(super) fn update_sources<'a>(state: &mut SearchState, clients: impl Iterator
         };
         sources.push((client.endpoint_id.clone(), name.clone()));
     }
-    if let Some((endpoint, name)) = selected {
-        state.active_tab = sources.iter().position(|(id, _)| id == &endpoint).map_or_else(
+    let active_tab = if let Some((endpoint, name)) = selected {
+        sources.iter().position(|(id, _)| id == &endpoint).map_or_else(
             || {
                 sources.push((endpoint, name));
                 unavailable = Some(Unavailable::Offline);
                 sources.len()
             },
             |index| index + 1,
-        );
+        )
+    } else {
+        0
+    };
+    let unavailable = unavailable.map(|reason| (active_tab, reason));
+    if state.discovered_clients == sources && state.unavailable == unavailable && state.active_tab == active_tab {
+        return false;
     }
+    state.active_tab = active_tab;
     state.discovered_clients = sources;
-    state.unavailable = unavailable.map(|reason| (state.active_tab, reason));
+    state.unavailable = unavailable;
+    true
 }

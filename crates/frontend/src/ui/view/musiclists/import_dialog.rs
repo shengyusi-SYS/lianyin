@@ -24,9 +24,6 @@ use super::{MusiclistImportState, OpenMusiclistImportDialog};
 #[derive(Component)]
 pub(super) struct MusiclistImportDialogOverlay;
 
-#[derive(Component)]
-struct MusiclistImportNameInput;
-
 #[derive(Event)]
 pub(super) struct RequestCloseMusiclistImportDialog;
 
@@ -564,14 +561,11 @@ pub(super) fn open_import_dialog(
             if show_name_editor {
                 content.spawn(ui_widget::dialog_field(
                     field_name.as_str(),
-                    (
-                        MusiclistImportNameInput,
-                        ui_widget::text_input_with_props(ui_widget::TextInputProps {
-                            placeholder,
-                            initial_value: preview.suggested_name.clone(),
-                            ..crate::ui::widget::user_text_input::optional_name()
-                        }),
-                    ),
+                    ui_widget::dialog_input(ui_widget::TextInputProps {
+                        placeholder,
+                        initial_value: preview.suggested_name.clone(),
+                        ..crate::ui::widget::user_text_input::optional_name()
+                    }),
                 ));
             }
             if let Some(guidance) = guidance {
@@ -657,9 +651,9 @@ pub(super) fn open_import_dialog(
                         None,
                     ),
                     bevy::ui_widgets::observe(
-                        move |_ev: On<Activate>,
+                        move |ev: On<Activate>,
                               mut commands: Commands,
-                              text_inputs: Query<&ui_widget::TextInputValue, With<MusiclistImportNameInput>>,
+                              form: ui_widget::DialogForm,
                               mut import_state: ResMut<MusiclistImportState>,
                               i18n: Res<crate::i18n::I18n>| {
                             if import_state.import_confirm_in_flight || import_state.import_request_close_in_flight {
@@ -674,8 +668,8 @@ pub(super) fn open_import_dialog(
                                 return;
                             };
                             let override_name = if show_name_editor {
-                                let Ok(input) = text_inputs.single() else { return };
-                                match lianyin_share::user_text::normalize_optional_name(&input.0) {
+                                let Some(input) = form.text(ev.entity) else { return };
+                                match lianyin_share::user_text::normalize_optional_name(input) {
                                     Ok(value) if !value.is_empty() => Some(value),
                                     Ok(_) => None,
                                     Err(_) => {

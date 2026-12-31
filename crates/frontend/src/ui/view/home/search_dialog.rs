@@ -18,7 +18,6 @@ pub(crate) struct SearchDialog {
 #[derive(Component)]
 pub(super) struct HomeSearchInput {
     pub page: Entity,
-    pub clear: Entity,
 }
 
 #[derive(Component)]
@@ -171,40 +170,18 @@ fn open(world: &mut World) {
             },
         ))
         .id();
-    let input = world
-        .spawn((
-            ChildOf(field),
-            ds::search_field(
-                ui_widget::TextInputProps {
-                    placeholder: i18n.t("home-search-placeholder"),
-                    ..crate::ui::widget::user_text_input::search()
-                },
-                icons.search(),
-            ),
-        ))
-        .id();
-    let clear = world
-        .spawn((
-            ChildOf(field),
-            ds::icon_button_root(i18n.t("button-clear"), ds::ButtonKind::Ghost),
-            Node {
-                position_type: PositionType::Absolute,
-                right: Val::ZERO,
-                display: Display::None,
-                ..default()
-            },
-            children![ds::button_icon(icons.x())],
-            observe(
-                move |_: On<TapActivate>, mut inputs: Query<&mut TextInputValue>, mut focus: ResMut<InputFocus>| {
-                    if let Ok(mut value) = inputs.get_mut(input) {
-                        value.0.clear();
-                        focus.set(input, FocusCause::Pressed);
-                    }
-                },
-            ),
-        ))
-        .id();
-    world.entity_mut(input).insert(HomeSearchInput { page, clear });
+    let input = crate::ui::widget::track_filter::mount_catalog_field(
+        world,
+        field,
+        i18n.t("home-search-placeholder"),
+        i18n.t("button-clear"),
+        &icons,
+    );
+    // 单行编辑器会就地消费回车。输入框接收首项操作，结果区仍由弹窗统一接收方向键。
+    world
+        .entity_mut(input)
+        .insert(HomeSearchInput { page })
+        .observe(navigate_results);
     world.spawn((
         ChildOf(header),
         ds::labelled_button(i18n.t("cancel"), ds::ButtonKind::Ghost, None),
@@ -217,7 +194,7 @@ fn open(world: &mut World) {
         ds::ModalParts { dialog: panel },
         ds::ModalInitialFocus(input),
     ));
-    let body = world.spawn((ChildOf(panel), search_results_node())).id();
+    let body = world.spawn((ChildOf(panel), search_panels::viewport())).id();
     world.entity_mut(page).insert(SearchBody(body));
     show_hint(world, body);
 }
@@ -289,7 +266,7 @@ fn navigate_results(
     inputs: Query<&bevy::text::EditableText>,
     mut commands: Commands,
 ) {
-    use crate::ui::widget::pooled_card_grid::{PooledCardClickPolicy, PooledCardItem};
+    use crate::ui::widget::{pooled_card_grid::PooledCardItem, pooled_music_list::PooledMusicData};
     use bevy::input::ButtonState;
     let key = event.input.key_code;
     let focused = event.focused_entity;
@@ -308,15 +285,15 @@ fn navigate_results(
         let Some(initial) = world.get::<ds::ModalInitialFocus>(owner).map(|i| i.0) else {
             return;
         };
+        let Some(results) = search_panels::current(world, owner) else {
+            return;
+        };
         let mut rows: Vec<_> = world
             .query::<&Children>()
             .query(world)
-            .iter_descendants(owner)
+            .iter_descendants(results)
             .filter_map(|entity| {
                 if world.get::<InteractionDisabled>(entity).is_some()
-                    || world
-                        .get::<PooledCardClickPolicy>(entity)
-                        .is_some_and(|policy| policy.disabled)
                     || world.get::<InheritedVisibility>(entity).is_some_and(|vis| !vis.get())
                     || world
                         .get::<Node>(entity)
@@ -324,10 +301,13 @@ fn navigate_results(
                 {
                     return None;
                 }
-                let index = world
-                    .get::<ui_widget::PooledListItem>(entity)
-                    .and_then(|item| item.data_index)
-                    .or_else(|| world.get::<PooledCardItem>(entity).and_then(|card| card.data_index))?;
+                let index = if let Some(card) = world.get::<PooledCardItem>(entity) {
+                    card.data_index
+                } else {
+                    // 网格的行容器没有独立操作，只有曲目行和卡片能成为搜索目标。
+                    world.get::<PooledMusicData>(entity)?;
+                    world.get::<ui_widget::PooledListItem>(entity)?.data_index?
+                };
                 Some((index, entity))
             })
             .collect();

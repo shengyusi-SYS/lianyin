@@ -5,57 +5,18 @@ use super::*;
 use crate::ui::widget::zone_members::invitation::{self, InviteFrom};
 use crate::ui::widget::zone_volume::{OutputVolumeSlider, ZoneVolumeRequests, patch_output_percent};
 use bevy_flair::prelude::*;
-use ui_widget::design_system::{self as ds, ButtonKind, SliderOptions};
+use ui_widget::{
+    design_system::{self as ds, ButtonKind, SliderOptions},
+    focus, retained,
+};
 
-fn node(world: &mut World, parent: Entity, class: &str) -> Entity {
-    world
-        .spawn((Node::default(), ClassList::new(class), ChildOf(parent)))
-        .id()
-}
-fn text(world: &mut World, parent: Entity, value: String, class: &str) -> Entity {
-    world
-        .spawn((
-            Text::new(value),
-            Node::default(),
-            ClassList::new(class),
-            ChildOf(parent),
-        ))
-        .id()
-}
-fn scene(world: &mut World, parent: Entity, value: impl Scene) -> Option<Entity> {
-    match world.spawn_scene(value) {
-        Ok(mut entity) => {
-            entity.insert(ChildOf(parent));
-            Some(entity.id())
-        }
-        Err(error) => {
-            error!(?error, "could not mount Zone detail row");
-            None
-        }
-    }
-}
+use surface::{node, scene, text};
+
 fn set_text(world: &mut World, entity: Entity, value: &str) {
     if let Some(mut text) = world.get_mut::<Text>(entity)
         && text.0 != value
     {
         text.0 = value.into();
-    }
-}
-fn display(world: &mut World, entity: Entity, visible: bool) {
-    let next = if visible { Display::Flex } else { Display::None };
-    if let Some(mut node) = world.get_mut::<Node>(entity)
-        && node.display != next
-    {
-        node.display = next;
-    }
-}
-fn disabled(world: &mut World, entity: Entity, value: bool) {
-    if world.get::<InteractionDisabled>(entity).is_some() != value {
-        if value {
-            world.entity_mut(entity).insert(InteractionDisabled);
-        } else {
-            world.entity_mut(entity).remove::<InteractionDisabled>();
-        }
     }
 }
 fn action(
@@ -65,17 +26,15 @@ fn action(
     command: MemberCommand,
     label: String,
 ) -> Option<Entity> {
-    let danger = matches!(&command, MemberCommand::Remove { .. } | MemberCommand::Leave(_));
-    let entity = scene(world, parent, ds::button(label, ButtonKind::Ghost))?;
+    let kind = match &command {
+        MemberCommand::Remove { .. } | MemberCommand::Leave(_) => ButtonKind::Destructive,
+        _ => ButtonKind::Ghost,
+    };
+    let entity = scene(world, parent, ds::button(label, kind))?;
     world
         .entity_mut(entity)
         .insert(NativeMemberAction { target, command })
         .observe(surface::member_action);
-    if danger {
-        world
-            .entity_mut(entity)
-            .insert(ClassList::new("button ghost zone-danger-action"));
-    }
     Some(entity)
 }
 fn icon(world: &mut World, parent: Entity, output: bool) {
@@ -85,13 +44,25 @@ fn icon(world: &mut World, parent: Entity, output: bool) {
     }
 }
 #[derive(Component, PartialEq)]
-struct Tags(Vec<(String, ui_widget::ThemeToken)>);
-fn tags(world: &mut World, parent: Entity, next: Vec<(String, ui_widget::ThemeToken)>) {
-    if world.get::<Tags>(parent).is_some_and(|current| current.0 == next) {
+struct Tags {
+    labels: Vec<(String, ui_widget::ThemeToken)>,
+    resume_version: Option<u64>,
+}
+fn tags(
+    world: &mut World,
+    parent: Entity,
+    labels: Vec<(String, ui_widget::ThemeToken)>,
+    resume: Option<(&str, &str, u64, &I18n)>,
+) {
+    let next = Tags {
+        labels,
+        resume_version: resume.map(|(_, _, version, _)| version),
+    };
+    if world.get::<Tags>(parent) == Some(&next) {
         return;
     }
     world.entity_mut(parent).despawn_children();
-    for (label, token) in &next {
+    for (label, token) in &next.labels {
         let class = if *token == tokens::ZONE_SUCCESS {
             "zone-detail-tag is-success"
         } else if *token == tokens::ZONE_DANGER {
@@ -103,10 +74,27 @@ fn tags(world: &mut World, parent: Entity, next: Vec<(String, ui_widget::ThemeTo
         };
         text(world, parent, label.clone(), class);
     }
-    world.entity_mut(parent).insert(Tags(next));
+    if let Some((zone, device, observed_version, i18n)) = resume
+        && let Some(button) = scene(
+            world,
+            parent,
+            ds::button(i18n.t("zone-output-resume"), ButtonKind::Ghost),
+        )
+    {
+        world
+            .entity_mut(button)
+            .insert(OutputAction::Resume {
+                observed_version,
+                zone_id: zone.into(),
+                device_id: device.into(),
+            })
+            .observe(submit_output_action);
+    }
+    world.entity_mut(parent).insert(next);
 }
 #[derive(Component, Clone, Copy)]
 struct OutputParts {
+    channels: Option<Entity>,
     #[cfg(not(target_os = "ios"))]
     receiver: Entity,
     summary: Entity,
@@ -130,19 +118,63 @@ struct OutputRow {
     slider: Entity,
     remove: Entity,
 }
-#[derive(Component)]
-struct RemoveOutput {
-    zone: String,
-    device: String,
+#[derive(Component, Clone)]
+pub(super) enum OutputAction {
+    Resume {
+        zone_id: String,
+        device_id: String,
+        observed_version: u64,
+    },
+    Remove {
+        zone_id: String,
+        device_id: String,
+    },
 }
-fn remove_output(event: On<TapActivate>, actions: Query<&RemoveOutput>, mut commands: Commands) {
-    let Ok(action) = actions.get(event.entity) else { return };
-    crate::ui::view::settings::remove_zone_output(
-        event.entity,
-        action.zone.clone(),
-        action.device.clone(),
-        &mut commands,
-    );
+fn submit_output_action(
+    event: On<TapActivate>,
+    actions: Query<&OutputAction, Without<InteractionDisabled>>,
+    mut commands: Commands,
+) {
+    let button = event.entity;
+    let Ok(action) = actions.get(button).cloned() else {
+        return;
+    };
+    commands.entity(button).insert(InteractionDisabled);
+    commands.trigger(AsyncTask::spawn(async move |ivk| {
+        let (result, error_key) = match action {
+            OutputAction::Resume {
+                zone_id,
+                device_id,
+                observed_version,
+            } => (
+                ivk.resume_zone_output(ResumeZoneOutputInvoke {
+                    zone_id,
+                    device_id,
+                    observed_version,
+                })
+                .await,
+                "zone-output-resume-failed",
+            ),
+            OutputAction::Remove { zone_id, device_id } => (
+                ivk.remove_device_from_zone(RemoveDeviceFromZoneInvoke { zone_id, device_id })
+                    .await,
+                "settings-audio-zone-remove-failed",
+            ),
+        };
+        let mut queue = CommandQueue::default();
+        queue.push(move |world: &mut World| {
+            if let Ok(mut submit) = world.get_entity_mut(button) {
+                submit.remove::<InteractionDisabled>();
+                if result.is_err() {
+                    world.trigger(crate::ui::ui_event::WarningEvent {
+                        i18n_key: error_key.into(),
+                        args: Default::default(),
+                    });
+                }
+            }
+        });
+        Ok(queue)
+    }));
 }
 
 fn change_output_level(
@@ -162,7 +194,7 @@ fn change_output_level(
     commands.queue(move |world: &mut World| patch_output_percent(world, slider, label, percent));
 }
 
-fn sync_settings(world: &mut World, state: &DetailOutputs, i18n: &I18n) {
+fn sync_settings(world: &mut World, state: &DetailOutputs, i18n: &I18n, focus_fallback: Entity) {
     use crate::ui::view::settings::{PreferenceField, sync_preference_view, zone_preference_pane};
     use lianyin_share::structs::player_state::ZonePreference;
     let root = state.settings;
@@ -200,7 +232,7 @@ fn sync_settings(world: &mut World, state: &DetailOutputs, i18n: &I18n) {
     };
     let editable = state.host && state.enabled;
     if let Some(mixing) = parts.mixing {
-        display(world, mixing, editable);
+        focus::set_flex(world, mixing, editable, focus_fallback);
     }
     for (section, field, fallback) in [
         (
@@ -223,7 +255,7 @@ fn sync_settings(world: &mut World, state: &DetailOutputs, i18n: &I18n) {
             world.get::<ZoneDetailBaseline>(state.owner).map(|b| &b.snapshot.sync)
         };
         let value = snapshot.map(|s| field.read(s)).or(fallback);
-        display(world, section, editable || value.is_some());
+        focus::set_flex(world, section, editable || value.is_some(), focus_fallback);
         sync_preference_view(world, section, value, !editable, !state.host);
     }
 }
@@ -232,13 +264,14 @@ pub(super) fn sync_outputs(world: &mut World, root: Entity, i18n: &I18n) {
     let Some(state) = world.get::<DetailOutputs>(root).cloned() else {
         return;
     };
-    if world
+    let closed = world
         .get_resource::<PlayerStateCache>()
-        .is_some_and(|cache| cache.shared_observation_closed(&state.target))
-    {
-        super::super::dialog_surface::prepare_subtree_removal(world, root);
+        .is_some_and(|cache| cache.shared_observation_closed(&state.target));
+    super::update_badge(world, state.owner, 0, if closed { 0 } else { state.items.len() }, false);
+    if closed {
+        ds::leave_dialog_subtree(world, root);
         world.entity_mut(root).despawn_children().remove::<OutputParts>();
-        super::super::dialog_surface::prepare_subtree_removal(world, state.settings);
+        ds::leave_dialog_subtree(world, state.settings);
         world
             .entity_mut(state.settings)
             .despawn_children()
@@ -253,11 +286,28 @@ pub(super) fn sync_outputs(world: &mut World, root: Entity, i18n: &I18n) {
             scene(world, root, entry);
         }
         let parts = OutputParts {
+            channels: state
+                .host
+                .then(|| {
+                    let icons = world.get_resource::<ResSvgIcons>()?.icons.clone();
+                    scene(
+                        world,
+                        root,
+                        channels::entry(state.owner, state.target.clone(), &icons, i18n),
+                    )
+                })
+                .flatten(),
             #[cfg(not(target_os = "ios"))]
             receiver: node(world, root, "zone-detail-receiver"),
             summary: node(world, root, "zone-detail-sync-summary"),
             rows: node(world, root, "zone-detail-output-list"),
-            empty: text(world, root, i18n.t("zone-clients-no-outputs"), "zone-detail-status"),
+            empty: text(
+                world,
+                root,
+                crate::ui::playback_projection::outputs::OutputSummary::new(&state.target.zone_id, &[], None)
+                    .label(i18n),
+                "zone-detail-status",
+            ),
             actions: node(world, root, "zone-detail-output-actions"),
         };
         let target = state.target.clone();
@@ -279,33 +329,34 @@ pub(super) fn sync_outputs(world: &mut World, root: Entity, i18n: &I18n) {
     #[cfg(not(target_os = "ios"))]
     receiver::sync(world, parts.receiver, &state, i18n);
     let summary = state.sync.summary_labels(i18n);
-    display(world, parts.summary, !summary.is_empty());
-    tags(world, parts.summary, summary);
+    let has_summary = !summary.is_empty();
+    ds::set_flex_visible(world, parts.summary, has_summary);
+    tags(world, parts.summary, summary, None);
     let custom = state.target.zone_id != lianyin_share::structs::player_state::DEFAULT_ZONE_ID;
-    display(world, parts.actions, custom && state.host && state.enabled);
-    sync_settings(world, &state, i18n);
+    let focus_fallback = ds::containing_dialog(world, root).unwrap_or(state.owner);
+    if let Some(entry) = parts.channels {
+        focus::set_flex(world, entry, state.enabled && !state.items.is_empty(), focus_fallback);
+    }
+    focus::set_flex(
+        world,
+        parts.actions,
+        custom && state.host && state.enabled,
+        focus_fallback,
+    );
+    sync_settings(world, &state, i18n, focus_fallback);
     let mut ids = state.items.clone();
     for id in state
         .sync
         .device_ids()
-        .into_iter()
-        .chain(state.cleanup.iter().map(|cleanup| cleanup.device_id.clone()))
+        .chain(state.cleanup.iter().map(|cleanup| &cleanup.device_id))
     {
-        if !ids.contains(&id) {
-            ids.push(id);
+        if !ids.contains(id) {
+            ids.push(id.clone());
         }
     }
-    display(world, parts.empty, ids.is_empty() && state.enabled);
-    let mut old = world
-        .query::<(Entity, &OutputRow, &ChildOf)>()
-        .iter(world)
-        .filter(|(_, _, parent)| parent.parent() == parts.rows)
-        .map(|(entity, row, _)| (row.id.clone(), entity))
-        .collect::<HashMap<_, _>>();
-    let mut ordered = Vec::new();
-    let mut directories = world.query::<&ZoneOutputNames>();
-    let mut cached = world.query::<&ZoneOutputCachedNames>();
-    let mut fallbacks = world.query::<&ZoneOutputFallbackNames>();
+    ds::set_flex_visible(world, parts.empty, ids.is_empty() && state.enabled && !has_summary);
+    let mut old = retained::by_key(world, parts.rows, |row: &OutputRow| row.id.clone());
+    let mut ordered = Vec::with_capacity(ids.len());
     for id in ids {
         let row = if let Some(row) = old.remove(&id) {
             row
@@ -314,20 +365,7 @@ pub(super) fn sync_outputs(world: &mut World, root: Entity, i18n: &I18n) {
             let header = node(world, row, "zone-detail-output-row");
             icon(world, header, true);
             let copy = node(world, header, "zone-detail-copy");
-            let name = text(
-                world,
-                copy,
-                i18n.t("settings-audio-output-unavailable"),
-                "zone-detail-name",
-            );
-            world.entity_mut(name).insert(OutputLabel {
-                target: state.target.clone(),
-                device: id.clone(),
-                cached_name: None,
-                prefix: None,
-                suffix: None,
-                provider_name: None,
-            });
+            let name = text(world, copy, String::new(), "zone-detail-name");
             let provider = text(world, copy, String::new(), "zone-detail-muted");
             let labels = node(world, copy, "zone-detail-tags");
             let controls = node(world, header, "zone-detail-output-controls");
@@ -392,11 +430,11 @@ pub(super) fn sync_outputs(world: &mut World, root: Entity, i18n: &I18n) {
             };
             world
                 .entity_mut(remove)
-                .insert(RemoveOutput {
-                    zone: state.target.zone_id.clone(),
-                    device: id.clone(),
+                .insert(OutputAction::Remove {
+                    zone_id: state.target.zone_id.clone(),
+                    device_id: id.clone(),
                 })
-                .observe(remove_output);
+                .observe(submit_output_action);
             world.entity_mut(row).insert(OutputRow {
                 id: id.clone(),
                 name,
@@ -415,57 +453,43 @@ pub(super) fn sync_outputs(world: &mut World, root: Entity, i18n: &I18n) {
         let provider_name = state
             .provider_names
             .get(&provider)
-            .filter(|name| !name.trim().is_empty())
-            .cloned();
+            .map(String::as_str)
+            .filter(|name| !name.trim().is_empty());
         let provider_label = if provider == state.viewer {
             String::new()
         } else {
             provider_name
-                .clone()
+                .map(str::to_owned)
                 .unwrap_or_else(|| peer_display_name(None, &provider.to_string()))
         };
         set_text(world, view.provider, &provider_label);
-        display(world, view.provider, !provider_label.is_empty());
-        if let Some(mut label) = world.get_mut::<OutputLabel>(view.name)
-            && label.provider_name != provider_name
-        {
-            label.provider_name = provider_name;
-        }
-        let labels = state.sync.device_tags(&id, i18n);
-        display(world, view.tags, !labels.is_empty());
-        tags(world, view.tags, labels);
+        ds::set_flex_visible(world, view.provider, !provider_label.is_empty());
         let cleanup = state
             .cleanup
             .iter()
             .find(|cleanup| cleanup.device_id == id)
-            .map(|cleanup| {
-                i18n.t(match cleanup.state {
-                    ZoneOutputCleanupState::InProgress => "zone-clients-output-stopping",
-                    ZoneOutputCleanupState::Unconfirmed => "zone-clients-output-stop-unconfirmed",
-                })
-            })
-            .unwrap_or_default();
-        if let Some(mut label) = world.get_mut::<OutputLabel>(view.name) {
-            let suffix = (!cleanup.is_empty()).then_some(cleanup);
-            if label.suffix != suffix {
-                label.suffix = suffix;
-            }
-        }
-        if let Some(label) = world.get::<OutputLabel>(view.name) {
-            let value = output_label_text(
-                label,
-                directories.iter(world),
-                cached.iter(world),
-                fallbacks.iter(world),
-                i18n,
-            );
-            set_text(world, view.name, &value);
-        }
+            .map(|cleanup| cleanup.state);
+        OutputLabel::bind(world, view.name, &state.target, &id, provider_name, cleanup);
         let configured = state.items.contains(&id);
+        let mut labels = state.sync.device_tags(&id, i18n);
+        if configured && state.host && channels::muted(world, state.owner, &id) {
+            labels.push((i18n.t("zone-channels-muted-device"), tokens::ZONE_SECONDARY));
+        }
+        ds::set_flex_visible(world, view.tags, !labels.is_empty());
+        let resume = state
+            .sync
+            .resume_version(&id)
+            .filter(|_| state.host && state.enabled && configured)
+            .map(|version| (state.target.zone_id.as_str(), id.as_str(), version, i18n));
+        tags(world, view.tags, labels, resume);
         let percent = state.output_levels.get(&id).copied().unwrap_or(100);
         if let Some(mut slider) = world.get_mut::<OutputVolumeSlider>(view.slider) {
-            slider.saved_percent = percent;
-            slider.remote = state.remote_volume;
+            if slider.saved_percent != percent {
+                slider.saved_percent = percent;
+            }
+            if slider.remote != state.remote_volume {
+                slider.remote = state.remote_volume;
+            }
             let label = slider.label;
             let value = world
                 .get_resource::<ZoneVolumeRequests>()
@@ -473,28 +497,17 @@ pub(super) fn sync_outputs(world: &mut World, root: Entity, i18n: &I18n) {
                 .unwrap_or(f32::from(percent));
             patch_output_percent(world, view.slider, label, value);
         }
-        display(world, view.level, configured);
-        disabled(
+        focus::set_flex(world, view.level, configured, focus_fallback);
+        ds::set_disabled(
             world,
             view.slider,
             !configured || !state.enabled || (!state.host && state.remote_volume.is_none()),
         );
-        display(world, view.remove, custom && state.host && configured);
-        disabled(world, view.remove, !state.enabled);
+        focus::set_flex(world, view.remove, custom && state.host && configured, focus_fallback);
+        ds::set_disabled(world, view.remove, !state.enabled);
         ordered.push(row);
     }
-    for row in old.into_values() {
-        super::super::dialog_surface::prepare_subtree_removal(world, row);
-        world.despawn(row);
-    }
-    if world
-        .get::<Children>(parts.rows)
-        .map(|children| children.iter().collect::<Vec<_>>())
-        .unwrap_or_default()
-        != ordered
-    {
-        world.entity_mut(parts.rows).replace_children(&ordered);
-    }
+    retained::sync(world, parts.rows, &ordered, focus_fallback);
 }
 #[derive(Component)]
 struct MemberRow {
@@ -531,74 +544,28 @@ fn grant(event: On<ValueChange<bool>>, bindings: Query<&Grant>, mut commands: Co
         },
     });
 }
-fn button_label(world: &mut World, button: Entity, label: &str) {
-    let children = world
-        .get::<Children>(button)
-        .map(|children| children.iter().collect::<Vec<_>>())
-        .unwrap_or_default();
-    for child in children {
-        if world.get::<Text>(child).is_some() {
-            set_text(world, child, label);
-        }
-    }
-}
 #[derive(Component)]
-struct ProvidedOutput(String);
-fn provided(world: &mut World, parent: Entity, state: &DetailMembers, endpoint: EndpointId, name: &str, i18n: &I18n) {
-    let ids = state
-        .devices
-        .iter()
-        .filter(|id| output_provider(&state.target, id).0 == endpoint)
-        .cloned()
-        .collect::<Vec<_>>();
-    display(world, parent, !ids.is_empty());
-    let mut old = world
-        .query::<(Entity, &ProvidedOutput, &ChildOf)>()
-        .iter(world)
-        .filter(|(_, _, parent_of)| parent_of.parent() == parent)
-        .map(|(entity, id, _)| (id.0.clone(), entity))
+struct ProvidedOutput(Entity);
+
+fn provided(world: &mut World, parent: Entity, target: &ZoneTarget, devices: &[&str], name: &str) {
+    ds::set_flex_visible(world, parent, !devices.is_empty());
+    let mut old = retained::rows::<ProvidedOutput>(world, parent)
+        .filter_map(|(entity, row)| Some((world.get::<OutputLabel>(row.0)?.device.clone(), (entity, row.0))))
         .collect::<HashMap<_, _>>();
-    let mut ordered = Vec::new();
-    for id in ids {
-        let entity = if let Some(entity) = old.remove(&id) {
-            entity
-        } else {
+    let mut ordered = Vec::with_capacity(devices.len());
+    for &id in devices {
+        let (entity, label) = old.remove(id).unwrap_or_else(|| {
             let entity = node(world, parent, "zone-detail-client-output-caption");
             text(world, entity, "·".into(), "zone-detail-muted");
-            world.entity_mut(entity).insert(ProvidedOutput(id.clone()));
-            let label = text(
-                world,
-                entity,
-                i18n.t("settings-audio-output-unavailable"),
-                "zone-detail-muted",
-            );
-            world.entity_mut(label).insert((
-                bevy::picking::Pickable::IGNORE,
-                OutputLabel {
-                    target: state.target.clone(),
-                    device: id.clone(),
-                    cached_name: None,
-                    prefix: None,
-                    suffix: None,
-                    provider_name: Some(name.into()),
-                },
-            ));
-            entity
-        };
+            let label = text(world, entity, String::new(), "zone-detail-muted");
+            world.entity_mut(label).insert(bevy::picking::Pickable::IGNORE);
+            world.entity_mut(entity).insert(ProvidedOutput(label));
+            (entity, label)
+        });
+        OutputLabel::bind(world, label, target, id, Some(name), None);
         ordered.push(entity);
     }
-    for entity in old.into_values() {
-        super::super::dialog_surface::prepare_subtree_removal(world, entity);
-        world.despawn(entity);
-    }
-    if world
-        .get::<Children>(parent)
-        .map(|children| children.iter().collect::<Vec<_>>())
-        .unwrap_or_default()
-        != ordered
-    {
-        world.entity_mut(parent).replace_children(&ordered);
-    }
+    retained::sync(world, parent, &ordered, parent);
 }
 #[derive(Component, Clone, Copy)]
 struct MemberParts {
@@ -631,24 +598,10 @@ fn open_join_progress(event: On<TapActivate>, actions: Query<&JoinProgressAction
     }
 }
 
-fn sync_joins(world: &mut World, parent: Entity, state: &DetailMembers, i18n: &I18n) {
-    let focus_fallback = std::iter::successors(Some(parent), |entity| {
-        world.get::<ChildOf>(*entity).map(ChildOf::parent)
-    })
-    .find_map(|entity| world.get::<ds::ModalParts>(entity).map(|parts| parts.dialog))
-    .unwrap_or(state.owner);
-    let mut old = world
-        .query::<(Entity, &PendingJoin, &ChildOf)>()
-        .iter(world)
-        .filter(|(_, _, parent_of)| parent_of.parent() == parent)
-        .map(|(entity, row, _)| (row.id, entity))
-        .collect::<HashMap<_, _>>();
-    let mut ordered = Vec::new();
-    for request in state
-        .joins
-        .iter()
-        .filter(|request| !state.closed && request.is_pending())
-    {
+fn sync_joins(world: &mut World, parent: Entity, state: &DetailMembers, i18n: &I18n, focus_fallback: Entity) {
+    let mut old = retained::by_key(world, parent, |row: &PendingJoin| row.id);
+    let mut ordered = Vec::with_capacity(state.joins.len());
+    for request in state.joins.iter().filter(|request| request.is_pending()) {
         let row = if let Some(row) = old.remove(&request.request_id) {
             row
         } else {
@@ -736,19 +689,9 @@ fn sync_joins(world: &mut World, parent: Entity, state: &DetailMembers, i18n: &I
                 continue;
             };
             world.entity_mut(progress).observe(open_join_progress);
-            if let Some(output) = &request.output {
-                let label = text(world, copy, i18n.t("zone-clients-output"), "zone-detail-muted");
-                world.entity_mut(label).insert(OutputLabel {
-                    target: ZoneTarget {
-                        host_endpoint_id: request.client_endpoint_id,
-                        zone_id: request.target.zone_id.clone(),
-                    },
-                    device: output.device_id.clone(),
-                    cached_name: None,
-                    prefix: Some(i18n.t("zone-clients-output")),
-                    suffix: None,
-                    provider_name: None,
-                });
+            if let Some(output) = OutputLabel::for_request(request) {
+                let label = text(world, copy, String::new(), "zone-detail-muted");
+                world.entity_mut(label).insert(output);
             }
             world.entity_mut(row).insert(PendingJoin {
                 id: request.request_id,
@@ -786,11 +729,7 @@ fn sync_joins(world: &mut World, parent: Entity, state: &DetailMembers, i18n: &I
         if let Some(mut classes) = world.get_mut::<ClassList>(row)
             && classes.contains("is-local-approval") != approval
         {
-            if approval {
-                classes.add("is-local-approval");
-            } else {
-                classes.remove("is-local-approval");
-            }
+            ds::set_class(&mut classes, "is-local-approval", approval);
             world
                 .entity_mut(parts.accept)
                 .insert(ClassList::new(if approval { "button" } else { "button ghost" }));
@@ -814,7 +753,7 @@ fn sync_joins(world: &mut World, parent: Entity, state: &DetailMembers, i18n: &I
             },
         );
         set_text(world, parts.client, &client);
-        display(world, parts.client, !approval && !(host && request.invitation));
+        ds::set_flex_visible(world, parts.client, !approval && !(host && request.invitation));
         for (button, visible) in [
             (parts.accept, needs_consent),
             (parts.decline, needs_consent),
@@ -825,12 +764,7 @@ fn sync_joins(world: &mut World, parent: Entity, state: &DetailMembers, i18n: &I
             (parts.refresh, needs_consent && !approval),
             (parts.progress, !needs_consent),
         ] {
-            ui_widget::focus::set_display(
-                world,
-                button,
-                if visible { Display::Flex } else { Display::None },
-                focus_fallback,
-            );
+            focus::set_flex(world, button, visible, focus_fallback);
         }
         let order = if approval {
             [parts.decline, parts.accept, parts.cancel, parts.refresh, parts.progress]
@@ -844,31 +778,28 @@ fn sync_joins(world: &mut World, parent: Entity, state: &DetailMembers, i18n: &I
             world.entity_mut(parts.actions).replace_children(&order);
         }
         for button in order {
-            disabled(world, button, !state.enabled);
+            ds::set_disabled(world, button, !state.enabled);
         }
         ordered.push(row);
     }
-    for row in old.into_values() {
-        super::super::dialog_surface::prepare_subtree_removal(world, row);
-        world.despawn(row);
-    }
-    if world
-        .get::<Children>(parent)
-        .map(|children| children.iter().collect::<Vec<_>>())
-        .unwrap_or_default()
-        != ordered
-    {
-        world.entity_mut(parent).replace_children(&ordered);
-    }
-    display(world, parent, !ordered.is_empty());
+    retained::sync(world, parent, &ordered, focus_fallback);
+    ds::set_flex_visible(world, parent, !ordered.is_empty());
 }
 
 pub(super) fn sync_members(world: &mut World, root: Entity, i18n: &I18n) {
     let Some(state) = world.get::<DetailMembers>(root).cloned() else {
         return;
     };
+    super::update_badge(
+        world,
+        state.owner,
+        1,
+        state.displayed_count(),
+        !state.closed && state.joins.iter().any(ZoneJoinRequest::is_pending),
+    );
+    prune_expansion(world, state.owner, &state.members);
     if state.closed {
-        super::super::dialog_surface::prepare_subtree_removal(world, root);
+        ds::leave_dialog_subtree(world, root);
         world.entity_mut(root).despawn_children().remove::<MemberParts>();
         return;
     }
@@ -891,8 +822,8 @@ pub(super) fn sync_members(world: &mut World, root: Entity, i18n: &I18n) {
                       controls: Query<&DetailControls>,
                       names: Query<&DetailName>| {
                     let name = names
-                        .iter()
-                        .find(|n| n.owner == owner)
+                        .get(owner)
+                        .ok()
                         .map(|n| n.value.clone())
                         .or_else(|| controls.get(owner).ok().map(|c| c.initial_name.clone()))
                         .unwrap_or_default();
@@ -907,26 +838,24 @@ pub(super) fn sync_members(world: &mut World, root: Entity, i18n: &I18n) {
         world.entity_mut(root).insert(parts);
         parts
     };
-    sync_joins(world, parts.joins, &state, i18n);
+    let focus_fallback = ds::containing_dialog(world, root).unwrap_or(state.owner);
+    sync_joins(world, parts.joins, &state, i18n, focus_fallback);
     let root = parts.members;
-    let mut old = world
-        .query::<(Entity, &MemberRow, &ChildOf)>()
-        .iter(world)
-        .filter(|(_, _, parent)| parent.parent() == root)
-        .map(|(entity, row, _)| ((row.endpoint, row.membership), entity))
-        .collect::<HashMap<_, _>>();
-    let mut identities = Vec::new();
-    if !state.closed {
-        identities.push((state.target.host_endpoint_id, None, ZoneCapabilities::ALL));
-        identities.extend(
-            state
-                .members
-                .iter()
-                .filter(|member| member.endpoint_id != state.target.host_endpoint_id)
-                .map(|member| (member.endpoint_id, Some(member.membership_id), member.capabilities)),
-        );
+    let mut old = retained::by_key(world, root, |row: &MemberRow| (row.endpoint, row.membership));
+    let mut outputs = HashMap::<_, Vec<&str>>::new();
+    for device in &state.devices {
+        let provider = output_provider(&state.target, device).0;
+        outputs.entry(provider).or_default().push(device);
     }
-    let mut ordered = Vec::new();
+    let host = state.target.host_endpoint_id;
+    let identities = std::iter::once((host, None, ZoneCapabilities::ALL)).chain(
+        state
+            .members
+            .iter()
+            .filter(|member| member.endpoint_id != host)
+            .map(|member| (member.endpoint_id, Some(member.membership_id), member.capabilities)),
+    );
+    let mut ordered = Vec::with_capacity(state.members.len() + 1);
     for (endpoint, membership, caps) in identities {
         let name = state
             .names
@@ -1067,8 +996,14 @@ pub(super) fn sync_members(world: &mut World, root: Entity, i18n: &I18n) {
             invitation::permission_name(caps, i18n)
         };
         set_text(world, handles.1, &summary);
-        if let Some(outputs) = handles.2 {
-            provided(world, outputs, &state, endpoint, &name, i18n);
+        if let Some(captions) = handles.2 {
+            provided(
+                world,
+                captions,
+                &state.target,
+                outputs.get(&endpoint).map_or(&[], Vec::as_slice),
+                &name,
+            );
         }
         if let Some(membership) = membership {
             let expanded = world
@@ -1089,13 +1024,13 @@ pub(super) fn sync_members(world: &mut World, root: Entity, i18n: &I18n) {
         if let Some((preset, remove, switches)) = permission
             && let Some(membership) = membership
         {
-            display(world, preset, editable);
-            display(world, remove, editable);
+            focus::set_flex(world, preset, editable, focus_fallback);
+            focus::set_flex(world, remove, editable, focus_fallback);
             let all = caps == ZoneCapabilities::ALL;
-            button_label(
+            ds::set_button_caption(
                 world,
                 preset,
-                &i18n.t(if all {
+                i18n.t(if all {
                     "zone-clients-set-view-only"
                 } else {
                     "zone-clients-all-actions"
@@ -1117,17 +1052,10 @@ pub(super) fn sync_members(world: &mut World, root: Entity, i18n: &I18n) {
             }
             for (action, toggle, value) in switches {
                 let allowed = caps.allows(action);
-                let checked = world.get::<Checked>(toggle).is_some();
-                if allowed != checked {
-                    if allowed {
-                        world.entity_mut(toggle).insert(Checked);
-                    } else {
-                        world.entity_mut(toggle).remove::<Checked>();
-                    }
-                }
-                display(world, toggle, editable);
-                disabled(world, toggle, !editable);
-                display(world, value, !editable);
+                ds::set_checked(world, toggle, allowed);
+                focus::set_flex(world, toggle, editable, focus_fallback);
+                ds::set_disabled(world, toggle, !editable);
+                ds::set_flex_visible(world, value, !editable);
                 set_text(
                     world,
                     value,
@@ -1141,18 +1069,7 @@ pub(super) fn sync_members(world: &mut World, root: Entity, i18n: &I18n) {
         }
         ordered.push(row);
     }
-    for row in old.into_values() {
-        super::super::dialog_surface::prepare_subtree_removal(world, row);
-        world.despawn(row);
-    }
-    if world
-        .get::<Children>(root)
-        .map(|children| children.iter().collect::<Vec<_>>())
-        .unwrap_or_default()
-        != ordered
-    {
-        world.entity_mut(root).replace_children(&ordered);
-    }
+    retained::sync(world, root, &ordered, focus_fallback);
 }
 
 #[cfg(not(target_os = "ios"))]
